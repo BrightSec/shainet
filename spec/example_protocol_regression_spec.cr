@@ -1,0 +1,190 @@
+require "./spec_helper"
+require "../examples/openai_server"
+require "../examples/agent"
+
+private class ScriptTokenizer < SHAInet::BPETokenizer
+  def initialize(@pieces : Array(String))
+    super()
+    vocab["<|im_start|>"] = 20
+    vocab["<|im_end|>"] = 21
+  end
+
+  def encode(text : String) : Array(Int32)
+    Array.new(text.bytesize, 0)
+  end
+
+  def decode(ids : Array(Int32)) : String
+    ids.map { |id| @pieces[id]? || "" }.join
+  end
+end
+
+private class ScriptNetwork < SHAInet::Network
+  def initialize(@script : Array(Int32))
+    super()
+    @step = 0
+  end
+
+  def clear_cache!
+    @step = 0
+  end
+
+  def drop_saved_cache!
+  end
+
+  def save_cache!(positions : Int32)
+  end
+
+  def run(input : Array(Int32), *, return_matrix : Bool, stealth : Bool = false) : SHAInet::SimpleMatrix
+    id = @script[{@step, @script.size - 1}.min]
+    @step += 1
+    SHAInet::SimpleMatrix.from_a([Array.new(32) { |j| j == id ? 100.0 : -100.0 }])
+  end
+end
+
+private class ScriptAgent < AgentDemo::Agent
+  property reply : String = ""
+  property? cancel_after_generation : Bool = false
+
+  private def generate : Tuple(String, Array(Int32))
+    AgentDemo.cancel! if @cancel_after_generation
+    {@reply, [0]}
+  end
+end
+
+private def streamed_response_for(pieces : Array(String), with_tool : Bool = false,
+                                  cutoff : Bool = false) : Array(JSON::Any)
+  tok = ScriptTokenizer.new([""] + pieces)
+  script = (1..pieces.size).to_a.map(&.to_i32)
+  script << 21 unless cutoff
+  engine = OpenAIServer::Engine.new(ScriptNetwork.new(script), tok, "fixture", 10000)
+  messages = [OpenAIServer::ChatMessage.new("user", "question")]
+  sampling = OpenAIServer::Sampling.new(1.0, 1.0, 1, 0.0, 0.0)
+  tools = with_tool ? [ToolProtocol::FunctionDef.new("read", "", nil)] : [] of ToolProtocol::FunctionDef
+  rb = OpenAIResponses::Builder.new("fixture")
+  events = [] of JSON::Any
+  ev = OpenAIResponses::EventWriter.new do |s|
+    events << JSON.parse(s.lines[1].sub("data: ", ""))
+    nil
+  end
+  stream = OpenAIServer::ResponsesStream.new(rb, ev, false)
+  gen = engine.generate(messages, pieces.size + (cutoff ? 0 : 1), sampling,
+    QwenThinking.mode(nil, true), [] of String, nil, tools) { |piece| stream.feed(piece) }
+  calls = gen.calls.map { |c| OpenAIResponses::OutputCall.new(c.id, c.name, ToolProtocol.arguments_json(c, tools.first?)) }
+  stream.finish(gen, gen.text, calls)
+
+  final = events.last["response"]
+  output = final["output"].as_a
+  done = events.select { |e| e["type"].as_s == "response.output_item.done" }
+  added = events.select { |e| e["type"].as_s == "response.output_item.added" }
+  done.map(&.["output_index"].as_i).should eq((0...output.size).to_a)
+  added.map(&.["output_index"].as_i).should eq((0...output.size).to_a)
+  done.map { |e| e["item"] }.should eq(output)
+  deltas = events.select { |e| e["type"].as_s == "response.output_text.delta" }
+  deltas.map(&.["delta"].as_s).join.should eq(gen.text)
+  deltas.each { |e| e["output_index"].as_i.should eq(output.index { |item| item["type"].as_s == "message" }) }
+  output.find! { |item| item["type"].as_s == "reasoning" }["summary"][0]["text"].as_s.should eq(gen.reasoning)
+  events
+end
+
+describe "example tool and generation regressions" do
+  it "streams the thought primer once and keeps reasoning, content, and call indices aligned" do
+    with_content = streamed_response_for(["plan", "</think>\n\nanswer"])
+    with_content.last["response"]["output"].as_a.map(&.["type"].as_s).should eq(["reasoning", "message"])
+    with_content.last["response"]["output"][0]["summary"][0]["text"].should eq("plan")
+
+    with_call = streamed_response_for(["plan", "</think>\n\n",
+                                       "<tool_call><function=read></function></tool_call>"], with_tool: true)
+    with_call.last["response"]["output"].as_a.map(&.["type"].as_s).should eq(["reasoning", "function_call"])
+
+    cutoff = streamed_response_for(["unfinished thought"], cutoff: true)
+    cutoff.last["type"].should eq("response.incomplete")
+    cutoff.last["response"]["output"].as_a.map(&.["type"].as_s).should eq(["reasoning"])
+  end
+
+  it "ignores calls and truncation in closed or unfinished reasoning" do
+    thought = "<think><tool_call><function=delete_file><parameter=path>demo.txt</parameter></function></tool_call></think>"
+    real = "<tool_call><function=read_file><parameter=path>ok.txt</parameter></function></tool_call>"
+    ToolProtocol.parse_calls(thought + real).map(&.name).should eq(["read_file"])
+    AgentDemo.parse_tool_calls(thought).should be_empty
+    ToolProtocol.truncated?("<think><tool_call>").should be_false
+    ToolProtocol.parse_calls("<think><tool_call>#{real}").should be_empty
+  end
+
+  it "holds stop prefixes until safe and returns matching streamed and plain text" do
+    tok = ScriptTokenizer.new(["", "answerST", "OP", "more"])
+    net = ScriptNetwork.new([1, 2, 3])
+    engine = OpenAIServer::Engine.new(net, tok, "fixture", 10000)
+    messages = [OpenAIServer::ChatMessage.new("user", "question")]
+    sampling = OpenAIServer::Sampling.new(1.0, 1.0, 1, 0.0, 0.0)
+    mode = QwenThinking.mode(nil, false)
+    streamed = ""
+    generation = engine.generate(messages, 4, sampling, mode, ["STOP"], nil) { |piece| streamed += piece }
+    generation.text.should eq("answer")
+    streamed.should eq(generation.text)
+    generation.finish_reason.should eq("stop")
+    next_stream = ""
+    generation = engine.generate(messages, 2, sampling, mode, ["STOP"], nil) { |piece| next_stream += piece }
+    next_stream.should eq("answer")
+    generation.text.should eq("answer")
+  end
+
+  it "flushes unmatched stop prefixes and incomplete UTF-8 only when safe" do
+    tok = ScriptTokenizer.new(["", "answerS", "T", "uff", String.new(Bytes[0xF0, 0x9F]), String.new(Bytes[0x98, 0x80])])
+    net = ScriptNetwork.new([1, 2, 3])
+    engine = OpenAIServer::Engine.new(net, tok, "fixture", 10000)
+    messages = [OpenAIServer::ChatMessage.new("user", "question")]
+    sampling = OpenAIServer::Sampling.new(1.0, 1.0, 1, 0.0, 0.0)
+    streamed = ""
+    generation = engine.generate(messages, 3, sampling, QwenThinking.mode(nil, false), ["STOP", "START"], nil) { |s| streamed += s }
+    streamed.should eq("answerSTuff")
+    streamed.should eq(generation.text)
+
+    net = ScriptNetwork.new([4, 5])
+    engine = OpenAIServer::Engine.new(net, tok, "fixture", 10000)
+    pieces = [] of String
+    generation = engine.generate(messages, 2, sampling, QwenThinking.mode(nil, false), ["STOP"], nil) { |s| pieces << s }
+    pieces.join.should eq("😀")
+    generation.text.should eq("😀")
+  end
+
+  it "includes offered tools in context preflight and rejects nonpositive budgets" do
+    tok = ScriptTokenizer.new([""])
+    messages = [OpenAIServer::ChatMessage.new("user", "hello")]
+    tools = [ToolProtocol::FunctionDef.new("do_stuff", "description", nil)]
+    mode = QwenThinking.mode(nil, false)
+    probe = OpenAIServer::Engine.new(ScriptNetwork.new([0]), tok, "fixture", 10000)
+    plain_size = probe.build_prompt(messages, mode: mode).size
+    engine = OpenAIServer::Engine.new(ScriptNetwork.new([0]), tok, "fixture", plain_size + 1)
+    engine.context_error(messages, 2, mode).should be_nil
+    engine.context_error(messages, 2, mode, tools).should_not be_nil
+    engine.context_error(messages, 0, QwenThinking.mode(nil, false)).not_nil!.should contain("positive")
+    OpenAIServer.sampling(0.0, nil, 40, nil, nil).top_k.should eq(1)
+  end
+
+  it "does not dispatch completed tool calls from cancelled generations or after cancellation" do
+    tok = ScriptTokenizer.new([""])
+    executed = [] of String
+    first = AgentDemo::Tool.new("first", "", [] of AgentDemo::ToolParam) do |_args|
+      executed << "first"
+      AgentDemo.cancel!
+      "ok"
+    end
+    second = AgentDemo::Tool.new("second", "", [] of AgentDemo::ToolParam) do |_args|
+      executed << "second"
+      "ok"
+    end
+    agent = ScriptAgent.new(ScriptNetwork.new([0]), tok, [first, second])
+    agent.reply = "<tool_call><function=first></function></tool_call><tool_call><function=second></function></tool_call>"
+    begin
+      agent.cancel_after_generation = true
+      agent.chat("test")
+      executed.should be_empty
+      AgentDemo.clear_cancel!
+      agent.cancel_after_generation = false
+      agent.chat("test again")
+      executed.should eq(["first"])
+    ensure
+      AgentDemo.clear_cancel!
+    end
+  end
+end

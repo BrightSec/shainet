@@ -26,6 +26,8 @@ module SHAInet
     @m_b : SimpleMatrix | CudaMatrix? # First moment estimate for biases
     @v_w : SimpleMatrix | CudaMatrix? # Second moment estimate for weights
     @v_b : SimpleMatrix | CudaMatrix? # Second moment estimate for biases
+    @sgd_w : SimpleMatrix | CudaMatrix?
+    @sgd_b : SimpleMatrix | CudaMatrix?
 
     def initialize(in_size : Int32, @size : Int32)
       @l_size = @size
@@ -114,6 +116,8 @@ module SHAInet
         @input = @input.as(SimpleMatrix).to_cuda if @input && @input.is_a?(SimpleMatrix)
         @activations = @activations.as(SimpleMatrix).to_cuda if @activations && @activations.is_a?(SimpleMatrix)
         @sigma_primes = @sigma_primes.as(SimpleMatrix).to_cuda if @sigma_primes && @sigma_primes.is_a?(SimpleMatrix)
+        @sgd_w = @sgd_w.as(SimpleMatrix).to_cuda if @sgd_w && @sgd_w.is_a?(SimpleMatrix)
+        @sgd_b = @sgd_b.as(SimpleMatrix).to_cuda if @sgd_b && @sgd_b.is_a?(SimpleMatrix)
       end
     end
 
@@ -129,6 +133,8 @@ module SHAInet
         @input = @input.as(CudaMatrix).to_simple if @input && @input.is_a?(CudaMatrix)
         @activations = @activations.as(CudaMatrix).to_simple if @activations && @activations.is_a?(CudaMatrix)
         @sigma_primes = @sigma_primes.as(CudaMatrix).to_simple if @sigma_primes && @sigma_primes.is_a?(CudaMatrix)
+        @sgd_w = @sgd_w.as(CudaMatrix).to_simple if @sgd_w && @sgd_w.is_a?(CudaMatrix)
+        @sgd_b = @sgd_b.as(CudaMatrix).to_simple if @sgd_b && @sgd_b.is_a?(CudaMatrix)
       end
     end
 
@@ -366,6 +372,28 @@ module SHAInet
 
     # SGD with momentum weight update
     private def update_weights_sgd(learning_rate : Float64, momentum : Float64 = 0.0)
+      if momentum != 0.0
+        mat_klass = @weights.is_a?(CudaMatrix) ? CudaMatrix : SimpleMatrix
+        @sgd_w ||= mat_klass.zeros(@weights.rows, @weights.cols)
+        @sgd_b ||= mat_klass.zeros(@biases.rows, @biases.cols)
+        velocity_w = @sgd_w.not_nil!
+        velocity_b = @sgd_b.not_nil!
+        [{velocity_w, @g_w}, {velocity_b, @g_b}].each do |velocity, gradient|
+          velocity.rows.times do |r|
+            velocity.cols.times do |c|
+              velocity[r, c] = momentum * velocity[r, c] + gradient[r, c]
+            end
+          end
+        end
+        if @weights.is_a?(CudaMatrix)
+          @weights.as(CudaMatrix).weight_update!(velocity_w.as(CudaMatrix), learning_rate)
+          @biases.as(CudaMatrix).weight_update!(velocity_b.as(CudaMatrix), learning_rate)
+        else
+          @weights = @weights.as(SimpleMatrix) - velocity_w.as(SimpleMatrix) * learning_rate
+          @biases = @biases.as(SimpleMatrix) - velocity_b.as(SimpleMatrix) * learning_rate
+        end
+        return
+      end
       if @weights.is_a?(CudaMatrix)
         # GPU path: W := W - lr * ∂L/∂W
         @weights.as(CudaMatrix).weight_update!(@g_w.as(CudaMatrix), learning_rate)

@@ -80,7 +80,7 @@ module ToolProtocol
 
   # Parse the model's XML calls. Returns them in emission order.
   def self.parse_calls(text : String) : Array(Call)
-    text = text.scrub # never run a regex over invalid UTF-8 from a broken decode
+    text = without_reasoning(text.scrub)
     calls = [] of Call
     i = 0
     text.scan(/<tool_call>(.*?)<\/tool_call>/m) do |m|
@@ -106,7 +106,12 @@ module ToolProtocol
   # the model had put its preamble inside <think>, so after stripping that the visible text BEGAN with
   # <tool_call> and no prose heuristic could see anything wrong.
   def self.truncated?(text : String) : Bool
-    text.split("<tool_call>").size > text.split("</tool_call>").size
+    visible = without_reasoning(text.scrub)
+    visible.split("<tool_call>").size > visible.split("</tool_call>").size
+  end
+
+  def self.without_reasoning(text : String) : String
+    text.gsub(/<think>.*?(?:<\/think>|\z)/m, "")
   end
 
   # Turn parsed arguments into the JSON object string an OpenAI client expects in

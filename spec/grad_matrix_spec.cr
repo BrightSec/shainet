@@ -496,6 +496,26 @@ describe SHAInet::Autograd::GradMatrix do
       # dz/dx = 3
       x.grad_at(0, 0).should be_close(3.0, 1e-10)
     end
+
+    it "resets intermediate adjoints on repeated and shared-graph backward passes" do
+      x = SHAInet::Autograd::GradMatrix.from_a([[2.0]], requires_grad: true)
+      square = x.hadamard(x)
+      loss = square.sum
+      loss.backward
+      loss.backward
+      x.grad_at(0, 0).should eq(8.0)
+
+      x.zero_grad!
+      (square * 3.0).sum.backward
+      x.grad_at(0, 0).should eq(12.0)
+    end
+
+    it "accumulates explicit seeds when backward starts at a leaf" do
+      x = SHAInet::Autograd::GradMatrix.from_a([[1.0, 2.0]], requires_grad: true)
+      x.backward([2.0, 3.0])
+      x.backward([4.0, 5.0])
+      x.grad.should eq([6.0, 8.0])
+    end
   end
 
   describe "broadcasting" do

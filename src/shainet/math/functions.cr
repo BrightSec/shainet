@@ -44,15 +44,15 @@ module SHAInet
   end
 
   def self._bp_sigmoid(value : GenNum) : Float64 # Output range (-1..1)
-    ((1.0 - Math::E**(-value))/(1.0 + Math::E**(-value))).to_f64
+    Math.tanh(value.to_f64 / 2.0)
   end
 
   def self._log_sigmoid(value : GenNum) : Float64 # Output range (0..1)
-    ((Math::E**(value))/(1.0 + Math::E**(value))).to_f64
+    _sigmoid(value)
   end
 
   def self._tanh(value : GenNum) : Float64 # Output range (-1..1)
-    ((Math::E**(value) - Math::E**(-value))/(Math::E**(value) + Math::E**(-value))).to_f64
+    Math.tanh(value.to_f64)
   end
 
   def self._relu(value : GenNum) # Output range (0..inf)
@@ -72,11 +72,11 @@ module SHAInet
   end
 
   def self.softmax(array : Array(GenNum)) : Array(Float64)
-    out_array = Array(Float64).new(array.size) { 0.0 }
-    exp_sum = Float64.new(0.0)
-    array.each { |value| exp_sum += Math::E**(value) }
-    array.size.times { |i| out_array[i] += (Math::E**array[i])/exp_sum }
-    out_array
+    return [] of Float64 if array.empty?
+    max = array.max.to_f64
+    exps = array.map { |value| Math.exp(value.to_f64 - max) }
+    sum = exps.sum
+    exps.map { |value| value / sum }
   end
 
   # The input array in this case has to be the output array of the softmax function
@@ -86,15 +86,11 @@ module SHAInet
     out_array
   end
 
-  # Not working yet, do not use
   def self.log_softmax(array : Array(GenNum)) : Array(Float64)
-    out_array = Array(Float64).new(array.size) { 0.0 }
-    m = array.max # Max exponent from input array
-    exp_sum = Float64.new(0.0)
-    array.each { |value| exp_sum += Math::E**(value - m) }
-
-    array.size.times { |i| out_array[i] = (Math::E**(array[i] - m - Math.log(exp_sum, 10))) }
-    out_array
+    return [] of Float64 if array.empty?
+    max = array.max.to_f64
+    log_sum = Math.log(array.sum { |value| Math.exp(value.to_f64 - max) })
+    array.map { |value| value.to_f64 - max - log_sum }
   end
 
   # # Derivatives of activation functions # #
@@ -104,11 +100,11 @@ module SHAInet
   end
 
   def self._bp_sigmoid_prime(value : GenNum) : Float64
-    (2*Math::E**(value)/(Math::E**(value) + 1)**2).to_f64
+    (1.0 - _bp_sigmoid(value)**2) / 2.0
   end
 
   def self._log_sigmoid_prime(value : GenNum) : Float64
-    (Math::E**(value)/(Math::E**(value) + 1)**2).to_f64
+    _sigmoid_prime(value)
   end
 
   def self._tanh_prime(value : GenNum) : Float64
@@ -245,13 +241,7 @@ module SHAInet
   end
 
   def self.softmax_rows(m : SimpleMatrix)
-    result = SimpleMatrix.new(m.rows, m.cols)
-    m.rows.times do |i|
-      sum = 0.0
-      m.cols.times { |j| sum += Math.exp(m[i, j]) }
-      m.cols.times { |j| result[i, j] = Math.exp(m[i, j]) / sum }
-    end
-    result
+    m.clone.softmax_rows!
   end
 
   def self.softmax_rows(m : CudaMatrix)

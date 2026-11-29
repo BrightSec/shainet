@@ -11,6 +11,9 @@ module SHAInet
     getter norm2 : LayerNorm
     property positional_encoding : SimpleMatrix | CudaMatrix?
     property drop_percent : Int32
+    property? training : Bool = false
+    @attn_dropout_mask : SimpleMatrix | CudaMatrix? = nil
+    @ff_dropout_mask : SimpleMatrix | CudaMatrix? = nil
 
     def initialize(d_model : Int32, num_heads : Int32, ff_hidden : Int32,
                    drop_percent : Int32 = 0)
@@ -61,11 +64,11 @@ module SHAInet
               end
 
       attn = @mha.forward(input, mask)
-      TransformerDropout.apply!(attn, @drop_percent) if @drop_percent > 0
+      @attn_dropout_mask = @training && @drop_percent > 0 ? dropout_branch!(attn) : nil
       attn.add!(input)
       normed = @norm1.forward(attn).as(CudaMatrix)
       ff = @ffn.forward(normed)
-      TransformerDropout.apply!(ff, @drop_percent) if @drop_percent > 0
+      @ff_dropout_mask = @training && @drop_percent > 0 ? dropout_branch!(ff) : nil
       ff.add!(normed)
       @norm2.forward(ff).as(CudaMatrix)
     end
@@ -91,11 +94,11 @@ module SHAInet
               end
 
       attn = @mha.forward(input, mask)
-      TransformerDropout.apply!(attn, @drop_percent) if @drop_percent > 0
+      @attn_dropout_mask = @training && @drop_percent > 0 ? dropout_branch!(attn) : nil
       attn.add!(input)
       normed = @norm1.forward(attn).as(SimpleMatrix)
       ff = @ffn.forward(normed)
-      TransformerDropout.apply!(ff, @drop_percent) if @drop_percent > 0
+      @ff_dropout_mask = @training && @drop_percent > 0 ? dropout_branch!(ff) : nil
       ff.add!(normed)
       final_result = @norm2.forward(ff)
       final_result.as(SimpleMatrix)
@@ -104,10 +107,14 @@ module SHAInet
     # GPU path backward - all CudaMatrix operations
     def backward(d_out : CudaMatrix) : CudaMatrix
       d_norm2 = @norm2.backward(d_out)
-      d_ff = @ffn.backward(d_norm2).as(CudaMatrix)
+      d_ff_branch = d_norm2.as(CudaMatrix).clone
+      apply_mask!(d_ff_branch, @ff_dropout_mask.as(CudaMatrix)) if @ff_dropout_mask
+      d_ff = @ffn.backward(d_ff_branch).as(CudaMatrix)
       d_ff.add!(d_norm2.as(CudaMatrix))
       d_norm1 = @norm1.backward(d_ff).as(CudaMatrix)
-      d_attn = @mha.backward(d_norm1).as(CudaMatrix)
+      d_attn_branch = d_norm1.clone
+      apply_mask!(d_attn_branch, @attn_dropout_mask.as(CudaMatrix)) if @attn_dropout_mask
+      d_attn = @mha.backward(d_attn_branch).as(CudaMatrix)
       d_attn.add!(d_norm1.as(CudaMatrix))
       d_attn
     end
@@ -115,12 +122,49 @@ module SHAInet
     # CPU path backward - all SimpleMatrix operations
     def backward(d_out : SimpleMatrix) : SimpleMatrix
       d_norm2 = @norm2.backward(d_out)
-      d_ff = @ffn.backward(d_norm2).as(SimpleMatrix)
+      d_ff_branch = d_norm2.as(SimpleMatrix).clone
+      apply_mask!(d_ff_branch, @ff_dropout_mask.as(SimpleMatrix)) if @ff_dropout_mask
+      d_ff = @ffn.backward(d_ff_branch).as(SimpleMatrix)
       d_ff.add!(d_norm2.as(SimpleMatrix))
       d_norm1 = @norm1.backward(d_ff)
-      d_attn = @mha.backward(d_norm1).as(SimpleMatrix)
+      d_attn_branch = d_norm1.as(SimpleMatrix).clone
+      apply_mask!(d_attn_branch, @attn_dropout_mask.as(SimpleMatrix)) if @attn_dropout_mask
+      d_attn = @mha.backward(d_attn_branch).as(SimpleMatrix)
       d_attn.add!(d_norm1.as(SimpleMatrix))
       d_attn
+    end
+
+    private def dropout_branch!(branch : SimpleMatrix) : SimpleMatrix
+      raise ArgumentError.new("drop_percent must be between 0 and 100") unless 0 <= @drop_percent <= 100
+      scale = @drop_percent == 100 ? 0.0 : 1.0 / (1.0 - @drop_percent / 100.0)
+      mask = SimpleMatrix.new(branch.rows, branch.cols)
+      branch.rows.times do |r|
+        branch.cols.times do |c|
+          mask[r, c] = Random.rand < @drop_percent / 100.0 ? 0.0 : scale
+          branch[r, c] *= mask[r, c]
+        end
+      end
+      mask
+    end
+
+    private def dropout_branch!(branch : CudaMatrix) : CudaMatrix
+      mask = dropout_branch!(SimpleMatrix.ones(branch.rows, branch.cols)).to_cuda
+      apply_mask!(branch, mask)
+      mask
+    end
+
+    private def apply_mask!(gradient : SimpleMatrix, mask : SimpleMatrix)
+      gradient.rows.times do |r|
+        gradient.cols.times { |c| gradient[r, c] *= mask[r, c] }
+      end
+    end
+
+    private def apply_mask!(gradient : CudaMatrix, mask : CudaMatrix)
+      gradient.sync_to_device!("dropout_gradient") unless gradient.device_dirty?
+      mask.sync_to_device!("dropout_mask") unless mask.device_dirty?
+      CUDA.apply_gradient(gradient.device_ptr.not_nil!, gradient.device_ptr.not_nil!,
+        mask.device_ptr.not_nil!, gradient.rows * gradient.cols)
+      gradient.mark_device_dirty!
     end
 
     def apply_gradients(lr : Float64)

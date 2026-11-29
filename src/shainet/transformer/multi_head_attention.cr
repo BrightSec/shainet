@@ -331,6 +331,7 @@ module SHAInet
     def backward(d_out : SimpleMatrix)
       mat_klass = d_out.class
       x = @x.not_nil!
+      update_transposes
 
       # Gradient w.r.t. W_o
       concat = mat_klass.new(x.rows, @d_model)
@@ -405,6 +406,7 @@ module SHAInet
     # GPU path backward - all CudaMatrix operations - optimized with workspace pool
     def backward(d_out : CudaMatrix) : CudaMatrix
       x = @x.not_nil!.as(CudaMatrix)
+      update_transposes
 
       temp_grad_o = @workspace_temp_grad_o.not_nil!
       d_concat = CudaMatrix.get_workspace(x.rows, @d_model, "mha_d_concat")

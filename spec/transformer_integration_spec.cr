@@ -53,6 +53,94 @@ describe "Transformer Integration" do
   end
 
   describe "Transformer Network Training" do
+    it "matches finite-difference gradients through attention, embeddings and the output head" do
+      net = SHAInet::Network.new
+      net.add_layer(:input, 1, SHAInet.none)
+      net.add_layer(:embedding, 4, SHAInet.none, vocab_size: 6)
+      net.add_layer(:transformer, 4, num_heads: 2, ff_hidden: 8)
+      net.add_layer(:output, 6, SHAInet.identity)
+      net.fully_connect
+      net.learning_rate = 0.01
+      net.momentum = 0.0
+      emb = net.embedding_layer.not_nil!
+      block = net.transformer_layers.first.as(SHAInet::TransformerLayer)
+      head = net.output_layers.first
+      if SHAInet::CUDA.fully_available?
+        emb.to_gpu!
+        block.to_gpu!
+        head.to_gpu!
+      end
+      [emb.embeddings, head.weights, block.mha.w_q, block.mha.w_k, block.mha.w_v,
+       block.mha.w_o, block.ffn.w1, block.ffn.w2].each_with_index do |matrix, index|
+        matrix.rows.times do |r|
+          matrix.cols.times { |c| matrix[r, c] = 0.15 * Math.sin(index + r * 3.0 + c * 0.7) }
+        end
+      end
+      [head.biases, block.ffn.b1, block.ffn.b2].each do |matrix|
+        matrix.rows.times { |r| matrix.cols.times { |c| matrix[r, c] = 0.0 } }
+      end
+      data = [[[[1.0], [1.0], [2.0]], [4.0]]]
+      input = SHAInet::SimpleMatrix.from_a(data[0][0].as(Array(Array(Float64))))
+      input = input.to_cuda if SHAInet::CUDA.fully_available?
+      loss = -> { -SHAInet.log_softmax(net.run(input, stealth: true).to_a.last)[4] }
+      entries = [{emb.embeddings, 1, 0}, {head.weights, 2, 4}, {block.mha.w_q, 1, 3}]
+      originals = entries.map { |matrix, r, c| matrix[r, c].to_f64 }
+      epsilon = 0.001
+      numerical = entries.map do |matrix, r, c|
+        original = matrix[r, c]
+        matrix[r, c] = original + epsilon
+        plus = loss.call
+        matrix[r, c] = original - epsilon
+        minus = loss.call
+        matrix[r, c] = original
+        (plus - minus) / (2.0 * epsilon)
+      end
+      net.train(data, :sgd, :c_ent_sm, epochs: 1, error_threshold: -1.0)
+      updated = [emb.embeddings[1, 0], head.weights[2, 4], block.mha.w_q[1, 3]]
+      numerical.each_with_index do |expected, i|
+        ((originals[i] - updated[i]) / net.learning_rate).should be_close(expected, 5e-4)
+      end
+    end
+
+    it "updates last-token projection and repeated embeddings on a short sequence" do
+      net = SHAInet::Network.new
+      net.add_layer(:input, 1, SHAInet.none)
+      net.add_layer(:embedding, 4, SHAInet.none, vocab_size: 6)
+      net.add_layer(:transformer, 4, num_heads: 2, ff_hidden: 8)
+      net.add_layer(:output, 6, SHAInet.identity)
+      net.fully_connect
+      net.learning_rate = 0.02
+      net.momentum = 0.0
+      head = net.output_layers.last
+      emb = net.hidden_layers.first.as(SHAInet::EmbeddingLayer)
+      before_w = head.weights.to_a
+      before_emb = emb.embeddings.to_a
+      data = [[[[1.0], [1.0], [3.0]], [4.0]]]
+      net.train(data, :sgdm, :c_ent_sm, epochs: 1, mini_batch_size: 1)
+      head.weights.to_a.should_not eq(before_w)
+      emb.embeddings.to_a.should_not eq(before_emb)
+      emb.embeddings[0, 0].should eq(before_emb[0][0])
+    end
+
+    it "reduces categorical loss with an actual transformer and repeated tokens" do
+      net = SHAInet::Network.new
+      net.add_layer(:input, 1, SHAInet.none)
+      net.add_layer(:embedding, 4, SHAInet.none, vocab_size: 6)
+      net.add_layer(:transformer, 4, num_heads: 2, ff_hidden: 8)
+      net.add_layer(:output, 6, SHAInet.identity)
+      net.fully_connect
+      net.learning_rate = 0.01
+      net.momentum = 0.0
+      data = [[[[1.0], [1.0], [2.0]], [4.0]]]
+      matrix = SHAInet::SimpleMatrix.from_a(data[0][0].as(Array(Array(Float64))))
+      input = SHAInet::CUDA.fully_available? ? matrix.to_cuda : matrix
+      logits = net.run(input).to_a.last
+      before = -SHAInet.log_softmax(logits)[4]
+      net.train(data, :sgdm, :c_ent_sm, epochs: 30, mini_batch_size: 1, error_threshold: -1.0)
+      after = -SHAInet.log_softmax(net.run(input).to_a.last)[4]
+      after.should be < before
+    end
+
     it "should train a small transformer model without errors" do
       # Create a simple test dataset
       text = "the cat sat on the mat the dog ran in the park"

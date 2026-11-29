@@ -151,12 +151,25 @@ describe OpenAIResponses do
       r["status"].should eq("completed")
       r["output_text"].should eq("hi")
       types = r["output"].as_a.map(&.["type"].as_s)
-      types.should eq(["message", "function_call", "reasoning"])
-      r["output"][0]["content"][0]["text"].should eq("hi")
-      r["output"][1]["call_id"].should eq("call_1")
-      r["output"][1]["arguments"].should eq(%({"path":"a"}))
+      types.should eq(["reasoning", "message", "function_call"])
+      r["output"][1]["content"][0]["text"].should eq("hi")
+      r["output"][2]["call_id"].should eq("call_1")
+      r["output"][2]["arguments"].should eq(%({"path":"a"}))
       r["usage"]["total_tokens"].should eq(15)
       r["incomplete_details"].raw.should be_nil
+    end
+
+    it "round-trips reasoning with its own assistant answer, not the next one" do
+      first = JSON.parse(OpenAIResponses::Builder.new("m").response_json(
+        status: "completed", text: "answer one", reasoning: "thought one"))
+      echoed = first["output"].as_a.dup
+      echoed << JSON.parse(%({"type":"message","role":"user","content":"next"}))
+      echoed << JSON.parse(%({"type":"message","role":"assistant","content":"answer two"}))
+      messages = OpenAIResponses.parse_input(JSON.parse(echoed.to_json))
+      messages[0].reasoning.should eq("thought one")
+      messages[0].content.should eq("answer one")
+      messages[-1].reasoning.should be_nil
+      messages[-1].content.should eq("answer two")
     end
 
     it "marks a length-limited response incomplete" do
