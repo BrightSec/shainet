@@ -62,10 +62,11 @@ module SHAInet
       end
 
       def backward(initial_grad : Float64 = 1.0)
-        build_topology(self, Set(Tensor).new).reverse_each do |t|
-          if t == self
-            t.grad += initial_grad
-          end
+        topology = build_topology(self, Set(Tensor).new)
+        # Intermediate adjoints belong to this pass; only leaf gradients accumulate.
+        topology.each { |t| t.grad = 0.0 unless t.parents.empty? }
+        @grad += initial_grad
+        topology.reverse_each do |t|
           t.backward_fn.try &.call(t.grad)
         end
       end

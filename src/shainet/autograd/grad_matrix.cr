@@ -844,19 +844,19 @@ module SHAInet
 
       # Perform backward pass starting from this tensor
       def backward(initial_grad : Array(Float64)? = nil)
-        # Initialize gradient for this tensor
+        if (g = @grad) && initial_grad
+          raise ArgumentError.new("Initial grad size mismatch") unless initial_grad.size == g.size
+        end
+        topo = build_topo
+        # Retain leaf accumulation, but never propagate an earlier pass's adjoints.
+        topo.each { |node| node.zero_grad! unless node.leaf? }
         if g = @grad
           if initial_grad
-            raise ArgumentError.new("Initial grad size mismatch") unless initial_grad.size == g.size
-            initial_grad.each_with_index { |v, i| g[i] = v }
+            initial_grad.each_with_index { |v, i| g[i] += v }
           else
-            # Default: assume this is a scalar loss, gradient = 1
-            g.fill(1.0)
+            g.map! { |v| v + 1.0 }
           end
         end
-
-        # Build topological order
-        topo = build_topo
 
         # Execute backward functions in reverse topological order
         topo.reverse_each do |node|

@@ -359,8 +359,10 @@ module OpenAIServer
     # no longer possible and the client would get a stream that simply dies. Re-tokenizing the prompt
     # to answer this costs a fraction of one token's generation.
     def context_error(messages : Array(ChatMessage), max_tokens : Int32?,
-                      mode : QwenThinking::Mode = QwenThinking.mode(nil)) : String?
-      OpenAIServer.context_message(@max_context, build_prompt(messages, mode: mode).size, max_tokens)
+                      mode : QwenThinking::Mode = QwenThinking.mode(nil),
+                      tools : Array(ToolProtocol::FunctionDef) = [] of ToolProtocol::FunctionDef,
+                      forced_tool : String? = nil) : String?
+      OpenAIServer.context_message(@max_context, build_prompt(messages, tools, forced_tool, mode).size, max_tokens)
     end
 
     # `max_tokens` is the OpenAI limit (max_completion_tokens / max_output_tokens): an upper bound on
@@ -446,7 +448,7 @@ module OpenAIServer
 
           # Honor user-supplied stop sequences: cut at the first occurrence.
           if si = first_stop_index(text, stop_strings)
-            piece = text.byte_slice(emitted, si - emitted).scrub
+            piece = text.byte_slice(emitted, Math.max(si - emitted, 0)).scrub
             block.call(piece) unless piece.empty?
             text = text.byte_slice(0, si)
             emitted = text.bytesize
@@ -454,10 +456,21 @@ module OpenAIServer
             return false
           end
 
-          piece = text.byte_slice(emitted)
+          safe_end = text.bytesize
+          stop_strings.each do |stop|
+            next if stop.empty?
+            max_prefix = Math.min(stop.bytesize - 1, text.bytesize)
+            max_prefix.downto(1) do |len|
+              if text.byte_slice(text.bytesize - len, len) == stop.byte_slice(0, len)
+                safe_end = Math.min(safe_end, text.bytesize - len)
+                break
+              end
+            end
+          end
+          piece = text.byte_slice(emitted, Math.max(0, safe_end - emitted))
           if piece.valid_encoding?
             block.call(piece) unless piece.empty?
-            emitted = text.bytesize
+            emitted = safe_end
           end
           generated.size < limit
         end
@@ -653,10 +666,11 @@ module OpenAIServer
   def sampling(temperature : Float64?, top_p : Float64?, top_k : Int32?,
                presence : Float64?, frequency : Float64?) : Sampling
     t = temperature || QwenThinking::TEMPERATURE
-    t = 0.01 if t <= 0.0 # the sampler requires > 0; 0.01 is effectively greedy
+    t = 1.0 if t == 0.0
     p = top_p || QwenThinking::TOP_P
     p = 1.0 unless 0.0 < p <= 1.0
     k = top_k || QwenThinking::TOP_K
+    k = 1 if temperature == 0.0
     k = QwenThinking::TOP_K if k < 1
     Sampling.new(t, p, k, presence || 0.0, frequency || 0.0)
   end
@@ -683,6 +697,7 @@ module OpenAIServer
   # (bright-agent asks for 32768) would otherwise be refused once the history passed 32K, with room
   # still left to answer.
   def context_message(max_context : Int32, prompt : Int32, max_tokens : Int32?) : String?
+    return "'max_tokens' must be positive." if max_tokens && max_tokens <= 0
     return if prompt < max_context
     "This model's maximum context length is #{max_context} tokens, but the prompt alone is " \
     "#{prompt} tokens. Shorten the messages."
@@ -874,522 +889,546 @@ module OpenAIServer
       [] of String
     end
   end
+
+  # Shared by the HTTP handler and specs; the generation callback supplies complete raw pieces,
+  # including any thought primer that Engine emitted before sampling.
+  class ResponsesStream
+    def initialize(@rb : OpenAIResponses::Builder, @ev : OpenAIResponses::EventWriter,
+                   @json_format : Bool)
+      @answer = OpenAIResponses::AnswerStream.new(->(raw : String) { OpenAIServer.split_reasoning(raw)[1] })
+      @started_msg = false
+      @reasoning_emitted = false
+      @raw = ""
+    end
+
+    def feed(piece : String)
+      @raw += piece
+      return if @json_format
+      delta = @answer.feed(piece)
+      emit_reasoning(OpenAIServer.split_reasoning(@raw)[0]) unless delta.empty?
+      send_delta(delta)
+    end
+
+    def finish(gen : Generation, text : String, calls : Array(OpenAIResponses::OutputCall))
+      emit_reasoning(gen.reasoning) unless @started_msg
+      send_delta(@answer.advance(text))
+      message_index = @reasoning_emitted ? 1 : 0
+      index = message_index
+      if @started_msg
+        @ev.emit("response.output_text.done") do |j|
+          j.field "item_id", @rb.msg_id
+          j.field "output_index", message_index
+          j.field "content_index", 0
+          j.field "text", text
+        end
+        @ev.emit("response.content_part.done") do |j|
+          j.field "item_id", @rb.msg_id
+          j.field "output_index", message_index
+          j.field "content_index", 0
+          j.field("part") { @rb.text_part(j, text) }
+        end
+        @ev.emit("response.output_item.done") do |j|
+          j.field "output_index", message_index
+          j.field("item") { @rb.message_item(j, text, "completed") }
+        end
+        index += 1
+      end
+      calls.each do |c|
+        @ev.emit("response.output_item.added") do |j|
+          j.field "output_index", index
+          j.field("item") { @rb.call_item(j, c, "in_progress", "") }
+        end
+        @ev.emit("response.function_call_arguments.delta") do |j|
+          j.field "item_id", @rb.fc_id(c)
+          j.field "output_index", index
+          j.field "delta", c.arguments
+        end
+        @ev.emit("response.function_call_arguments.done") do |j|
+          j.field "item_id", @rb.fc_id(c)
+          j.field "output_index", index
+          j.field "arguments", c.arguments
+        end
+        @ev.emit("response.output_item.done") do |j|
+          j.field "output_index", index
+          j.field("item") { @rb.call_item(j, c, "completed") }
+        end
+        index += 1
+      end
+      incomplete = gen.finish_reason == "length"
+      @ev.emit(incomplete ? "response.incomplete" : "response.completed") do |j|
+        j.field("response") do
+          @rb.response(j, incomplete ? "incomplete" : "completed", text, gen.reasoning, calls,
+            {gen.prompt_tokens, gen.completion_tokens}, incomplete)
+        end
+      end
+    end
+
+    private def emit_reasoning(reasoning : String)
+      return if @reasoning_emitted || reasoning.empty?
+      @reasoning_emitted = true
+      @ev.emit("response.output_item.added") do |j|
+        j.field "output_index", 0
+        j.field("item") { @rb.reasoning_item(j, reasoning) }
+      end
+      @ev.emit("response.output_item.done") do |j|
+        j.field "output_index", 0
+        j.field("item") { @rb.reasoning_item(j, reasoning) }
+      end
+    end
+
+    private def send_delta(delta : String)
+      return if delta.empty?
+      message_index = @reasoning_emitted ? 1 : 0
+      unless @started_msg
+        @started_msg = true
+        @ev.emit("response.output_item.added") do |j|
+          j.field "output_index", message_index
+          j.field("item") { @rb.message_item(j, "", "in_progress") }
+        end
+        @ev.emit("response.content_part.added") do |j|
+          j.field "item_id", @rb.msg_id
+          j.field "output_index", message_index
+          j.field "content_index", 0
+          j.field("part") { @rb.text_part(j, "") }
+        end
+      end
+      @ev.emit("response.output_text.delta") do |j|
+        j.field "item_id", @rb.msg_id
+        j.field "output_index", message_index
+        j.field "content_index", 0
+        j.field "delta", delta
+      end
+    end
+  end
 end
 
 # =============================================================================
 # Entry point
 # =============================================================================
 
-model_dir = ARGV[0]?
-port = (ARGV[1]? || "8080").to_i
-host = ARGV[2]? || "127.0.0.1"
+{% unless @top_level.has_constant?("Spec") || flag?(:example_spec) %}
+  model_dir = ARGV[0]?
+  port = (ARGV[1]? || "8080").to_i
+  host = ARGV[2]? || "127.0.0.1"
 
-# Accept the same three model forms the agent does: a SafeTensors directory, a .gguf FILE, or an Ollama
-# model name.
-#
-# The server only ever accepted a directory, so pointing it at the .gguf everything else in this repo
-# runs was rejected by the usage check -- and passing the containing directory instead got further and
-# then failed looking for config.json, which reads like a corrupt download rather than a server that
-# does not support the format. Same resolution, same tokenizer split, so the two entry points cannot
-# drift on which models they accept.
-gguf_mode = false
-# The name clients will ask for. For an Ollama model this must be the Ollama name, not the resolved
-# blob path: the blob is named by its digest, and advertising "sha256-..." in /v1/models made clients
-# that validate their configured model against that list (bright-agent) refuse to start.
-ollama_name : String? = nil
-if model_dir && SHAInet::OllamaResolve.ollama_name?(model_dir)
-  resolved = SHAInet::OllamaResolve.resolve(model_dir)
-  unless resolved
-    STDERR.puts "Ollama model '#{model_dir}' not found. Is it pulled?"
-    exit 1
-  end
-  STDERR.puts "Resolved Ollama '#{model_dir}' -> #{resolved}"
-  ollama_name = model_dir
-  model_dir = resolved
-  gguf_mode = true
-elsif model_dir && File.file?(model_dir)
-  gguf_mode = true
-end
-
-unless model_dir && (Dir.exists?(model_dir) || File.file?(model_dir))
-  STDERR.puts "Usage: openai_server <model-dir | gguf-file | ollama-name> [port] [host]"
-  STDERR.puts "  openai_server ~/models/Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf 8080"
-  STDERR.puts "  openai_server qwen3.8:27b"
-  STDERR.puts "  openai_server ~/models/Qwen3-0.6B        # SafeTensors directory"
-  exit 1
-end
-
-# --- Load model (same knobs as llama_chat.cr) ---
-STDERR.puts "Loading model from #{model_dir}..."
-t = Time.instant
-quantize = SHAInet::CUDA.fully_available? && !ENV["SHAINET_FP32"]?
-# Same load-time defaults as the agent: Q4 and MoE offload are what a large model needs to fit on one
-# consumer GPU, so they are on unless opted out (SHAINET_Q8=1, SHAINET_MOE_OFFLOAD=0). SHAINET_Q4 is
-# still accepted but is now the default.
-ENV["SHAINET_MOE_OFFLOAD"] = "1" unless ENV.has_key?("SHAINET_MOE_OFFLOAD")
-bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
-mode = ENV["SHAINET_FP32"]? ? "fp32" : "Q#{bits}"
-offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
-# q4 KV cache, as in the agent: 4-bit rows with rotated keys, 144 bytes per head per position at
-# head_dim 256 against fp8's 256, which is what lets the default context be 128K. SHAINET_KV_DTYPE=fp8
-# or f16 opts out.
-ENV["SHAINET_KV_DTYPE"] ||= "q4"
-STDERR.puts "  Mode: #{mode}#{offload ? " (MoE offload)" : ""}"
-
-# Decide the context BEFORE loading, and tell the loader.
-#
-# The loader sizes its KV reserve from SHAINET_MAX_CONTEXT at load time, so a context decided after
-# the model is in memory is a context the loader never reserved for. The agent had exactly this bug:
-# two independent defaults that happened to agree, and when they disagreed the symptom was an OOM
-# part-way through a conversation rather than an error at startup. A server is worse off than the
-# agent here, because it will accept whatever prompt a client sends.
-#
-# 131072 by default, with the q4 cache: on a 16 GB card the 27B still places all 64 layers, and a
-# 127.8K-token prefill completed with 402 MB free. With SHAINET_KV_DTYPE=fp8 use 65536.
-server_context = (ENV["SHAINET_SERVER_CONTEXT"]? || ENV["SHAINET_MAX_CONTEXT"]? || "131072").to_i
-ENV["SHAINET_MAX_CONTEXT"] = server_context.to_s
-STDERR.puts "  Context: #{server_context} tok (KV reserved for this at load)"
-
-# MTP speculative decoding, as in the agent: the draft head comes from SHAINET_MTP, a matching
-# mtp-*.gguf under ~/models, or the model file itself. Found BEFORE loading so the loader reserves
-# VRAM for it (it drops the head rather than push trunk layers to the CPU). SHAINET_SPEC_K sets the
-# draft tokens per step (default 3); 0 turns speculation off.
-spec_k = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 3).clamp(0, 7)
-if gguf_mode && spec_k > 0 && !ENV["SHAINET_MTP"]?
-  if sidecar = SHAInet::HFLoader.find_mtp_sidecar(model_dir)
-    ENV["SHAINET_MTP"] = sidecar
-  end
-end
-
-net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
-if gguf_mode && spec_k > 0
-  mtp_src = ENV["SHAINET_MTP"]? || model_dir
-  if File.file?(mtp_src) && (head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, server_context))
-    net.mtp = head
-    STDERR.puts "  MTP draft head from #{File.basename(mtp_src)}, #{spec_k} draft tokens per step"
-  elsif SHAInet::HFLoader.mtp_declined?
-    STDERR.puts "  MTP draft head left out: no VRAM for it beside the full trunk"
-  end
-end
-# A GGUF carries its own tokenizer; there is no tokenizer.json beside it. Reading one unconditionally
-# is what turned "this format is not supported here" into a missing-file error about the wrong file.
-tokenizer =
-  if gguf_mode
-    SHAInet::GGUF.extract_tokenizer(model_dir)
-  else
-    path = ENV["SHAINET_TOKENIZER_PATH"]? || File.join(model_dir, "tokenizer.json")
-    unless File.exists?(path)
-      STDERR.puts "Error: tokenizer.json not found at #{path} (set SHAINET_TOKENIZER_PATH to override)."
+  # Accept the same three model forms the agent does: a SafeTensors directory, a .gguf FILE, or an Ollama
+  # model name.
+  #
+  # The server only ever accepted a directory, so pointing it at the .gguf everything else in this repo
+  # runs was rejected by the usage check -- and passing the containing directory instead got further and
+  # then failed looking for config.json, which reads like a corrupt download rather than a server that
+  # does not support the format. Same resolution, same tokenizer split, so the two entry points cannot
+  # drift on which models they accept.
+  gguf_mode = false
+  # The name clients will ask for. For an Ollama model this must be the Ollama name, not the resolved
+  # blob path: the blob is named by its digest, and advertising "sha256-..." in /v1/models made clients
+  # that validate their configured model against that list (bright-agent) refuse to start.
+  ollama_name : String? = nil
+  if model_dir && SHAInet::OllamaResolve.ollama_name?(model_dir)
+    resolved = SHAInet::OllamaResolve.resolve(model_dir)
+    unless resolved
+      STDERR.puts "Ollama model '#{model_dir}' not found. Is it pulled?"
       exit 1
     end
-    SHAInet::BPETokenizer.from_hf(path)
+    STDERR.puts "Resolved Ollama '#{model_dir}' -> #{resolved}"
+    ollama_name = model_dir
+    model_dir = resolved
+    gguf_mode = true
+  elsif model_dir && File.file?(model_dir)
+    gguf_mode = true
   end
-STDERR.puts "Loaded in #{(Time.instant - t).total_seconds.round(1)}s (vocab #{tokenizer.vocab.size})"
 
-# Size the MoE expert cache to leave room for the KV cache, as the agent does. Without this the cache
-# defaults to 70% of free VRAM and competes with the context the loader just reserved for.
-# SHAINET_EXPERT_CACHE_MB overrides (0 disables). Dense models have no experts, so nothing is reserved.
-has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
-if has_moe && offload && !ENV["SHAINET_EXPERT_CACHE_MB"]? && (info = SHAInet::CUDA.memory_info)
-  kv_reserve = server_context.to_u64 * 128_u64 * 1024_u64
-  reserve = 6_u64 * 1024 * 1024 * 1024 + kv_reserve
-  free = info[:free]
-  budget_mb = free > reserve ? ((free - reserve) // (1024_u64 * 1024_u64)) : 0_u64
-  ENV["SHAINET_EXPERT_CACHE_MB"] = budget_mb.to_s
-  STDERR.puts "  Expert cache budget: #{budget_mb} MB " \
-              "(free #{free // (1024*1024)} MB − 6GB − #{kv_reserve // (1024*1024)} MB for #{server_context} tok context)"
-end
+  unless model_dir && (Dir.exists?(model_dir) || File.file?(model_dir))
+    STDERR.puts "Usage: openai_server <model-dir | gguf-file | ollama-name> [port] [host]"
+    STDERR.puts "  openai_server ~/models/Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf 8080"
+    STDERR.puts "  openai_server qwen3.8:27b"
+    STDERR.puts "  openai_server ~/models/Qwen3-0.6B        # SafeTensors directory"
+    exit 1
+  end
 
-# Clients display and echo this, so drop the .gguf extension rather than advertising a filename.
-model_name = ollama_name || File.basename(model_dir.rstrip("/")).sub(/\.gguf$/i, "")
-# Every id /v1/models lists for this one model. A namespaced Ollama name is also listed without its
-# namespace ("incu6us/qwen3.8-gsq:27b-iq3_s" and "qwen3.8-gsq:27b-iq3_s"), since clients are
-# configured with either form.
-model_ids = [model_name]
-if (n = ollama_name) && n.includes?("/")
-  model_ids << n.split("/").last
-end
-engine = OpenAIServer::Engine.new(net, tokenizer, model_name, server_context)
-engine.spec_k = spec_k
+  # --- Load model (same knobs as llama_chat.cr) ---
+  STDERR.puts "Loading model from #{model_dir}..."
+  t = Time.instant
+  quantize = SHAInet::CUDA.fully_available? && !ENV["SHAINET_FP32"]?
+  # Same load-time defaults as the agent: Q4 and MoE offload are what a large model needs to fit on one
+  # consumer GPU, so they are on unless opted out (SHAINET_Q8=1, SHAINET_MOE_OFFLOAD=0). SHAINET_Q4 is
+  # still accepted but is now the default.
+  ENV["SHAINET_MOE_OFFLOAD"] = "1" unless ENV.has_key?("SHAINET_MOE_OFFLOAD")
+  bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
+  mode = ENV["SHAINET_FP32"]? ? "fp32" : "Q#{bits}"
+  offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
+  # q4 KV cache, as in the agent: 4-bit rows with rotated keys, 144 bytes per head per position at
+  # head_dim 256 against fp8's 256, which is what lets the default context be 128K. SHAINET_KV_DTYPE=fp8
+  # or f16 opts out.
+  ENV["SHAINET_KV_DTYPE"] ||= "q4"
+  STDERR.puts "  Mode: #{mode}#{offload ? " (MoE offload)" : ""}"
 
-api_key = ENV["SHAINET_API_KEY"]?
-# Token limit for a request that sends none. Unset by default, as on OpenAI: generation may then use
-# the room left in the context window. A fixed default cut reasoning models off mid-thought and
-# returned empty replies to clients that never asked for a limit. SHAINET_MAX_TOKENS sets one.
-default_max_tokens = ENV["SHAINET_MAX_TOKENS"]?.try(&.to_i?)
+  # Decide the context BEFORE loading, and tell the loader.
+  #
+  # The loader sizes its KV reserve from SHAINET_MAX_CONTEXT at load time, so a context decided after
+  # the model is in memory is a context the loader never reserved for. The agent had exactly this bug:
+  # two independent defaults that happened to agree, and when they disagreed the symptom was an OOM
+  # part-way through a conversation rather than an error at startup. A server is worse off than the
+  # agent here, because it will accept whatever prompt a client sends.
+  #
+  # 131072 by default, with the q4 cache: on a 16 GB card the 27B still places all 64 layers, and a
+  # 127.8K-token prefill completed with 402 MB free. With SHAINET_KV_DTYPE=fp8 use 65536.
+  server_context = (ENV["SHAINET_SERVER_CONTEXT"]? || ENV["SHAINET_MAX_CONTEXT"]? || "131072").to_i
+  ENV["SHAINET_MAX_CONTEXT"] = server_context.to_s
+  STDERR.puts "  Context: #{server_context} tok (KV reserved for this at load)"
 
-authorized = ->(req : HTTP::Request) : Bool {
-  return true unless k = api_key
-  req.headers["Authorization"]? == "Bearer #{k}"
-}
-
-server = HTTP::Server.new do |ctx|
-  req = ctx.request
-  res = ctx.response
-  started = Time.instant
-  peer = req.remote_address.try(&.to_s) || "-"
-
-  begin
-    unless authorized.call(req)
-      res.status = HTTP::Status::UNAUTHORIZED
-      res.content_type = "application/json"
-      res.print OpenAIServer.error_json("Missing or invalid API key.", "invalid_request_error")
-      next
+  # MTP speculative decoding, as in the agent: the draft head comes from SHAINET_MTP, a matching
+  # mtp-*.gguf under ~/models, or the model file itself. Found BEFORE loading so the loader reserves
+  # VRAM for it (it drops the head rather than push trunk layers to the CPU). SHAINET_SPEC_K sets the
+  # draft tokens per step (default 3); 0 turns speculation off.
+  spec_k = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 3).clamp(0, 7)
+  if gguf_mode && spec_k > 0 && !ENV["SHAINET_MTP"]?
+    if sidecar = SHAInet::HFLoader.find_mtp_sidecar(model_dir)
+      ENV["SHAINET_MTP"] = sidecar
     end
+  end
 
-    # Accept routes with or without the `/v1` prefix: some OpenAI clients are
-    # configured with a base URL that already includes `/v1`, others without.
-    route = req.path.sub(/^\/v1/, "")
+  net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
+  if gguf_mode && spec_k > 0
+    mtp_src = ENV["SHAINET_MTP"]? || model_dir
+    if File.file?(mtp_src) && (head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, server_context))
+      net.mtp = head
+      STDERR.puts "  MTP draft head from #{File.basename(mtp_src)}, #{spec_k} draft tokens per step"
+    elsif SHAInet::HFLoader.mtp_declined?
+      STDERR.puts "  MTP draft head left out: no VRAM for it beside the full trunk"
+    end
+  end
+  # A GGUF carries its own tokenizer; there is no tokenizer.json beside it. Reading one unconditionally
+  # is what turned "this format is not supported here" into a missing-file error about the wrong file.
+  tokenizer =
+    if gguf_mode
+      SHAInet::GGUF.extract_tokenizer(model_dir)
+    else
+      path = ENV["SHAINET_TOKENIZER_PATH"]? || File.join(model_dir, "tokenizer.json")
+      unless File.exists?(path)
+        STDERR.puts "Error: tokenizer.json not found at #{path} (set SHAINET_TOKENIZER_PATH to override)."
+        exit 1
+      end
+      SHAInet::BPETokenizer.from_hf(path)
+    end
+  STDERR.puts "Loaded in #{(Time.instant - t).total_seconds.round(1)}s (vocab #{tokenizer.vocab.size})"
 
-    case {req.method, route}
-    when {"GET", "/health"}
-      res.content_type = "application/json"
-      res.print %({"status":"ok"})
-    when {"GET", "/models"}
-      res.content_type = "application/json"
-      models = JSON.build do |j|
-        j.object do
-          j.field "object", "list"
-          j.field "data" do
-            j.array do
-              model_ids.each do |mid|
-                j.object do
-                  j.field "id", mid
-                  j.field "object", "model"
-                  j.field "created", Time.utc.to_unix
-                  j.field "owned_by", "shainet"
+  # Size the MoE expert cache to leave room for the KV cache, as the agent does. Without this the cache
+  # defaults to 70% of free VRAM and competes with the context the loader just reserved for.
+  # SHAINET_EXPERT_CACHE_MB overrides (0 disables). Dense models have no experts, so nothing is reserved.
+  has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
+  if has_moe && offload && !ENV["SHAINET_EXPERT_CACHE_MB"]? && (info = SHAInet::CUDA.memory_info)
+    kv_reserve = server_context.to_u64 * 128_u64 * 1024_u64
+    reserve = 6_u64 * 1024 * 1024 * 1024 + kv_reserve
+    free = info[:free]
+    budget_mb = free > reserve ? ((free - reserve) // (1024_u64 * 1024_u64)) : 0_u64
+    ENV["SHAINET_EXPERT_CACHE_MB"] = budget_mb.to_s
+    STDERR.puts "  Expert cache budget: #{budget_mb} MB " \
+                "(free #{free // (1024*1024)} MB − 6GB − #{kv_reserve // (1024*1024)} MB for #{server_context} tok context)"
+  end
+
+  # Clients display and echo this, so drop the .gguf extension rather than advertising a filename.
+  model_name = ollama_name || File.basename(model_dir.rstrip("/")).sub(/\.gguf$/i, "")
+  # Every id /v1/models lists for this one model. A namespaced Ollama name is also listed without its
+  # namespace ("incu6us/qwen3.8-gsq:27b-iq3_s" and "qwen3.8-gsq:27b-iq3_s"), since clients are
+  # configured with either form.
+  model_ids = [model_name]
+  if (n = ollama_name) && n.includes?("/")
+    model_ids << n.split("/").last
+  end
+  engine = OpenAIServer::Engine.new(net, tokenizer, model_name, server_context)
+  engine.spec_k = spec_k
+
+  api_key = ENV["SHAINET_API_KEY"]?
+  # Token limit for a request that sends none. Unset by default, as on OpenAI: generation may then use
+  # the room left in the context window. A fixed default cut reasoning models off mid-thought and
+  # returned empty replies to clients that never asked for a limit. SHAINET_MAX_TOKENS sets one.
+  default_max_tokens = ENV["SHAINET_MAX_TOKENS"]?.try(&.to_i?)
+
+  authorized = ->(req : HTTP::Request) : Bool {
+    return true unless k = api_key
+    req.headers["Authorization"]? == "Bearer #{k}"
+  }
+
+  server = HTTP::Server.new do |ctx|
+    req = ctx.request
+    res = ctx.response
+    started = Time.instant
+    peer = req.remote_address.try(&.to_s) || "-"
+
+    begin
+      unless authorized.call(req)
+        res.status = HTTP::Status::UNAUTHORIZED
+        res.content_type = "application/json"
+        res.print OpenAIServer.error_json("Missing or invalid API key.", "invalid_request_error")
+        next
+      end
+
+      # Accept routes with or without the `/v1` prefix: some OpenAI clients are
+      # configured with a base URL that already includes `/v1`, others without.
+      route = req.path.sub(/^\/v1/, "")
+
+      case {req.method, route}
+      when {"GET", "/health"}
+        res.content_type = "application/json"
+        res.print %({"status":"ok"})
+      when {"GET", "/models"}
+        res.content_type = "application/json"
+        models = JSON.build do |j|
+          j.object do
+            j.field "object", "list"
+            j.field "data" do
+              j.array do
+                model_ids.each do |mid|
+                  j.object do
+                    j.field "id", mid
+                    j.field "object", "model"
+                    j.field "created", Time.utc.to_unix
+                    j.field "owned_by", "shainet"
+                  end
                 end
               end
             end
           end
         end
-      end
-      res.print models
-    when {"POST", "/chat/completions"}
-      body = req.body.try(&.gets_to_end) || ""
-      request =
-        begin
-          OpenAIServer::ChatCompletionRequest.from_json(body)
-        rescue ex : JSON::ParseException | ArgumentError
+        res.print models
+      when {"POST", "/chat/completions"}
+        body = req.body.try(&.gets_to_end) || ""
+        request =
+          begin
+            OpenAIServer::ChatCompletionRequest.from_json(body)
+          rescue ex : JSON::ParseException | ArgumentError
+            res.status = HTTP::Status::BAD_REQUEST
+            res.content_type = "application/json"
+            res.print OpenAIServer.error_json("Invalid request body: #{ex.message}")
+            next
+          end
+
+        if request.messages.empty?
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("'messages' must not be empty.")
+          next
+        end
+
+        max_tokens = request.max_completion_tokens || request.max_tokens || default_max_tokens
+        # Defaults are Qwen3.8's recommended thinking-mode sampling; a client's own values win.
+        sampling = OpenAIServer.sampling(request.temperature, request.top_p, request.top_k,
+          request.presence_penalty, request.frequency_penalty)
+        effort_mode = OpenAIServer.thinking_mode(request.reasoning_effort, request.enable_thinking)
+        if effort_mode.is_a?(String)
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(effort_mode)
+          next
+        end
+        think = effort_mode.as(QwenThinking::Mode)
+        stops = OpenAIServer.normalize_stop(request.stop)
+        model = request.model || model_name
+
+        # What the caller actually asked for. Logged before generation rather than after, so a request that
+        # hangs or dies mid-way still shows what it was -- which is the case where you most want to know.
+        # Message ROLES rather than content: the shape is what explains a bad answer (a missing system
+        # message, a tool result that never arrived), and prompts are the caller's data, not ours to spill
+        # into a log file.
+        OpenAIServer::Log.info do
+          roles = request.messages.map(&.role).join(">")
+          tool_names = request.tool_defs.map(&.name)
+          "#{peer} chat model=#{model} msgs=#{request.messages.size} [#{roles}] " \
+          "max_tokens=#{max_tokens || "none"} #{OpenAIServer.describe(sampling, think)}" \
+          "#{request.stream? ? " stream" : ""}" \
+          "#{tool_names.empty? ? "" : " tools=#{tool_names.join(",")}"}" \
+          "#{request.forced_tool ? " forced=#{request.forced_tool}" : ""}" \
+          "#{stops.empty? ? "" : " stops=#{stops.size}"}"
+        end
+
+        if msg = engine.context_error(request.messages, max_tokens, think, request.tool_defs, request.forced_tool)
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(msg, "context_length_exceeded")
+          next
+        end
+
+        if request.stream?
+          res.content_type = "text/event-stream"
+          res.headers["Cache-Control"] = "no-cache"
+          res.headers["Connection"] = "keep-alive"
+          id = OpenAIServer.completion_id
+          created = Time.utc.to_unix
+
+          send = ->(chunk : String) {
+            res.print "data: #{chunk}\n\n"
+            res.flush
+          }
+          send.call(OpenAIServer.chunk_json(id, model, created, delta_role: "assistant"))
+
+          # The raw stream carries <think> and <tool_call> markup. It was sent as content, so a client
+          # showed the model's reasoning and the call XML to its user and never got tool_calls at all.
+          # Split it as the non-streaming response does: reasoning goes out as reasoning_content /
+          # reasoning deltas, the visible answer as content, and the parsed calls in one tool_calls chunk
+          # at the end. A tag split across tokens is held back until it resolves (AnswerStream).
+          streams = OpenAIServer::ChatStream.new
+          send_deltas = ->(d : {String, String}) do
+            r, c = d
+            return if r.empty? && c.empty?
+            send.call(OpenAIServer.chunk_json(id, model, created, delta_content: c.empty? ? nil : c,
+              delta_reasoning: r.empty? ? nil : r))
+          end
+          gen = engine.generate(request.messages, max_tokens, sampling, think, stops, request.seed, request.tool_defs, request.forced_tool) do |piece|
+            send_deltas.call(streams.feed(piece))
+          end
+          send_deltas.call(streams.finish(gen.reasoning, gen.text))
+          unless gen.calls.empty?
+            send.call(OpenAIServer.tool_calls_chunk_json(id, model, created, gen))
+          end
+
+          send.call(OpenAIServer.chunk_json(id, model, created, finish_reason: gen.finish_reason))
+          send.call(OpenAIServer.usage_chunk_json(id, model, created, gen)) if request.include_usage?
+          res.print "data: [DONE]\n\n"
+          res.flush
+        else
+          gen = engine.generate(request.messages, max_tokens, sampling, think, stops, request.seed, request.tool_defs, request.forced_tool) { }
+          res.content_type = "application/json"
+          res.print OpenAIServer.chat_completion_json(OpenAIServer.completion_id, model, gen)
+        end
+      when {"POST", "/responses"}
+        # Responses API, translated onto the same generation path as chat completions (see
+        # openai_responses.cr). Stateless: the client sends the whole conversation in `input`.
+        body = req.body.try(&.gets_to_end) || ""
+        rq = begin
+          JSON.parse(body)
+        rescue ex : JSON::ParseException
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "application/json"
           res.print OpenAIServer.error_json("Invalid request body: #{ex.message}")
           next
         end
 
-      if request.messages.empty?
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json("'messages' must not be empty.")
-        next
-      end
-
-      max_tokens = request.max_completion_tokens || request.max_tokens || default_max_tokens
-      # Defaults are Qwen3.8's recommended thinking-mode sampling; a client's own values win.
-      sampling = OpenAIServer.sampling(request.temperature, request.top_p, request.top_k,
-        request.presence_penalty, request.frequency_penalty)
-      effort_mode = OpenAIServer.thinking_mode(request.reasoning_effort, request.enable_thinking)
-      if effort_mode.is_a?(String)
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json(effort_mode)
-        next
-      end
-      think = effort_mode.as(QwenThinking::Mode)
-      stops = OpenAIServer.normalize_stop(request.stop)
-      model = request.model || model_name
-
-      # What the caller actually asked for. Logged before generation rather than after, so a request that
-      # hangs or dies mid-way still shows what it was -- which is the case where you most want to know.
-      # Message ROLES rather than content: the shape is what explains a bad answer (a missing system
-      # message, a tool result that never arrived), and prompts are the caller's data, not ours to spill
-      # into a log file.
-      OpenAIServer::Log.info do
-        roles = request.messages.map(&.role).join(">")
-        tool_names = request.tool_defs.map(&.name)
-        "#{peer} chat model=#{model} msgs=#{request.messages.size} [#{roles}] " \
-        "max_tokens=#{max_tokens || "none"} #{OpenAIServer.describe(sampling, think)}" \
-        "#{request.stream? ? " stream" : ""}" \
-        "#{tool_names.empty? ? "" : " tools=#{tool_names.join(",")}"}" \
-        "#{request.forced_tool ? " forced=#{request.forced_tool}" : ""}" \
-        "#{stops.empty? ? "" : " stops=#{stops.size}"}"
-      end
-
-      if msg = engine.context_error(request.messages, max_tokens, think)
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json(msg, "context_length_exceeded")
-        next
-      end
-
-      if request.stream?
-        res.content_type = "text/event-stream"
-        res.headers["Cache-Control"] = "no-cache"
-        res.headers["Connection"] = "keep-alive"
-        id = OpenAIServer.completion_id
-        created = Time.utc.to_unix
-
-        send = ->(chunk : String) {
-          res.print "data: #{chunk}\n\n"
-          res.flush
-        }
-        send.call(OpenAIServer.chunk_json(id, model, created, delta_role: "assistant"))
-
-        # The raw stream carries <think> and <tool_call> markup. It was sent as content, so a client
-        # showed the model's reasoning and the call XML to its user and never got tool_calls at all.
-        # Split it as the non-streaming response does: reasoning goes out as reasoning_content /
-        # reasoning deltas, the visible answer as content, and the parsed calls in one tool_calls chunk
-        # at the end. A tag split across tokens is held back until it resolves (AnswerStream).
-        streams = OpenAIServer::ChatStream.new
-        send_deltas = ->(d : {String, String}) do
-          r, c = d
-          return if r.empty? && c.empty?
-          send.call(OpenAIServer.chunk_json(id, model, created, delta_content: c.empty? ? nil : c,
-            delta_reasoning: r.empty? ? nil : r))
-        end
-        gen = engine.generate(request.messages, max_tokens, sampling, think, stops, request.seed, request.tool_defs, request.forced_tool) do |piece|
-          send_deltas.call(streams.feed(piece))
-        end
-        send_deltas.call(streams.finish(gen.reasoning, gen.text))
-        unless gen.calls.empty?
-          send.call(OpenAIServer.tool_calls_chunk_json(id, model, created, gen))
+        unless rq.as_h?
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("Request body must be a JSON object.")
+          next
         end
 
-        send.call(OpenAIServer.chunk_json(id, model, created, finish_reason: gen.finish_reason))
-        send.call(OpenAIServer.usage_chunk_json(id, model, created, gen)) if request.include_usage?
-        res.print "data: [DONE]\n\n"
-        res.flush
-      else
-        gen = engine.generate(request.messages, max_tokens, sampling, think, stops, request.seed, request.tool_defs, request.forced_tool) { }
-        res.content_type = "application/json"
-        res.print OpenAIServer.chat_completion_json(OpenAIServer.completion_id, model, gen)
-      end
-    when {"POST", "/responses"}
-      # Responses API, translated onto the same generation path as chat completions (see
-      # openai_responses.cr). Stateless: the client sends the whole conversation in `input`.
-      body = req.body.try(&.gets_to_end) || ""
-      rq = begin
-        JSON.parse(body)
-      rescue ex : JSON::ParseException
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json("Invalid request body: #{ex.message}")
-        next
-      end
-
-      unless rq.as_h?
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json("Request body must be a JSON object.")
-        next
-      end
-
-      if rq["previous_response_id"]?.try(&.as_s?)
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json("previous_response_id is not supported: this server stores no " \
-                                          "responses. Send the full conversation in 'input'.")
-        next
-      end
-
-      json_format = OpenAIResponses.format_instruction(rq["text"]?)
-      tools_off, forced = OpenAIResponses.tool_choice(rq["tool_choice"]?)
-      tool_defs = tools_off ? [] of ToolProtocol::FunctionDef : OpenAIResponses.tool_defs(rq["tools"]?)
-      messages = begin
-        msgs = OpenAIResponses.parse_input(rq["input"]?, rq["instructions"]?.try(&.as_s?))
-        OpenAIServer.chat_messages(OpenAIResponses.with_system(msgs, json_format))
-      rescue ex : OpenAIResponses::RequestError
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json(ex.message.to_s)
-        next
-      end
-
-      max_tokens = rq["max_output_tokens"]?.try(&.as_i?) || default_max_tokens
-      num = ->(key : String) { rq[key]?.try { |t| t.as_f? || t.as_i?.try(&.to_f) } }
-      sampling = OpenAIServer.sampling(num.call("temperature"), num.call("top_p"),
-        rq["top_k"]?.try(&.as_i?), nil, nil)
-      effort = rq["reasoning"]?.try { |r| r.as_h? ? r["effort"]?.try(&.as_s?) : nil }
-      effort_mode = OpenAIServer.thinking_mode(effort, nil)
-      if effort_mode.is_a?(String)
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json(effort_mode)
-        next
-      end
-      think = effort_mode.as(QwenThinking::Mode)
-      seed = rq["seed"]?.try(&.as_i64?)
-      model = rq["model"]?.try(&.as_s?) || model_name
-      stream = rq["stream"]?.try(&.as_bool?) || false
-
-      OpenAIServer::Log.info do
-        "#{peer} responses model=#{model} msgs=#{messages.size} [#{messages.map(&.role).join(">")}] " \
-        "max_tokens=#{max_tokens || "none"} #{OpenAIServer.describe(sampling, think)}#{stream ? " stream" : ""}" \
-        "#{tool_defs.empty? ? "" : " tools=#{tool_defs.map(&.name).join(",")}"}" \
-        "#{forced ? " forced=#{forced}" : ""}#{json_format ? " json" : ""}"
-      end
-
-      if msg = engine.context_error(messages, max_tokens, think)
-        res.status = HTTP::Status::BAD_REQUEST
-        res.content_type = "application/json"
-        res.print OpenAIServer.error_json(msg, "context_length_exceeded")
-        next
-      end
-
-      rb = OpenAIResponses::Builder.new(model)
-      to_calls = ->(gen : OpenAIServer::Generation) do
-        gen.calls.map do |c|
-          OpenAIResponses::OutputCall.new(c.id, c.name,
-            ToolProtocol.arguments_json(c, gen.tool_defs.find { |d| d.name == c.name }))
-        end
-      end
-      final_text = ->(gen : OpenAIServer::Generation) do
-        json_format && gen.calls.empty? ? OpenAIResponses.strip_code_fence(gen.text) : gen.text
-      end
-
-      if stream
-        res.content_type = "text/event-stream"
-        res.headers["Cache-Control"] = "no-cache"
-        res.headers["Connection"] = "keep-alive"
-        ev = OpenAIResponses::EventWriter.new { |s| res.print s; res.flush }
-        ev.emit("response.created") { |j| j.field("response") { rb.response(j, "in_progress") } }
-        ev.emit("response.in_progress") { |j| j.field("response") { rb.response(j, "in_progress") } }
-
-        answer = OpenAIResponses::AnswerStream.new(->(raw : String) { OpenAIServer.split_reasoning(raw)[1] })
-        started_msg = false
-        send_delta = ->(delta : String) do
-          unless delta.empty?
-            # The message item opens on the first visible text, so a pure tool-call turn has none.
-            unless started_msg
-              started_msg = true
-              ev.emit("response.output_item.added") do |j|
-                j.field "output_index", 0
-                j.field("item") { rb.message_item(j, "", "in_progress") }
-              end
-              ev.emit("response.content_part.added") do |j|
-                j.field "item_id", rb.msg_id
-                j.field "output_index", 0
-                j.field "content_index", 0
-                j.field("part") { rb.text_part(j, "") }
-              end
-            end
-            ev.emit("response.output_text.delta") do |j|
-              j.field "item_id", rb.msg_id
-              j.field "output_index", 0
-              j.field "content_index", 0
-              j.field "delta", delta
-            end
-          end
-          nil
+        if rq["previous_response_id"]?.try(&.as_s?)
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("previous_response_id is not supported: this server stores no " \
+                                            "responses. Send the full conversation in 'input'.")
+          next
         end
 
-        gen = engine.generate(messages, max_tokens, sampling, think, [] of String, seed, tool_defs, forced) do |piece|
-          # A JSON answer is sent whole at the end, after its code fence (if any) is removed.
-          send_delta.call(answer.feed(piece)) unless json_format
+        json_format = OpenAIResponses.format_instruction(rq["text"]?)
+        tools_off, forced = OpenAIResponses.tool_choice(rq["tool_choice"]?)
+        tool_defs = tools_off ? [] of ToolProtocol::FunctionDef : OpenAIResponses.tool_defs(rq["tools"]?)
+        messages = begin
+          msgs = OpenAIResponses.parse_input(rq["input"]?, rq["instructions"]?.try(&.as_s?))
+          OpenAIServer.chat_messages(OpenAIResponses.with_system(msgs, json_format))
+        rescue ex : OpenAIResponses::RequestError
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(ex.message.to_s)
+          next
         end
 
-        text = final_text.call(gen)
-        send_delta.call(answer.advance(text))
-        index = 0
-        if started_msg
-          ev.emit("response.output_text.done") do |j|
-            j.field "item_id", rb.msg_id
-            j.field "output_index", 0
-            j.field "content_index", 0
-            j.field "text", text
-          end
-          ev.emit("response.content_part.done") do |j|
-            j.field "item_id", rb.msg_id
-            j.field "output_index", 0
-            j.field "content_index", 0
-            j.field("part") { rb.text_part(j, text) }
-          end
-          ev.emit("response.output_item.done") do |j|
-            j.field "output_index", 0
-            j.field("item") { rb.message_item(j, text, "completed") }
-          end
-          index = 1
+        max_tokens = rq["max_output_tokens"]?.try(&.as_i?) || default_max_tokens
+        num = ->(key : String) { rq[key]?.try { |t| t.as_f? || t.as_i?.try(&.to_f) } }
+        sampling = OpenAIServer.sampling(num.call("temperature"), num.call("top_p"),
+          rq["top_k"]?.try(&.as_i?), nil, nil)
+        effort = rq["reasoning"]?.try { |r| r.as_h? ? r["effort"]?.try(&.as_s?) : nil }
+        effort_mode = OpenAIServer.thinking_mode(effort, nil)
+        if effort_mode.is_a?(String)
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(effort_mode)
+          next
         end
-        calls = to_calls.call(gen)
-        calls.each do |c|
-          ev.emit("response.output_item.added") do |j|
-            j.field "output_index", index
-            j.field("item") { rb.call_item(j, c, "in_progress", "") }
-          end
-          ev.emit("response.function_call_arguments.delta") do |j|
-            j.field "item_id", rb.fc_id(c)
-            j.field "output_index", index
-            j.field "delta", c.arguments
-          end
-          ev.emit("response.function_call_arguments.done") do |j|
-            j.field "item_id", rb.fc_id(c)
-            j.field "output_index", index
-            j.field "arguments", c.arguments
-          end
-          ev.emit("response.output_item.done") do |j|
-            j.field "output_index", index
-            j.field("item") { rb.call_item(j, c, "completed") }
-          end
-          index += 1
+        think = effort_mode.as(QwenThinking::Mode)
+        seed = rq["seed"]?.try(&.as_i64?)
+        model = rq["model"]?.try(&.as_s?) || model_name
+        stream = rq["stream"]?.try(&.as_bool?) || false
+
+        OpenAIServer::Log.info do
+          "#{peer} responses model=#{model} msgs=#{messages.size} [#{messages.map(&.role).join(">")}] " \
+          "max_tokens=#{max_tokens || "none"} #{OpenAIServer.describe(sampling, think)}#{stream ? " stream" : ""}" \
+          "#{tool_defs.empty? ? "" : " tools=#{tool_defs.map(&.name).join(",")}"}" \
+          "#{forced ? " forced=#{forced}" : ""}#{json_format ? " json" : ""}"
         end
-        unless gen.reasoning.empty?
-          ev.emit("response.output_item.added") do |j|
-            j.field "output_index", index
-            j.field("item") { rb.reasoning_item(j, gen.reasoning) }
-          end
-          ev.emit("response.output_item.done") do |j|
-            j.field "output_index", index
-            j.field("item") { rb.reasoning_item(j, gen.reasoning) }
+
+        if msg = engine.context_error(messages, max_tokens, think, tool_defs, forced)
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(msg, "context_length_exceeded")
+          next
+        end
+
+        rb = OpenAIResponses::Builder.new(model)
+        to_calls = ->(gen : OpenAIServer::Generation) do
+          gen.calls.map do |c|
+            OpenAIResponses::OutputCall.new(c.id, c.name,
+              ToolProtocol.arguments_json(c, gen.tool_defs.find { |d| d.name == c.name }))
           end
         end
-        incomplete = gen.finish_reason == "length"
-        ev.emit(incomplete ? "response.incomplete" : "response.completed") do |j|
-          j.field("response") do
-            rb.response(j, incomplete ? "incomplete" : "completed", text, gen.reasoning, calls,
-              {gen.prompt_tokens, gen.completion_tokens}, incomplete)
+        final_text = ->(gen : OpenAIServer::Generation) do
+          json_format && gen.calls.empty? ? OpenAIResponses.strip_code_fence(gen.text) : gen.text
+        end
+
+        if stream
+          res.content_type = "text/event-stream"
+          res.headers["Cache-Control"] = "no-cache"
+          res.headers["Connection"] = "keep-alive"
+          ev = OpenAIResponses::EventWriter.new { |s| res.print s; res.flush }
+          ev.emit("response.created") { |j| j.field("response") { rb.response(j, "in_progress") } }
+          ev.emit("response.in_progress") { |j| j.field("response") { rb.response(j, "in_progress") } }
+
+          stream_output = OpenAIServer::ResponsesStream.new(rb, ev, !!json_format)
+          gen = engine.generate(messages, max_tokens, sampling, think, [] of String, seed, tool_defs, forced) do |piece|
+            stream_output.feed(piece)
           end
+          stream_output.finish(gen, final_text.call(gen), to_calls.call(gen))
+        else
+          gen = engine.generate(messages, max_tokens, sampling, think, [] of String, seed, tool_defs, forced) { }
+          incomplete = gen.finish_reason == "length"
+          res.content_type = "application/json"
+          res.print rb.response_json(status: incomplete ? "incomplete" : "completed", text: final_text.call(gen),
+            reasoning: gen.reasoning, calls: to_calls.call(gen),
+            usage: {gen.prompt_tokens, gen.completion_tokens}, incomplete: incomplete)
         end
       else
-        gen = engine.generate(messages, max_tokens, sampling, think, [] of String, seed, tool_defs, forced) { }
-        incomplete = gen.finish_reason == "length"
+        res.status = HTTP::Status::NOT_FOUND
         res.content_type = "application/json"
-        res.print rb.response_json(status: incomplete ? "incomplete" : "completed", text: final_text.call(gen),
-          reasoning: gen.reasoning, calls: to_calls.call(gen),
-          usage: {gen.prompt_tokens, gen.completion_tokens}, incomplete: incomplete)
+        res.print OpenAIServer.error_json("Unknown route: #{req.method} #{req.path}", "not_found")
       end
-    else
-      res.status = HTTP::Status::NOT_FOUND
-      res.content_type = "application/json"
-      res.print OpenAIServer.error_json("Unknown route: #{req.method} #{req.path}", "not_found")
-    end
-  rescue ex
-    # An unexpected error answers THIS request with a JSON 500 naming the cause, and is logged with
-    # its backtrace here. Left to HTTP::Server it became a bare 500 the client could not explain, and
-    # the access line below still said 200.
-    OpenAIServer::Log.error(exception: ex) { "#{peer} #{req.method} #{req.path} failed: #{ex.message}" }
-    begin
-      res.status = HTTP::Status::INTERNAL_SERVER_ERROR
-      res.content_type = "application/json"
-      res.print OpenAIServer.error_json("Internal error: #{ex.message}", "server_error")
-    rescue IO::Error
-      # A streaming response already sent its headers; the stream just ends.
-    end
-  ensure
-    # One line per request, on EVERY exit path -- which is why it is an ensure rather than a call at the
-    # end of each branch. A client that gets a 404 on a route this server does not implement, or a 400
-    # on a body it rejected, previously left no trace at all: the failure was visible only to the
-    # client, and from here the server looked idle. That is the first thing anyone needs when a client
-    # will not talk to it.
-    OpenAIServer::Log.info do
-      "#{peer} #{req.method} #{req.path} -> #{res.status.code} " \
-      "in #{(Time.instant - started).total_milliseconds.round(0).to_i}ms"
+    rescue ex
+      # An unexpected error answers THIS request with a JSON 500 naming the cause, and is logged with
+      # its backtrace here. Left to HTTP::Server it became a bare 500 the client could not explain, and
+      # the access line below still said 200.
+      OpenAIServer::Log.error(exception: ex) { "#{peer} #{req.method} #{req.path} failed: #{ex.message}" }
+      begin
+        res.status = HTTP::Status::INTERNAL_SERVER_ERROR
+        res.content_type = "application/json"
+        res.print OpenAIServer.error_json("Internal error: #{ex.message}", "server_error")
+      rescue IO::Error
+        # A streaming response already sent its headers; the stream just ends.
+      end
+    ensure
+      # One line per request, on EVERY exit path -- which is why it is an ensure rather than a call at the
+      # end of each branch. A client that gets a 404 on a route this server does not implement, or a 400
+      # on a body it rejected, previously left no trace at all: the failure was visible only to the
+      # client, and from here the server looked idle. That is the first thing anyone needs when a client
+      # will not talk to it.
+      OpenAIServer::Log.info do
+        "#{peer} #{req.method} #{req.path} -> #{res.status.code} " \
+        "in #{(Time.instant - started).total_milliseconds.round(0).to_i}ms"
+      end
     end
   end
-end
 
-address = server.bind_tcp(host, port)
-STDERR.puts "OpenAI-compatible API on http://#{address} (model: #{model_name})"
-STDERR.puts "  POST /v1/chat/completions   POST /v1/responses   GET /v1/models   GET /health"
-STDERR.puts "  tools: OpenAI function calling (tools / tool_choice / role:\"tool\")"
-STDERR.puts "  auth: #{api_key ? "Bearer token required (SHAINET_API_KEY)" : "none (localhost only)"}"
-server.listen
+  address = server.bind_tcp(host, port)
+  STDERR.puts "OpenAI-compatible API on http://#{address} (model: #{model_name})"
+  STDERR.puts "  POST /v1/chat/completions   POST /v1/responses   GET /v1/models   GET /health"
+  STDERR.puts "  tools: OpenAI function calling (tools / tool_choice / role:\"tool\")"
+  STDERR.puts "  auth: #{api_key ? "Bearer token required (SHAINET_API_KEY)" : "none (localhost only)"}"
+  server.listen
+{% end %}

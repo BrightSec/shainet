@@ -21,4 +21,18 @@ describe SHAInet::Autograd::Tensor do
     x.grad.should eq(4.0)
     y.grad.should eq(2.0)
   end
+
+  it "accumulates leaf gradients without replaying old intermediate gradients" do
+    x = SHAInet::Autograd::Tensor.new(2.0)
+    square = x * x
+    loss = square * 3.0
+    loss.backward
+    x.grad.should eq(12.0)
+    loss.backward
+    x.grad.should eq(24.0)
+
+    x.grad = 0.0
+    (square * 2.0).backward
+    x.grad.should eq(8.0)
+  end
 end

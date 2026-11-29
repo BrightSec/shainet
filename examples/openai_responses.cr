@@ -64,6 +64,7 @@ module OpenAIResponses
         end
       when "function_call_output"
         id = str(h["call_id"]?) || raise(RequestError.new("function_call_output item needs 'call_id'."))
+        pending_reasoning = nil
         msgs << InputMessage.new("tool", content_text(h["output"]?), tool_call_id: id)
       when "message", nil
         role = str(h["role"]?) || raise(RequestError.new("message item needs 'role'."))
@@ -72,6 +73,7 @@ module OpenAIResponses
           msgs << InputMessage.new(role, content_text(h["content"]?), reasoning: pending_reasoning)
           pending_reasoning = nil
         else
+          pending_reasoning = nil
           msgs << InputMessage.new(role, content_text(h["content"]?))
         end
       else
@@ -274,9 +276,9 @@ module OpenAIResponses
         j.field "model", @model
         j.field "output" do
           j.array do
+            reasoning_item(j, reasoning) unless reasoning.empty?
             message_item(j, text, "completed") unless text.empty?
             calls.each { |c| call_item(j, c, "completed") }
-            reasoning_item(j, reasoning) unless reasoning.empty?
           end
         end
         j.field "output_text", text

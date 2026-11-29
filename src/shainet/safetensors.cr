@@ -39,7 +39,9 @@ module SHAInet
       @data_offset : Int64 # byte position where tensor data begins
 
       def initialize(path : String)
-        @io = ::File.open(path, "rb")
+        io = ::File.open(path, "rb")
+        @io = io
+        file_size = io.size
         @metadata = nil
 
         # Read header size (first 8 bytes, u64 LE)
@@ -56,6 +58,7 @@ module SHAInet
         header_json = JSON.parse(String.new(header_bytes))
 
         @data_offset = 8_i64 + header_size.to_i64
+        payload_size = file_size - @data_offset
         @tensors = Hash(String, TensorInfo).new
 
         header_json.as_h.each do |key, value|
@@ -68,11 +71,27 @@ module SHAInet
           dtype = DType.parse(obj["dtype"].as_s)
           shape = obj["shape"].as_a.map(&.as_i64)
           offsets = obj["data_offsets"].as_a
+          raise ArgumentError.new("SafeTensors: tensor '#{key}' needs two byte offsets") unless offsets.size == 2
           start_offset = offsets[0].as_i64
           end_offset = offsets[1].as_i64
+          unless 0 <= start_offset <= end_offset <= payload_size
+            raise ArgumentError.new("SafeTensors: tensor '#{key}' byte offsets outside payload")
+          end
+          raise ArgumentError.new("SafeTensors: tensor '#{key}' has a negative shape dimension") if shape.any? { |dim| dim < 0 }
+          expected_bytes = begin
+            shape.reduce(1_i64) { |count, dim| count * dim } * dtype.byte_size
+          rescue OverflowError
+            raise ArgumentError.new("SafeTensors: tensor '#{key}' shape byte size overflows Int64")
+          end
+          unless end_offset - start_offset == expected_bytes
+            raise ArgumentError.new("SafeTensors: tensor '#{key}' byte count does not match shape and dtype (expected #{expected_bytes})")
+          end
 
           @tensors[key] = TensorInfo.new(dtype, shape, start_offset, end_offset)
         end
+        complete = true
+      ensure
+        io.try(&.close) unless complete
       end
 
       def close
@@ -184,8 +203,7 @@ module SHAInet
         shape = info.shape
         return read_matrix(name) if shape.size == 1
 
-        rows = shape[0].to_i32
-        cols = (shape.size == 3 && shape[1] == 1) ? shape[2].to_i32 : shape[1].to_i32
+        rows, cols = matrix_dimensions(name, shape)
         dst = SimpleMatrix.new(cols, rows)
         byte_count = (info.data_offset_end - info.data_offset_start).to_i64
         @io.seek(@data_offset + info.data_offset_start)
@@ -217,22 +235,7 @@ module SHAInet
 
       def read_matrix(name : String) : SimpleMatrix
         info = @tensors[name]? || raise "Tensor '#{name}' not found"
-        shape = info.shape
-
-        # A depthwise convolution weight is stored [channels, 1, kernel] -- three dimensions,
-        # but the middle one is a singleton (its in-channels-per-group), so the tensor holds
-        # exactly channels * kernel contiguous values and IS a [channels, kernel] matrix.
-        # Squeezing it here rather than at every call site keeps the special case in one place.
-        # A 3-D shape whose middle dimension is not 1 is still refused: that would be a real
-        # tensor this reader cannot represent, and silently folding it would corrupt the layout.
-        if shape.size == 3 && shape[1] == 1
-          rows = shape[0].to_i32
-          cols = shape[2].to_i32
-        else
-          rows = shape.size == 1 ? 1 : shape[0].to_i32
-          cols = shape.size == 1 ? shape[0].to_i32 : shape[1].to_i32
-          raise "Cannot read tensor '#{name}' with #{shape.size}D shape as matrix" if shape.size > 2
-        end
+        rows, cols = matrix_dimensions(name, info.shape)
 
         m = SimpleMatrix.new(rows, cols)
         count = rows * cols
@@ -279,6 +282,21 @@ module SHAInet
         m
       end
 
+      private def matrix_dimensions(name : String, shape : Array(Int64)) : {Int32, Int32}
+        case shape.size
+        when 1
+          {1, shape[0].to_i32}
+        when 2
+          {shape[0].to_i32, shape[1].to_i32}
+        when 3
+          # Depthwise convolution weights [channels, 1, kernel] have a matrix layout.
+          return {shape[0].to_i32, shape[2].to_i32} if shape[1] == 1
+          raise ArgumentError.new("Cannot read tensor '#{name}' with shape #{shape} as matrix")
+        else
+          raise ArgumentError.new("Cannot read tensor '#{name}' with shape #{shape} as matrix")
+        end
+      end
+
       private def f16_to_f32(bits : UInt16) : Float32
         sign = (bits >> 15).to_u32
         exp = ((bits >> 10) & 0x1F).to_u32
@@ -290,7 +308,7 @@ module SHAInet
             f32_bits = sign << 31
           else
             # Subnormal: normalize
-            e = -1
+            e = -14
             m = mant
             while (m & 0x400) == 0
               m <<= 1

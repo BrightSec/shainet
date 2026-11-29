@@ -113,14 +113,27 @@ module SHAInet
       layer
     end
 
-    # Retrieve embedding vector for the given token id. If the token id does not
-    # exist in the table, it is initialized with random values.
+    # Retrieve embedding vector for a valid token id.
     def lookup(id : Int32) : Array(Float64)
+      validate_ids([id])
       Array.new(@l_size) { |i| @embeddings[id, i].to_f64 }
+    end
+
+    private def validate_ids(ids : Array(Int32))
+      vocab = @q4k_embedding.try(&.[2]) || @embeddings.rows
+      ids.each do |id|
+        raise IndexError.new("token id #{id} outside vocab 0...#{vocab}") unless 0 <= id < vocab
+      end
+    end
+
+    private def record_ids(ids : Array(Int32))
+      @current_ids.clear
+      @current_ids.concat(ids)
     end
 
     # GPU path - retrieve embeddings for multiple ids as a CudaMatrix
     def embed(ids : Array(Int32)) : CudaMatrix
+      validate_ids(ids)
       return embed_from_host(ids) if @host_resident && CUDA.fully_available?
 
       if !CUDA.fully_available? || !@embeddings.is_a?(CudaMatrix)
@@ -161,7 +174,7 @@ module SHAInet
           end
           result.mark_device_dirty!
           CUDA.free(ids_dev.as(Pointer(Void)))
-          @current_ids.concat(ids)
+          record_ids(ids)
           return result
         rescue
           # If CUDA operations fail, fall back to CPU then convert
@@ -169,7 +182,7 @@ module SHAInet
         end
       end
 
-      @current_ids.concat(ids)
+      record_ids(ids)
       result
     end
 
@@ -178,6 +191,7 @@ module SHAInet
     # is immaterial next to the step's own weight traffic, so this trades no
     # measurable speed for the whole table's worth of VRAM.
     private def embed_from_host(ids : Array(Int32)) : CudaMatrix
+      validate_ids(ids)
       emb = @embeddings
       return embed_cpu(ids).to_cuda unless emb.is_a?(SimpleMatrix)
 
@@ -209,7 +223,7 @@ module SHAInet
         CUDA.memcpy(dptr.as(Pointer(Void)), sp.as(Pointer(Void)),
           count.to_u64 * 4_u64, CUDA::MemcpyKind::HostToDevice)
         result.mark_device_dirty!
-        @current_ids.concat(ids)
+        record_ids(ids)
         result
       rescue
         # Any CUDA-side failure degrades to the host gather plus a fresh upload
@@ -220,6 +234,7 @@ module SHAInet
 
     # CPU path - retrieve embeddings for multiple ids as a SimpleMatrix
     def embed_cpu(ids : Array(Int32)) : SimpleMatrix
+      validate_ids(ids)
       result = SimpleMatrix.zeros(ids.size, @l_size)
 
       # Q4_K embedding: dequant only the requested rows (mmap-backed, ~0.01ms/row)
@@ -229,7 +244,7 @@ module SHAInet
           dst = row * d
           HFLoader.dequant_q4k_row(ptr, id, d, result.data, dst)
         end
-        @current_ids.concat(ids)
+        record_ids(ids)
         return result
       end
 
@@ -255,7 +270,7 @@ module SHAInet
         end
       end
 
-      @current_ids.concat(ids)
+      record_ids(ids)
       result
     end
 
@@ -286,34 +301,16 @@ module SHAInet
     end
 
     # Accumulate gradient for the last embedded ids
-    def accumulate_gradient
-      return if @current_ids.empty?
+    def accumulate_gradient(upstream : SimpleMatrix | CudaMatrix)
+      raise ArgumentError.new("embedding gradient shape mismatch") unless upstream.rows == @current_ids.size && upstream.cols == @l_size
       grads = gradients # lazily allocates on first training use
-      until @current_ids.empty?
-        id = @current_ids.shift
-        if CUDA.fully_available? && grads.is_a?(CudaMatrix) && (dptr = grads.as(CudaMatrix).device_ptr) && !dptr.null?
-          # Create host vector from activation and sigma_prime matrices
-          # Check if activations and sigma_primes are available from forward pass
-          # CPU gradient accumulation
-          if @activations && @sigma_primes
-            @l_size.times do |i|
-              grads[id, i] += @activations.not_nil![0, i] * @sigma_primes.not_nil![0, i]
-            end
-          else
-            # Fallback: use identity (no activation derivative applied)
-            @l_size.times do |i|
-              grads[id, i] += 1.0
-            end
-          end
-        end
+      @current_ids.each_with_index do |id, row|
+        @l_size.times { |i| grads[id, i] += upstream[row, i] }
       end
-      # The accumulation above writes the HOST copy, while #apply_gradients
-      # consumes the DEVICE copy via axpy. Marking the device dirty here would
-      # claim the device is newer and discard everything just accumulated, so
-      # push the host writes down instead.
       if CUDA.fully_available? && grads.is_a?(CudaMatrix)
         grads.as(CudaMatrix).sync_to_device!("embedding_gradients")
       end
+      @current_ids.clear
     end
 
     # Update embeddings using stored gradients and clear them

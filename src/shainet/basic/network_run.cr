@@ -109,6 +109,7 @@ module SHAInet
             matrix = l.forward(matrix)
           end
         end
+        @train_last_hidden = matrix if @training_projection
         out_layer = @output_layers.last
         # Ensure output layer is on GPU for GPU path
         out_layer.to_gpu!
@@ -466,6 +467,7 @@ module SHAInet
 
         Q4HostMatrix.prefill_restore! if prefill_boosted
 
+        @train_last_hidden = matrix if @training_projection
         out_layer = @output_layers.last
         w = out_layer.weights
         b = out_layer.biases.as(SimpleMatrix)
@@ -1002,6 +1004,23 @@ module SHAInet
               show_slice : Bool = false,
               autosave : NamedTuple(freq: Int32, path: String)? = nil)
       verify_net_before_train
+      @training_projection = @hidden_layers.any?(TransformerLayer)
+      @transformer_layers.each { |layer| layer.training = true if layer.is_a?(TransformerLayer) }
+      if @hidden_layers.any? { |layer| !layer.is_a?(EmbeddingLayer) && !layer.is_a?(TransformerLayer) && layer.class != MatrixLayer } ||
+         @transformer_layers.any? { |layer| !layer.is_a?(TransformerLayer) } || @lm_head_q || @final_norm
+        raise NeuralNetRunError.new("Training inference-only blocks and quantized projections is unsupported")
+      end
+      @training_categorical = (cost_function.is_a?(Symbol) || cost_function.is_a?(String)) && cost_function.to_s == "c_ent_sm"
+      if @training_projection && !{"sgd", "sgdm"}.includes?(training_type.to_s)
+        raise NeuralNetRunError.new("TransformerBlock training supports only SGD; other optimizer state is not implemented")
+      end
+      if @training_categorical && @output_layers.last.activation_function != SHAInet.identity &&
+         @output_layers.last.activation_function != SHAInet.none
+        raise NeuralNetRunError.new("c_ent_sm requires raw logits (identity output activation)")
+      end
+      if @training_categorical && @output_layers.last.size < 2
+        raise NeuralNetRunError.new("c_ent_sm requires at least two output classes")
+      end
 
       stream = data.is_a?(SHAInet::StreamingData) ? data : nil
       if data.is_a?(SHAInet::TrainingData) && data.preload_gpu? && CUDA.fully_available?
@@ -1113,16 +1132,19 @@ module SHAInet
           Log.info { "Training stopped early. Error threshold reached: #{avg_error} < #{error_threshold}" }
           break
         end
-
-        @time_step += 1
       end
 
       elapsed = Time.monotonic - start_time
       Log.info { "Training completed in #{elapsed.total_seconds.round(2)} seconds" }
+    ensure
+      @transformer_layers.each { |layer| layer.training = false if layer.is_a?(TransformerLayer) }
+      @training_projection = false
+      @train_last_hidden = nil
     end
 
     private def process_batch(batch, cost_proc, training_type)
       batch_error = 0.0
+      categorical = @training_categorical
 
       # Zero gradients for all matrix layers
       @hidden_layers.each do |layer|
@@ -1137,13 +1159,14 @@ module SHAInet
       first_output = batch.first[1]
       # If the first output is a single label, expand to one-hot only when GPU
       # optimized label cross-entropy is unavailable.
-      if first_output.is_a?(Array) && first_output.as(Array).size == 1 &&
+      if categorical && first_output.is_a?(Array) && first_output.as(Array).size == 1 &&
          !first_output.as(Array)[0].is_a?(Array) && @output_layers.last.is_a?(MatrixLayer)
+        validate_label(first_output.as(Array).first.as(GenNum), @output_layers.last.size)
         if !(CUDA.fully_available? && CUDNN.available? &&
            @output_layers.last.as(MatrixLayer).size > 1)
           label = first_output.as(Array).first.as(GenNum).to_i
           oh = Array(Float64).new(@output_layers.last.as(MatrixLayer).size, 0.0)
-          oh[label] = 1.0 if label >= 0 && label < oh.size
+          oh[label] = 1.0
           first_output = oh
         end
       end
@@ -1198,13 +1221,14 @@ module SHAInet
         # IMPORTANT: Only convert to one-hot if output layer has multiple neurons (classification).
         # For regression tasks with a single output neuron, keep the expected value as-is.
         output_layer_size = @output_layers.last.is_a?(MatrixLayer) ? @output_layers.last.as(MatrixLayer).size : 0
-        if expected_output.is_a?(Array) && expected_output.as(Array).size == 1 &&
+        if categorical && expected_output.is_a?(Array) && expected_output.as(Array).size == 1 &&
            !expected_output.as(Array)[0].is_a?(Array) && @output_layers.last.is_a?(MatrixLayer) &&
            output_layer_size > 1 # Only for classification with multiple outputs
+          validate_label(expected_output.as(Array).first.as(GenNum), output_layer_size)
           if !(CUDA.fully_available? && CUDNN.available?)
             label = expected_output.as(Array).first.as(GenNum).to_i
             oh = Array(Float64).new(output_layer_size, 0.0)
-            oh[label] = 1.0 if label >= 0 && label < oh.size
+            oh[label] = 1.0
             expected_output = oh
           end
         end
@@ -1267,15 +1291,31 @@ module SHAInet
                        end
 
         actual_matrix = run(input_matrix, stealth: true)
+        if @training_projection
+          hidden = @train_last_hidden || raise NeuralNetRunError.new("Missing transformer training activation")
+          last_row = if hidden.is_a?(CudaMatrix)
+                       CudaMatrix.new(1, hidden.cols).tap do |row|
+                         hidden.cols.times { |j| row[0, j] = hidden[hidden.rows - 1, j] }
+                       end
+                     else
+                       SimpleMatrix.new(1, hidden.cols).tap do |row|
+                         hidden.cols.times { |j| row[0, j] = hidden[hidden.rows - 1, j] }
+                       end
+                     end
+          actual_matrix = @output_layers.last.forward(last_row)
+        end
 
         # Optimize: Use GPU-accelerated cost and gradient computation when possible
         output_layer = @output_layers.last
 
         if output_layer.is_a?(MatrixLayer)
           # Determine dimensions for output_grad matrix
-          use_label_gpu = actual_matrix.is_a?(CudaMatrix) && expected_matrix.is_a?(CudaMatrix) &&
+          use_label_gpu = categorical && actual_matrix.is_a?(CudaMatrix) && expected_matrix.is_a?(CudaMatrix) &&
                           CUDNN.available? && expected_matrix.as(CudaMatrix).cols == 1 &&
                           actual_matrix.as(CudaMatrix).cols > 1
+          if !use_label_gpu && (expected_matrix.rows != actual_matrix.rows || expected_matrix.cols != actual_matrix.cols)
+            raise ArgumentError.new("target shape #{expected_matrix.rows}x#{expected_matrix.cols} does not match output #{actual_matrix.rows}x#{actual_matrix.cols}")
+          end
 
           grad_rows, grad_cols = if use_label_gpu
                                    {actual_matrix.as(CudaMatrix).rows, actual_matrix.as(CudaMatrix).cols}
@@ -1317,7 +1357,8 @@ module SHAInet
           # layer already applied sigmoid/other activation, this produces wrong gradients.
           output_is_raw_logits = output_layer.activation_function == SHAInet.identity ||
                                  output_layer.activation_function == SHAInet.none
-          if output_is_raw_logits && actual_matrix.is_a?(CudaMatrix) && expected_matrix.is_a?(CudaMatrix) && CUDNN.available?
+          if categorical && output_is_raw_logits && actual_matrix.is_a?(CudaMatrix) && expected_matrix.is_a?(CudaMatrix) && CUDNN.available?
+            validate_categorical_targets(expected_matrix) unless use_label_gpu
             begin
               loss_value = 0.0
               if use_label_gpu
@@ -1344,11 +1385,12 @@ module SHAInet
                 one_hot = SimpleMatrix.zeros(expected_matrix.rows, actual_matrix.cols)
                 expected_matrix.rows.times do |i|
                   label = expected_matrix.as(CudaMatrix).unsafe_get(i, 0).to_i
-                  one_hot[i, label] = 1.0 if label >= 0 && label < actual_matrix.cols
+                  validate_label(label, actual_matrix.cols)
+                  one_hot[i, label] = 1.0
                 end
-                sample_error = compute_cost_and_gradient_cpu(actual_matrix, one_hot, grad_matrix, cost_proc)
+                sample_error = compute_softmax_cross_entropy(actual_matrix, one_hot, grad_matrix)
               else
-                sample_error = compute_cost_and_gradient_cpu(actual_matrix, expected_matrix, grad_matrix, cost_proc)
+                sample_error = categorical ? compute_softmax_cross_entropy(actual_matrix, expected_matrix, grad_matrix) : compute_cost_and_gradient_cpu(actual_matrix, expected_matrix, grad_matrix, cost_proc)
               end
             end
           else
@@ -1357,11 +1399,12 @@ module SHAInet
               one_hot = SimpleMatrix.zeros(expected_matrix.rows, actual_matrix.cols)
               expected_matrix.rows.times do |i|
                 label = expected_matrix.as(CudaMatrix).unsafe_get(i, 0).to_i
-                one_hot[i, label] = 1.0 if label >= 0 && label < actual_matrix.cols
+                validate_label(label, actual_matrix.cols)
+                one_hot[i, label] = 1.0
               end
-              sample_error = compute_cost_and_gradient_cpu(actual_matrix, one_hot, grad_matrix, cost_proc)
+              sample_error = compute_softmax_cross_entropy(actual_matrix, one_hot, grad_matrix)
             else
-              sample_error = compute_cost_and_gradient_cpu(actual_matrix, expected_matrix, grad_matrix, cost_proc)
+              sample_error = categorical ? compute_softmax_cross_entropy(actual_matrix, expected_matrix, grad_matrix) : compute_cost_and_gradient_cpu(actual_matrix, expected_matrix, grad_matrix, cost_proc)
             end
           end
 
@@ -1370,72 +1413,27 @@ module SHAInet
           # grad_matrix is already GPU-compatible and reused across samples
           grad = output_layer.backward(grad_matrix)
 
-          # Handle transformer layers backward pass with proper gradient reshaping
-          if @transformer_layers.present?
-            # For transformers, we need to map gradients from output space back to transformer space
-            # The gradient from output layer is (1 x vocab_size), but transformer expects (seq_len x d_model)
-
-            # Get the transformer's d_model dimension from layer size
-            d_model = @transformer_layers.first.size
-            seq_len = 16 # hardcoded for now, should be dynamic
-
-            if grad.rows == 1 && grad.cols != d_model
-              # We have output gradients (1 x vocab_size), need to transform to (seq_len x d_model)
-              # This requires going through the output layer weights transpose
-
-              # Use appropriate matrix type based on whether grad is CudaMatrix or SimpleMatrix
-              if grad.is_a?(CudaMatrix)
-                output_weights = @output_layers.last.weights.as(CudaMatrix)
-              else
-                output_weights = @output_layers.last.weights.as(SimpleMatrix)
-              end
-
-              # Transform: (1 x vocab_size) * (vocab_size x d_model) -> (1 x d_model)
-              if grad.cols == output_weights.rows
-                if grad.is_a?(CudaMatrix)
-                  transformed_grad = grad * output_weights.as(CudaMatrix).transpose
-                else
-                  transformed_grad = grad * output_weights.as(SimpleMatrix).transpose
-                end
-              else
-                # Fallback: create zero gradients with correct dimensions
-                mat_klass = grad.is_a?(CudaMatrix) ? CudaMatrix : SimpleMatrix
-                transformed_grad = mat_klass.zeros(1, d_model)
-              end
-
-              # Check if we can reuse cached gradient matrix
-              if @cached_expanded_grad.nil? || @cached_seq_len != seq_len || @cached_d_model != d_model ||
-                 @cached_expanded_grad.not_nil!.class != transformed_grad.class
-                # Create new cached matrix
-                @cached_expanded_grad = if transformed_grad.is_a?(CudaMatrix)
-                                          CudaMatrix.zeros(seq_len, d_model)
-                                        else
-                                          SimpleMatrix.zeros(seq_len, d_model)
-                                        end
-                @cached_seq_len = seq_len
-                @cached_d_model = d_model
-              end
-
-              # Reuse cached matrix - zero only the last row that we'll update
-              expanded_grad = @cached_expanded_grad.not_nil!
-              # Zero out only the last row efficiently
-              d_model.times do |j|
-                expanded_grad[seq_len - 1, j] = transformed_grad[0, j]
-              end
-
-              grad = expanded_grad
-            end
-
-            @transformer_layers.reverse_each do |layer|
-              grad = layer.backward(grad)
-            end
+          if @training_projection
+            hidden = @train_last_hidden.not_nil!
+            grad = if grad.is_a?(CudaMatrix)
+                     CudaMatrix.zeros(hidden.rows, grad.cols).tap do |expanded|
+                       grad.cols.times { |j| expanded[hidden.rows - 1, j] = grad[0, j] }
+                       expanded.sync_to_device!("transformer_scattered_gradient")
+                     end
+                   else
+                     SimpleMatrix.zeros(hidden.rows, grad.cols).tap do |expanded|
+                       grad.cols.times { |j| expanded[hidden.rows - 1, j] = grad[0, j] }
+                     end
+                   end
           end
 
           @hidden_layers.reverse_each do |layer|
-            if layer.is_a?(MatrixLayer)
+            if layer.is_a?(EmbeddingLayer)
+              layer.accumulate_gradient(grad)
+            elsif layer.is_a?(TransformerLayer)
               grad = layer.backward(grad)
-            elsif layer.is_a?(EmbeddingLayer)
-              layer.accumulate_gradient
+            elsif layer.is_a?(MatrixLayer)
+              grad = layer.backward(grad)
             end
           end
         end
@@ -1452,17 +1450,20 @@ module SHAInet
         # zero it and overwrite it mid-sample, corrupting the input/target.
       end
 
+      @time_step += 1
       learning_rate = current_learning_rate
 
       @hidden_layers.each do |layer|
-        if layer.is_a?(MatrixLayer)
+        if layer.is_a?(EmbeddingLayer)
+          layer.apply_gradients(learning_rate)
+        elsif layer.is_a?(TransformerLayer)
+          next
+        elsif layer.is_a?(MatrixLayer)
           layer.update_weights(learning_rate, training_type,
             momentum: @momentum,
             beta1: @beta1, beta2: @beta2,
             epsilon: @epsilon, time_step: @time_step,
-            alpha: @alpha, weight_decay: @weight_decay)
-        elsif layer.is_a?(EmbeddingLayer)
-          layer.apply_gradients(learning_rate)
+            alpha: @alpha * optimizer_warmup_factor, weight_decay: @weight_decay)
         end
       end
 
@@ -1472,7 +1473,7 @@ module SHAInet
             momentum: @momentum,
             beta1: @beta1, beta2: @beta2,
             epsilon: @epsilon, time_step: @time_step,
-            alpha: @alpha, weight_decay: @weight_decay)
+            alpha: @alpha * optimizer_warmup_factor, weight_decay: @weight_decay)
         end
       end
 
@@ -1541,11 +1542,11 @@ module SHAInet
     end
 
     def current_learning_rate
-      if @warmup_steps > 0 && @time_step < @warmup_steps
-        @learning_rate * (@time_step.to_f64 / @warmup_steps)
-      else
-        @learning_rate
-      end
+      @learning_rate * optimizer_warmup_factor
+    end
+
+    private def optimizer_warmup_factor : Float64
+      @warmup_steps > 0 ? Math.min(@time_step.to_f64 / @warmup_steps, 1.0) : 1.0
     end
 
     def update_transformer_layers
@@ -1577,6 +1578,47 @@ module SHAInet
         SHAInet.cross_entropy_cost
       else
         raise NeuralNetInitalizationError.new("Must choose correct cost function or provide a correct Proc")
+      end
+    end
+
+    private def validate_label(value : GenNum, classes : Int32)
+      label = value.to_f64
+      raise ArgumentError.new("label #{value} outside 0...#{classes}") unless label.finite? && 0 <= label < classes && label == label.floor
+    end
+
+    private def compute_softmax_cross_entropy(actual : SimpleMatrix | CudaMatrix,
+                                              expected : SimpleMatrix | CudaMatrix,
+                                              gradient : SimpleMatrix | CudaMatrix) : Float64
+      raise ArgumentError.new("categorical target shape mismatch") unless actual.rows == expected.rows && actual.cols == expected.cols
+      validate_categorical_targets(expected)
+      loss = 0.0
+      actual.rows.times do |r|
+        max = (0...actual.cols).max_of { |j| actual[r, j].to_f64 }
+        sum = (0...actual.cols).sum { |j| Math.exp(actual[r, j].to_f64 - max) }
+        log_sum = Math.log(sum)
+        actual.cols.times do |j|
+          target = expected[r, j].to_f64
+          logit = actual[r, j].to_f64 - max
+          loss -= target * (logit - log_sum)
+          gradient[r, j] = Math.exp(logit) / sum - target
+        end
+      end
+      if gradient.is_a?(CudaMatrix)
+        gradient.mark_host_modified!
+        gradient.sync_to_device!("categorical_gradient")
+      end
+      loss
+    end
+
+    private def validate_categorical_targets(expected : SimpleMatrix | CudaMatrix)
+      expected.rows.times do |r|
+        sum = 0.0
+        expected.cols.times do |j|
+          value = expected[r, j].to_f64
+          raise ArgumentError.new("categorical targets must be probabilities") unless value.finite? && 0.0 <= value <= 1.0
+          sum += value
+        end
+        raise ArgumentError.new("categorical target row must sum to 1") unless (sum - 1.0).abs < 1e-4
       end
     end
 

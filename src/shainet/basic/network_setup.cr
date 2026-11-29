@@ -145,6 +145,9 @@ module SHAInet
     property? mixed_precision : Bool
 
     @cached_expanded_grad : SimpleMatrix | CudaMatrix?
+    @train_last_hidden : SimpleMatrix | CudaMatrix? = nil
+    @training_projection : Bool = false
+    @training_categorical : Bool = false
 
     # First creates an empty shell of the entire network
     def initialize
@@ -544,9 +547,7 @@ module SHAInet
 
     def save_to_file(file_path : String)
       Log.info { "Saving network to: #{file_path}" }
-      File.open(file_path, "w") do |io|
-        save_to_io(io)
-      end
+      File.write(file_path, save_as_string)
     end
 
     def save_as_string : String
@@ -557,6 +558,11 @@ module SHAInet
     end
 
     def save_to_io(io : IO)
+      unless @input_layers.size == 1 && @output_layers.size == 1 &&
+             (@hidden_layers + @input_layers + @output_layers).all? { |layer| layer.class == MatrixLayer } &&
+             @lm_head_q.nil? && @final_norm.nil?
+        raise ArgumentError.new("Only plain dense networks can be saved in this format")
+      end
       dump_network = [] of Hash(String, JSON::Any)
 
       [@input_layers, @hidden_layers, @output_layers].flatten.each do |layer|
@@ -574,7 +580,7 @@ module SHAInet
           dump_layer["weights"] = JSON.parse(layer.weights.not_nil!.to_a.to_json)
           dump_layer["biases"] = JSON.parse(layer.biases.not_nil!.to_a.flatten.to_json)
         end
-        dump_layer["activation_function"] = JSON::Any.new(layer.activation_function.to_s)
+        dump_layer["activation_function"] = JSON::Any.new(activation_name(layer.activation_function))
         dump_network << dump_layer
       end
 
@@ -595,19 +601,33 @@ module SHAInet
     end
 
     def load_from_io(io : IO)
+      raise ArgumentError.new("Load requires an empty network") unless @input_layers.empty? && @hidden_layers.empty? && @output_layers.empty?
       data = JSON.parse(io.gets_to_end)
       layers = data["layers"].as_a
+      raise ArgumentError.new("Only single-input, single-output dense networks are supported") unless layers.size >= 2 &&
+                                                                                                      layers.first["l_type"].as_s == "input" && layers.last["l_type"].as_s == "output" &&
+                                                                                                      layers[1...-1].all? { |layer| layer["l_type"].as_s == "hidden" }
 
-      layers.each do |layer_data|
+      sizes = layers.map(&.["biases"].as_a.size)
+      activations = layers.map { |layer| activation_from_name(layer["activation_function"].as_s) }
+      layers.each_with_index do |layer, idx|
+        next if idx == 0
+        weights = layer["weights"].as_a
+        unless weights.size == sizes[idx - 1] && weights.all? { |row| row.as_a.size == sizes[idx] }
+          raise ArgumentError.new("Invalid dense layer weight shape at layer #{idx}")
+        end
+      end
+
+      layers.each_with_index do |layer_data, idx|
         l_type = layer_data["l_type"].as_s
-        size = layer_data["biases"].as_a.size
+        size = sizes[idx]
         case l_type
         when "input"
-          add_layer(:input, size)
+          add_layer(:input, size, activations[idx])
         when "output"
-          add_layer(:output, size)
+          add_layer(:output, size, activations[idx])
         else
-          add_layer(:hidden, size)
+          add_layer(:hidden, size, activations[idx])
         end
       end
 
@@ -623,6 +643,30 @@ module SHAInet
         dest_layer.biases = SimpleMatrix.from_a([b])
       end
       Log.info { "Network loaded" }
+    end
+
+    private def activation_name(fn : ActivationFunction) : String
+      {"none" => SHAInet.none, "identity" => SHAInet.identity, "sigmoid" => SHAInet.sigmoid,
+       "bp_sigmoid" => SHAInet.bp_sigmoid, "log_sigmoid" => SHAInet.log_sigmoid,
+       "tanh" => SHAInet.tanh, "relu" => SHAInet.relu, "l_relu" => SHAInet.l_relu}.each do |name, known|
+        return name if fn == known
+      end
+      raise ArgumentError.new("Unsupported custom activation in dense network serialization")
+    end
+
+    private def activation_from_name(name : String) : ActivationFunction
+      case name
+      when "none"        then SHAInet.none
+      when "identity"    then SHAInet.identity
+      when "sigmoid"     then SHAInet.sigmoid
+      when "bp_sigmoid"  then SHAInet.bp_sigmoid
+      when "log_sigmoid" then SHAInet.log_sigmoid
+      when "tanh"        then SHAInet.tanh
+      when "relu"        then SHAInet.relu
+      when "l_relu"      then SHAInet.l_relu
+      else
+        raise ArgumentError.new("Unknown activation '#{name}' (legacy Proc serialization cannot be restored safely)")
+      end
     end
 
     # Load a model from a HuggingFace SafeTensors directory.

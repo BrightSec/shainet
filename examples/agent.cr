@@ -8,6 +8,7 @@ require "./agent_markdown"
 require "./qwen_thinking"
 require "./agent_browser"
 require "./agent_subagent"
+require "./tool_protocol"
 
 # Agentic chat demo: a multi-turn conversation with a growing context and a
 # tool-calling loop, built entirely on Network#run. Think of it as a very light
@@ -1572,9 +1573,7 @@ module AgentDemo
   # for "let's" / "i'll" openers and missed the real case entirely, because once the <think> block was
   # stripped the remaining text began with "<tool_call>".
   def self.truncated_tool_call?(text : String) : Bool
-    opens = text.split("<tool_call>").size - 1
-    closes = text.split("</tool_call>").size - 1
-    opens > closes
+    ToolProtocol.truncated?(text)
   end
 
   # Did the model reply with nothing usable at all -- no call, no answer?
@@ -1586,21 +1585,7 @@ module AgentDemo
   end
 
   def self.parse_tool_calls(text : String) : Array(ToolCall)
-    text = text.scrub # never run regex on invalid UTF-8 (broken-model output)
-    calls = [] of ToolCall
-    text.scan(/<tool_call>(.*?)<\/tool_call>/m) do |m|
-      body = m[1]
-      fmatch = body.match(/<function=([^>\s]+)>(.*)/m)
-      next unless fmatch
-      name = fmatch[1].strip
-      next if name.empty? || name == "none" # ignore placeholder/hallucinated calls
-      args = {} of String => String
-      fmatch[2].scan(/<parameter=([^>\s]+)>\n?(.*?)\n?<\/parameter>/m) do |pm|
-        args[pm[1].strip] = pm[2]
-      end
-      calls << ToolCall.new(name, args)
-    end
-    calls
+    ToolProtocol.parse_calls(text).map { |call| ToolCall.new(call.name, call.args) }
   end
 
   class Agent
@@ -2359,6 +2344,7 @@ module AgentDemo
 
         # Keep the assistant's output (incl. any tool_call markup) verbatim.
         @messages << Message.new("assistant", text.strip, text_ids)
+        break if AgentDemo.cancelled?
 
         # A steer interrupted this generation: deliver it and go round again, with the partial output
         # kept above so the model can see what it was doing when it was corrected. No tool calls are
@@ -2406,6 +2392,11 @@ module AgentDemo
         break if last_step
 
         calls.each do |c|
+          break if AgentDemo.cancelled?
+          if steer = AgentDemo.take_steer
+            @messages << Message.new("user", steer)
+            break
+          end
           STDERR.puts "  #{"⚒ #{c.name}".colorize(:yellow)}(#{AgentDemo.format_args(c.args)})".colorize(:dark_gray)
 
           # Break identical repeated calls.
@@ -2608,309 +2599,314 @@ end
 # ----------------------------------------------------------------------------
 # Entry point
 # ----------------------------------------------------------------------------
-model_dir = ARGV[0]?
+{% if @top_level.has_constant?("Spec") || flag?(:example_spec) %}
+  BAR = AgentDemo::StatusBar.new(STDERR)
+{% end %}
+{% unless @top_level.has_constant?("Spec") || flag?(:example_spec) %}
+  model_dir = ARGV[0]?
 
-# Resolve the model path: Ollama name ("qwen3.8:27b"), GGUF file, or directory.
-gguf_mode = false
-if model_dir && SHAInet::OllamaResolve.ollama_name?(model_dir)
-  resolved = SHAInet::OllamaResolve.resolve(model_dir)
-  if resolved
-    STDERR.puts "Resolved Ollama '#{model_dir}' -> #{resolved}"
-    model_dir = resolved
+  # Resolve the model path: Ollama name ("qwen3.8:27b"), GGUF file, or directory.
+  gguf_mode = false
+  if model_dir && SHAInet::OllamaResolve.ollama_name?(model_dir)
+    resolved = SHAInet::OllamaResolve.resolve(model_dir)
+    if resolved
+      STDERR.puts "Resolved Ollama '#{model_dir}' -> #{resolved}"
+      model_dir = resolved
+      gguf_mode = true
+    else
+      STDERR.puts "Ollama model '#{model_dir}' not found. Is it pulled?"
+      exit 1
+    end
+  elsif model_dir && File.file?(model_dir)
     gguf_mode = true
-  else
-    STDERR.puts "Ollama model '#{model_dir}' not found. Is it pulled?"
+  end
+
+  unless model_dir && (Dir.exists?(model_dir) || File.file?(model_dir.not_nil!))
+    STDERR.puts "Usage: agent <model | gguf-file | ollama-name>"
+    STDERR.puts "  agent ~/models/Qwen3.8-27B/.q4"
+    STDERR.puts "  agent qwen3.8:27b"
     exit 1
   end
-elsif model_dir && File.file?(model_dir)
-  gguf_mode = true
-end
 
-unless model_dir && (Dir.exists?(model_dir) || File.file?(model_dir.not_nil!))
-  STDERR.puts "Usage: agent <model | gguf-file | ollama-name>"
-  STDERR.puts "  agent ~/models/Qwen3.8-27B/.q4"
-  STDERR.puts "  agent qwen3.8:27b"
-  exit 1
-end
+  # Colour when a human is watching, and only then. A tty is not sufficient on its own: NO_COLOR is the
+  # cross-tool convention for "I am a human on a tty and I still do not want escapes" (screen readers,
+  # logging a session to a file through `script`, a terminal with a palette that renders dark_gray
+  # unreadable), and TERM=dumb terminals do not interpret the sequences at all.
+  Colorize.enabled = STDERR.tty? && ENV["NO_COLOR"]?.nil? && ENV["TERM"]? != "dumb"
+  STDERR.sync = true # stream tokens as they arrive (no buffering)
+  AgentDemo.print_banner(STDERR, "#{File.basename(model_dir)} · local coding agent on Network#run")
 
-# Colour when a human is watching, and only then. A tty is not sufficient on its own: NO_COLOR is the
-# cross-tool convention for "I am a human on a tty and I still do not want escapes" (screen readers,
-# logging a session to a file through `script`, a terminal with a palette that renders dark_gray
-# unreadable), and TERM=dumb terminals do not interpret the sequences at all.
-Colorize.enabled = STDERR.tty? && ENV["NO_COLOR"]?.nil? && ENV["TERM"]? != "dumb"
-STDERR.sync = true # stream tokens as they arrive (no buffering)
-AgentDemo.print_banner(STDERR, "#{File.basename(model_dir)} · local coding agent on Network#run")
+  STDERR.puts "Loading model from #{model_dir}...".colorize(:dark_gray)
 
-STDERR.puts "Loading model from #{model_dir}...".colorize(:dark_gray)
-
-# Decide the context BEFORE loading, and tell the loader about it.
-#
-# These were two independent defaults that happened to agree, and when they stopped agreeing the
-# failure was an OOM mid-conversation rather than anything legible. The loader sizes its VRAM reserve
-# from SHAINET_MAX_CONTEXT so the KV cache has somewhere to grow; the agent separately decided how
-# many tokens it would allow. Loading first and reading the agent's context afterwards meant the
-# reserve was always built for the LOADER's default no matter what the agent went on to permit -- so
-# raising the agent's window silently produced a model with no room for it.
-#
-# A long default because this architecture is built for it (the GGUF declares 262144) and because a
-# 16K window is the difference between an agent that can hold a session and one that compacts every
-# few turns. The loader places what fits and leaves the rest on the host, so a smaller card degrades
-# in speed rather than failing.
-#
-# 128K with the q4 KV cache: 4-bit rows with rotated keys take 144 bytes per head per position at
-# head_dim 256 against fp8's 256, so 128K costs 2304 MB, about what fp8 took at 72K. Measured on the
-# 27B on a 16 GB card: all 64 layers stay on the GPU, a 127.8K-token prefill completes with 402 MB
-# free, and four notes hidden at 5-92% depth are all recalled; at 30K the next-token KL against an f16
-# cache is 0.0018 (fp8: 0.0006). SHAINET_KV_DTYPE=fp8 with SHAINET_AGENT_CONTEXT=65536 is the previous
-# setting.
-agent_context = (ENV["SHAINET_AGENT_CONTEXT"]? || "131072").to_i
-ENV["SHAINET_MAX_CONTEXT"] ||= agent_context.to_s
-ENV["SHAINET_KV_DTYPE"] ||= "q4"
-# Find the MTP draft head before loading, so the loader reserves VRAM for it.
-if gguf_mode && AgentDemo.spec_k > 0 && !ENV["SHAINET_MTP"]?
-  if sidecar = AgentDemo.find_mtp_sidecar(model_dir)
-    ENV["SHAINET_MTP"] = sidecar
-  end
-end
-# A 30B takes about nine minutes here. Without a progress line that is indistinguishable
-# from a hang, and the layer loop is where nearly all of it goes.
-load_started = Time.monotonic
-SHAInet::HFLoader.progress = ->(done : Int32, total : Int32) do
-  elapsed = (Time.monotonic - load_started).total_seconds
-  eta = done > 0 ? (elapsed / done) * (total - done) : 0.0
-  STDERR.print "\r  layer #{done}/#{total} (#{done * 100 // total}%) " \
-               "· #{elapsed.round.to_i}s elapsed · ~#{eta.round.to_i}s left".colorize(:dark_gray)
-  STDERR.print "\n" if done == total
-end
-t0 = Time.monotonic
-# Q4 + MoE offload are the only configuration a large MoE model actually runs in on a
-# single consumer GPU: without them a 30B-A3B does not fit at all. So they are the
-# DEFAULT here rather than opt-in. SHAINET_Q8=1 and SHAINET_MOE_OFFLOAD=0 opt out.
-ENV["SHAINET_MOE_OFFLOAD"] = "1" unless ENV.has_key?("SHAINET_MOE_OFFLOAD")
-quantize = SHAInet::CUDA.fully_available? && !ENV["SHAINET_FP32"]?
-bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
-offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
-net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
-net.use_kv_cache = true
-if gguf_mode
-  STDERR.print "Extracting tokenizer from GGUF... ".colorize(:dark_gray)
-  STDERR.flush
-  tokenizer = SHAInet::GGUF.extract_tokenizer(model_dir)
-  STDERR.puts "#{tokenizer.vocab.size} tokens".colorize(:dark_gray)
-else
-  tokenizer_path = ENV["SHAINET_TOKENIZER_PATH"]? || File.join(model_dir, "tokenizer.json")
-  unless File.exists?(tokenizer_path)
-    STDERR.puts "Error: tokenizer.json not found."
-    exit 1
-  end
-  tokenizer = SHAInet::BPETokenizer.from_hf(tokenizer_path)
-end
-has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
-mode = ENV["SHAINET_FP32"]? ? "fp32" : "Q#{bits}"
-mode += " (MoE offload)" if offload && has_moe
-STDERR.puts "Loaded in #{(Time.monotonic - t0).total_seconds.round(1)}s · #{mode} (vocab #{tokenizer.vocab.size})"
-
-# MTP speculative decoding. The draft head comes from SHAINET_MTP, a matching mtp-*.gguf under
-# ~/models (found above), or the model file itself.
-if gguf_mode && AgentDemo.spec_k > 0
-  mtp_src = ENV["SHAINET_MTP"]? || model_dir
-  if File.file?(mtp_src)
-    if head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, agent_context)
-      net.mtp = head
-      STDERR.puts "MTP draft head from #{File.basename(mtp_src)} · #{AgentDemo.spec_k} draft tokens per step".colorize(:dark_gray)
-    elsif SHAInet::HFLoader.mtp_declined?
-      STDERR.puts "MTP draft head left out: no VRAM for it beside the full trunk (see the log above)".colorize(:yellow)
-    elsif ENV["SHAINET_MTP"]?
-      STDERR.puts "SHAINET_MTP=#{mtp_src} has no MTP block; decoding without speculation".colorize(:yellow)
+  # Decide the context BEFORE loading, and tell the loader about it.
+  #
+  # These were two independent defaults that happened to agree, and when they stopped agreeing the
+  # failure was an OOM mid-conversation rather than anything legible. The loader sizes its VRAM reserve
+  # from SHAINET_MAX_CONTEXT so the KV cache has somewhere to grow; the agent separately decided how
+  # many tokens it would allow. Loading first and reading the agent's context afterwards meant the
+  # reserve was always built for the LOADER's default no matter what the agent went on to permit -- so
+  # raising the agent's window silently produced a model with no room for it.
+  #
+  # A long default because this architecture is built for it (the GGUF declares 262144) and because a
+  # 16K window is the difference between an agent that can hold a session and one that compacts every
+  # few turns. The loader places what fits and leaves the rest on the host, so a smaller card degrades
+  # in speed rather than failing.
+  #
+  # 128K with the q4 KV cache: 4-bit rows with rotated keys take 144 bytes per head per position at
+  # head_dim 256 against fp8's 256, so 128K costs 2304 MB, about what fp8 took at 72K. Measured on the
+  # 27B on a 16 GB card: all 64 layers stay on the GPU, a 127.8K-token prefill completes with 402 MB
+  # free, and four notes hidden at 5-92% depth are all recalled; at 30K the next-token KL against an f16
+  # cache is 0.0018 (fp8: 0.0006). SHAINET_KV_DTYPE=fp8 with SHAINET_AGENT_CONTEXT=65536 is the previous
+  # setting.
+  agent_context = (ENV["SHAINET_AGENT_CONTEXT"]? || "131072").to_i
+  ENV["SHAINET_MAX_CONTEXT"] ||= agent_context.to_s
+  ENV["SHAINET_KV_DTYPE"] ||= "q4"
+  # Find the MTP draft head before loading, so the loader reserves VRAM for it.
+  if gguf_mode && AgentDemo.spec_k > 0 && !ENV["SHAINET_MTP"]?
+    if sidecar = AgentDemo.find_mtp_sidecar(model_dir)
+      ENV["SHAINET_MTP"] = sidecar
     end
   end
-end
+  # A 30B takes about nine minutes here. Without a progress line that is indistinguishable
+  # from a hang, and the layer loop is where nearly all of it goes.
+  load_started = Time.monotonic
+  SHAInet::HFLoader.progress = ->(done : Int32, total : Int32) do
+    elapsed = (Time.monotonic - load_started).total_seconds
+    eta = done > 0 ? (elapsed / done) * (total - done) : 0.0
+    STDERR.print "\r  layer #{done}/#{total} (#{done * 100 // total}%) " \
+                 "· #{elapsed.round.to_i}s elapsed · ~#{eta.round.to_i}s left".colorize(:dark_gray)
+    STDERR.print "\n" if done == total
+  end
+  t0 = Time.monotonic
+  # Q4 + MoE offload are the only configuration a large MoE model actually runs in on a
+  # single consumer GPU: without them a 30B-A3B does not fit at all. So they are the
+  # DEFAULT here rather than opt-in. SHAINET_Q8=1 and SHAINET_MOE_OFFLOAD=0 opt out.
+  ENV["SHAINET_MOE_OFFLOAD"] = "1" unless ENV.has_key?("SHAINET_MOE_OFFLOAD")
+  quantize = SHAInet::CUDA.fully_available? && !ENV["SHAINET_FP32"]?
+  bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
+  offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
+  net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
+  net.use_kv_cache = true
+  if gguf_mode
+    STDERR.print "Extracting tokenizer from GGUF... ".colorize(:dark_gray)
+    STDERR.flush
+    tokenizer = SHAInet::GGUF.extract_tokenizer(model_dir)
+    STDERR.puts "#{tokenizer.vocab.size} tokens".colorize(:dark_gray)
+  else
+    tokenizer_path = ENV["SHAINET_TOKENIZER_PATH"]? || File.join(model_dir, "tokenizer.json")
+    unless File.exists?(tokenizer_path)
+      STDERR.puts "Error: tokenizer.json not found."
+      exit 1
+    end
+    tokenizer = SHAInet::BPETokenizer.from_hf(tokenizer_path)
+  end
+  has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
+  mode = ENV["SHAINET_FP32"]? ? "fp32" : "Q#{bits}"
+  mode += " (MoE offload)" if offload && has_moe
+  STDERR.puts "Loaded in #{(Time.monotonic - t0).total_seconds.round(1)}s · #{mode} (vocab #{tokenizer.vocab.size})"
 
-# Size the expert cache to leave headroom for the model + prefill activations.
-# Only relevant for MoE models, where a fraction of experts are active per token and the rest
-# are cached in VRAM for reuse. Dense models (Qwen3.5, Qwen3-0.6B) have no experts to cache,
-# so reserving VRAM for this wastes 2+ GB that could serve KV context instead.
-# Override with SHAINET_EXPERT_CACHE_MB (0 disables).
-# Set before the load, so the loader's VRAM reserve and this window cannot disagree.
-max_context = agent_context
+  # MTP speculative decoding. The draft head comes from SHAINET_MTP, a matching mtp-*.gguf under
+  # ~/models (found above), or the model file itself.
+  if gguf_mode && AgentDemo.spec_k > 0
+    mtp_src = ENV["SHAINET_MTP"]? || model_dir
+    if File.file?(mtp_src)
+      if head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, agent_context)
+        net.mtp = head
+        STDERR.puts "MTP draft head from #{File.basename(mtp_src)} · #{AgentDemo.spec_k} draft tokens per step".colorize(:dark_gray)
+      elsif SHAInet::HFLoader.mtp_declined?
+        STDERR.puts "MTP draft head left out: no VRAM for it beside the full trunk (see the log above)".colorize(:yellow)
+      elsif ENV["SHAINET_MTP"]?
+        STDERR.puts "SHAINET_MTP=#{mtp_src} has no MTP block; decoding without speculation".colorize(:yellow)
+      end
+    end
+  end
 
-has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
+  # Size the expert cache to leave headroom for the model + prefill activations.
+  # Only relevant for MoE models, where a fraction of experts are active per token and the rest
+  # are cached in VRAM for reuse. Dense models (Qwen3.5, Qwen3-0.6B) have no experts to cache,
+  # so reserving VRAM for this wastes 2+ GB that could serve KV context instead.
+  # Override with SHAINET_EXPERT_CACHE_MB (0 disables).
+  # Set before the load, so the loader's VRAM reserve and this window cannot disagree.
+  max_context = agent_context
 
-# The reserve has to cover what GROWS with context -- the KV cache above all -- not just a
-# flat allowance. Measured on Qwen3-Coder-30B-A3B: with a fixed 6 GB reserve the cache took
-# 7881 MB and a 16384-token prefill peaked at 15140 MB of 16376, leaving 1.2 GB. That is
-# where a multi-turn agent runs out. Capping the cache instead put the same prefill at
-# 11455 MB, and 24576 tokens fit in 11069 MB.
-#
-# 128 KiB per token is deliberately generous: fp16 KV on this 48-layer 30B is about 96
-# KiB/token, and the slack covers the prefill workspaces. A smaller model over-reserves,
-# which costs it cache it did not need anyway since it is not near the VRAM limit.
-# SHAINET_EXPERT_CACHE_MB overrides the whole calculation (0 disables the cache).
-if has_moe && offload && !ENV["SHAINET_EXPERT_CACHE_MB"]? && (info = SHAInet::CUDA.memory_info)
-  kv_reserve = max_context.to_u64 * 128_u64 * 1024_u64
-  reserve = 6_u64 * 1024 * 1024 * 1024 + kv_reserve
-  free = info[:free]
-  budget_mb = free > reserve ? ((free - reserve) // (1024_u64 * 1024_u64)) : 0_u64
-  ENV["SHAINET_EXPERT_CACHE_MB"] = budget_mb.to_s
-  STDERR.puts "  Expert cache budget: #{budget_mb} MB " \
-              "(free #{free // (1024*1024)} MB − 6GB − #{kv_reserve // (1024*1024)} MB for #{max_context} tok context)".colorize(:dark_gray)
-end
+  has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
 
-agent = AgentDemo::Agent.new(net, tokenizer, AgentDemo.build_tools, max_context)
-STDERR.puts "Ready · tools: #{AgentDemo.build_tools.map(&.name).join(", ")} · max context #{max_context} tok".colorize(:green)
-STDERR.puts "Commands: /context   /compact   /clear   /ask   /workspace   /help    (Ctrl-C interrupts a turn, Ctrl-D exits)".colorize(:dark_gray)
+  # The reserve has to cover what GROWS with context -- the KV cache above all -- not just a
+  # flat allowance. Measured on Qwen3-Coder-30B-A3B: with a fixed 6 GB reserve the cache took
+  # 7881 MB and a 16384-token prefill peaked at 15140 MB of 16376, leaving 1.2 GB. That is
+  # where a multi-turn agent runs out. Capping the cache instead put the same prefill at
+  # 11455 MB, and 24576 tokens fit in 11069 MB.
+  #
+  # 128 KiB per token is deliberately generous: fp16 KV on this 48-layer 30B is about 96
+  # KiB/token, and the slack covers the prefill workspaces. A smaller model over-reserves,
+  # which costs it cache it did not need anyway since it is not near the VRAM limit.
+  # SHAINET_EXPERT_CACHE_MB overrides the whole calculation (0 disables the cache).
+  if has_moe && offload && !ENV["SHAINET_EXPERT_CACHE_MB"]? && (info = SHAInet::CUDA.memory_info)
+    kv_reserve = max_context.to_u64 * 128_u64 * 1024_u64
+    reserve = 6_u64 * 1024 * 1024 * 1024 + kv_reserve
+    free = info[:free]
+    budget_mb = free > reserve ? ((free - reserve) // (1024_u64 * 1024_u64)) : 0_u64
+    ENV["SHAINET_EXPERT_CACHE_MB"] = budget_mb.to_s
+    STDERR.puts "  Expert cache budget: #{budget_mb} MB " \
+                "(free #{free // (1024*1024)} MB − 6GB − #{kv_reserve // (1024*1024)} MB for #{max_context} tok context)".colorize(:dark_gray)
+  end
 
-# Ctrl-C interrupts the TURN; twice in a row at an idle prompt exits.
-#
-# The default handler kills the process, which here throws away 9 GB of loaded weights, the KV cache
-# and the conversation -- a brutal price for "not that file". Trapping it means a wrong turn costs the
-# turn. A second press while already idle is an explicit request to leave, so honour it rather than
-# leaving the user hunting for the exit.
-idle_interrupt = false
-Process.on_terminate do |reason|
-  if reason.interrupted?
-    if AgentDemo.generating?
-      AgentDemo.cancel!
-    elsif idle_interrupt
-      STDERR.puts "\nbye 👋".colorize(:cyan)
+  agent = AgentDemo::Agent.new(net, tokenizer, AgentDemo.build_tools, max_context)
+  STDERR.puts "Ready · tools: #{AgentDemo.build_tools.map(&.name).join(", ")} · max context #{max_context} tok".colorize(:green)
+  STDERR.puts "Commands: /context   /compact   /clear   /ask   /workspace   /help    (Ctrl-C interrupts a turn, Ctrl-D exits)".colorize(:dark_gray)
+
+  # Ctrl-C interrupts the TURN; twice in a row at an idle prompt exits.
+  #
+  # The default handler kills the process, which here throws away 9 GB of loaded weights, the KV cache
+  # and the conversation -- a brutal price for "not that file". Trapping it means a wrong turn costs the
+  # turn. A second press while already idle is an explicit request to leave, so honour it rather than
+  # leaving the user hunting for the exit.
+  idle_interrupt = false
+  Process.on_terminate do |reason|
+    if reason.interrupted?
+      if AgentDemo.generating?
+        AgentDemo.cancel!
+      elsif idle_interrupt
+        STDERR.puts "\nbye 👋".colorize(:cyan)
+        AgentDemo.disable_bracketed_paste
+        exit 0
+      else
+        idle_interrupt = true
+        STDERR.print "\n  #{"press Ctrl-C again to exit, or Ctrl-D".colorize(:dark_gray)}\n"
+      end
+    else
+      # A real termination request (TERM, or the terminal going away) is not a change of mind about one
+      # turn -- do not swallow it into a cancel the user is not there to see.
       AgentDemo.disable_bracketed_paste
       exit 0
-    else
-      idle_interrupt = true
-      STDERR.print "\n  #{"press Ctrl-C again to exit, or Ctrl-D".colorize(:dark_gray)}\n"
     end
-  else
-    # A real termination request (TERM, or the terminal going away) is not a change of mind about one
-    # turn -- do not swallow it into a cancel the user is not there to see.
-    AgentDemo.disable_bracketed_paste
-    exit 0
   end
-end
 
-AgentDemo.enable_bracketed_paste
-BAR = AgentDemo::StatusBar.new(STDERR)
-BAR.install
-# Registered before the paste reset so the terminal is restored even on an abrupt exit: a process that
-# dies with a scroll region still set leaves the user's shell scrolling inside a box.
-at_exit { BAR.uninstall }
-# The trap runs in a fiber, so it fires when the scheduler next gets control: every generated token
-# yields, and readline (which handles the resize for its own line) returns before the next prompt,
-# where the loop calls refresh as well.
-Signal::WINCH.trap { BAR.refresh }
-# Text typed during a turn but never sent comes back pre-filled at the next prompt.
-LibRLHook.rl_startup_hook = -> { AgentDemo.readline_prefill }
-at_exit { AgentDemo.disable_bracketed_paste }
-at_exit { AgentDemo.save_history }
-agent.status_bar = BAR
+  AgentDemo.enable_bracketed_paste
+  BAR = AgentDemo::StatusBar.new(STDERR)
+  BAR.install
+  # Registered before the paste reset so the terminal is restored even on an abrupt exit: a process that
+  # dies with a scroll region still set leaves the user's shell scrolling inside a box.
+  at_exit { BAR.uninstall }
+  # The trap runs in a fiber, so it fires when the scheduler next gets control: every generated token
+  # yields, and readline (which handles the resize for its own line) returns before the next prompt,
+  # where the loop calls refresh as well.
+  Signal::WINCH.trap { BAR.refresh }
+  # Text typed during a turn but never sent comes back pre-filled at the next prompt.
+  LibRLHook.rl_startup_hook = -> { AgentDemo.readline_prefill }
+  at_exit { AgentDemo.disable_bracketed_paste }
+  at_exit { AgentDemo.save_history }
+  agent.status_bar = BAR
 
-loop do
-  # No manual "You ❯" print here: readline draws PROMPT itself so its line editing works within it.
-  # On a pipe (no tty) read_submission falls back to gets, and a leading newline keeps turns spaced.
-  BAR.refresh
-  STDERR.print "\n" if STDIN.tty?
-  # A line sent with Enter after the turn's last generation had already finished: nothing consumed it
-  # as steering, so it is the next message.
-  if late = AgentDemo.take_steer
-    STDERR.puts "#{AgentDemo::PROMPT}#{late}"
-    input = late
-  else
-    input = AgentDemo.read_submission
-  end
-  break if input.nil?
-  input = input.scrub
-  idle_interrupt = false
-  AgentDemo.clear_cancel!
-  input = input.strip
-  next if input.empty?
-
-  begin
-    case input
-    when "/help"
-      STDERR.puts "  /context  show context size, VRAM and cache usage".colorize(:dark_gray)
-      STDERR.puts "  /compact  summarize + trim the conversation history now".colorize(:dark_gray)
-      STDERR.puts "  /clear    reset the conversation".colorize(:dark_gray)
-      STDERR.puts "  /ask      revoke 'allow all' and confirm each tool call again".colorize(:dark_gray)
-      STDERR.puts "  /workspace  show the workspace root, or /workspace <dir> to change it".colorize(:dark_gray)
-      STDERR.puts "  /help     this message".colorize(:dark_gray)
-      next
-    when "/ask"
-      # The way back from answering "a". Without this, one keystroke silently approves every
-      # write and shell command for the rest of the session with no way to reconsider. It also
-      # forgets approved out-of-workspace locations, since those were granted by the same
-      # keystroke and leaving them behind would make the revocation only partly true.
-      outside = AgentDemo::WorkspacePath.approved_outside_count
-      if AgentDemo.allow_all? || outside > 0
-        AgentDemo.allow_all = false
-        AgentDemo::WorkspacePath.reset_outside_approvals!
-        note = outside > 0 ? " (also forgot #{outside} approved path(s) outside the workspace)" : ""
-        STDERR.puts "  will confirm each tool call again#{note}".colorize(:dark_gray)
-      else
-        STDERR.puts "  already confirming each tool call".colorize(:dark_gray)
-      end
-      next
-    when "/context"
-      STDERR.puts "  #{agent.status}".colorize(:dark_gray)
-      next
-    when "/compact"
-      # Forced: summarize everything but the most recent quarter of the transcript, whatever its size.
-      overhead = agent.overhead_tokens
-      target = Math.min(overhead + (agent.context_tokens - overhead) // 2, (agent.max_context * 0.75).to_i)
-      removed = agent.compact!(target, force: true)
-      STDERR.puts "  compacted −#{removed} tokens · #{agent.status}".colorize(:dark_gray)
-      next
-    when "/clear"
-      agent.reset
-      STDERR.puts "  conversation cleared".colorize(:dark_gray)
-      next
-    when "/workspace"
-      # No argument: show where the file tools are confined.
-      STDERR.puts "  workspace: #{AgentDemo.workspace}"
-      next
-    when /^\/workspace\s+(.+)$/
-      # Switch the sandbox root. The old root's outside approvals are forgotten with it: they
-      # were granted against a different sandbox, and keeping them would let the new workspace
-      # inherit permissions the user never asked for here.
-      arg = input[/^\/workspace\s+(.+)$/, 1].strip
-      begin
-        AgentDemo.switch_workspace!(arg)
-        outside = AgentDemo::WorkspacePath.approved_outside_count
-        AgentDemo::WorkspacePath.reset_outside_approvals!
-        note = outside > 0 ? " (forgot #{outside} approved path(s) outside the old workspace)" : ""
-        STDERR.puts "  workspace → #{AgentDemo.workspace}#{note}"
-      rescue ex : ArgumentError
-        STDERR.puts "  #{ex.message}"
-      end
-      next
+  loop do
+    # No manual "You ❯" print here: readline draws PROMPT itself so its line editing works within it.
+    # On a pipe (no tty) read_submission falls back to gets, and a leading newline keeps turns spaced.
+    BAR.refresh
+    STDERR.print "\n" if STDIN.tty?
+    # A line sent with Enter after the turn's last generation had already finished: nothing consumed it
+    # as steering, so it is the next message.
+    if late = AgentDemo.take_steer
+      STDERR.puts "#{AgentDemo::PROMPT}#{late}"
+      input = late
     else
-      # A mistyped command used to go to the MODEL as an ordinary prompt: "/cotext" spent a whole
-      # generation explaining that it does not know what /cotext means. Anything starting with a slash
-      # was meant for the program, so say it is unknown rather than charging a turn for the typo.
-      if input.starts_with?('/')
-        STDERR.puts "  unknown command #{input.split(' ').first} · try /help".colorize(:dark_gray)
+      input = AgentDemo.read_submission
+    end
+    break if input.nil?
+    input = input.scrub
+    idle_interrupt = false
+    AgentDemo.clear_cancel!
+    input = input.strip
+    next if input.empty?
+
+    begin
+      case input
+      when "/help"
+        STDERR.puts "  /context  show context size, VRAM and cache usage".colorize(:dark_gray)
+        STDERR.puts "  /compact  summarize + trim the conversation history now".colorize(:dark_gray)
+        STDERR.puts "  /clear    reset the conversation".colorize(:dark_gray)
+        STDERR.puts "  /ask      revoke 'allow all' and confirm each tool call again".colorize(:dark_gray)
+        STDERR.puts "  /workspace  show the workspace root, or /workspace <dir> to change it".colorize(:dark_gray)
+        STDERR.puts "  /help     this message".colorize(:dark_gray)
         next
+      when "/ask"
+        # The way back from answering "a". Without this, one keystroke silently approves every
+        # write and shell command for the rest of the session with no way to reconsider. It also
+        # forgets approved out-of-workspace locations, since those were granted by the same
+        # keystroke and leaving them behind would make the revocation only partly true.
+        outside = AgentDemo::WorkspacePath.approved_outside_count
+        if AgentDemo.allow_all? || outside > 0
+          AgentDemo.allow_all = false
+          AgentDemo::WorkspacePath.reset_outside_approvals!
+          note = outside > 0 ? " (also forgot #{outside} approved path(s) outside the workspace)" : ""
+          STDERR.puts "  will confirm each tool call again#{note}".colorize(:dark_gray)
+        else
+          STDERR.puts "  already confirming each tool call".colorize(:dark_gray)
+        end
+        next
+      when "/context"
+        STDERR.puts "  #{agent.status}".colorize(:dark_gray)
+        next
+      when "/compact"
+        # Forced: summarize everything but the most recent quarter of the transcript, whatever its size.
+        overhead = agent.overhead_tokens
+        target = Math.min(overhead + (agent.context_tokens - overhead) // 2, (agent.max_context * 0.75).to_i)
+        removed = agent.compact!(target, force: true)
+        STDERR.puts "  compacted −#{removed} tokens · #{agent.status}".colorize(:dark_gray)
+        next
+      when "/clear"
+        agent.reset
+        STDERR.puts "  conversation cleared".colorize(:dark_gray)
+        next
+      when "/workspace"
+        # No argument: show where the file tools are confined.
+        STDERR.puts "  workspace: #{AgentDemo.workspace}"
+        next
+      when /^\/workspace\s+(.+)$/
+        # Switch the sandbox root. The old root's outside approvals are forgotten with it: they
+        # were granted against a different sandbox, and keeping them would let the new workspace
+        # inherit permissions the user never asked for here.
+        arg = input[/^\/workspace\s+(.+)$/, 1].strip
+        begin
+          AgentDemo.switch_workspace!(arg)
+          outside = AgentDemo::WorkspacePath.approved_outside_count
+          AgentDemo::WorkspacePath.reset_outside_approvals!
+          note = outside > 0 ? " (forgot #{outside} approved path(s) outside the old workspace)" : ""
+          STDERR.puts "  workspace → #{AgentDemo.workspace}#{note}"
+        rescue ex : ArgumentError
+          STDERR.puts "  #{ex.message}"
+        end
+        next
+      else
+        # A mistyped command used to go to the MODEL as an ordinary prompt: "/cotext" spent a whole
+        # generation explaining that it does not know what /cotext means. Anything starting with a slash
+        # was meant for the program, so say it is unknown rather than charging a turn for the typo.
+        if input.starts_with?('/')
+          STDERR.puts "  unknown command #{input.split(' ').first} · try /help".colorize(:dark_gray)
+          next
+        end
       end
+    rescue ex
+      # A failing slash command (a bad path, a full disk) is reported, not fatal.
+      STDERR.puts "  #{input.split(' ').first} failed: #{ex.message}".colorize(:red)
+      next
     end
-  rescue ex
-    # A failing slash command (a bad path, a full disk) is reported, not fatal.
-    STDERR.puts "  #{input.split(' ').first} failed: #{ex.message}".colorize(:red)
-    next
-  end
 
-  AgentDemo.generating = true
-  AgentDemo.steer_mode_on
-  begin
-    agent.chat(input)
-  rescue ex
-    # One failed turn must not end the session (and lose the conversation). Report it, drop the KV
-    # cache since it may be out of step with the transcript, and go back to the prompt.
-    STDERR.puts "\n  [agent] this turn failed: #{ex.class}: #{ex.message}".colorize(:red)
-    STDERR.puts "  the conversation is kept; the next turn re-prefills it".colorize(:dark_gray)
-    agent.drop_cache!
-  ensure
-    AgentDemo.steer_mode_off
-    AgentDemo.generating = false
+    AgentDemo.generating = true
+    AgentDemo.steer_mode_on
+    begin
+      agent.chat(input)
+    rescue ex
+      # One failed turn must not end the session (and lose the conversation). Report it, drop the KV
+      # cache since it may be out of step with the transcript, and go back to the prompt.
+      STDERR.puts "\n  [agent] this turn failed: #{ex.class}: #{ex.message}".colorize(:red)
+      STDERR.puts "  the conversation is kept; the next turn re-prefills it".colorize(:dark_gray)
+      agent.drop_cache!
+    ensure
+      AgentDemo.steer_mode_off
+      AgentDemo.generating = false
+    end
+    STDERR.puts "  #{agent.status}".colorize(:dark_gray)
   end
-  STDERR.puts "  #{agent.status}".colorize(:dark_gray)
-end
-STDERR.puts "\nbye 👋".colorize(:cyan)
-SHAInet::Profile.report(STDERR)
+  STDERR.puts "\nbye 👋".colorize(:cyan)
+  SHAInet::Profile.report(STDERR)
+{% end %}

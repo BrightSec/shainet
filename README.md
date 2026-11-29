@@ -11,7 +11,7 @@ SHAInet (Super Human Artificial Intelligence Network) is a neural network librar
 - Various training algorithms (SGD, Adam, iRprop+, etc.)
 - Streaming data support for large datasets
 - HuggingFace model import via SafeTensors (no Python required)
-- LLM inference: GPT-2, LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, and Qwen3.5
+- LLM inference: LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, and Qwen3.5
   (Qwen3.5's Gated DeltaNet hybrid stack runs on the GPU; a 27B k-quant GGUF fits
   a 16 GB card with the trunk placed automatically -- see below)
 - Direct GGUF loading (Ollama blobs or `.gguf` files) with weights dequantized
@@ -119,6 +119,20 @@ net.train(data: data,
 puts net.run([0, 1])
 ```
 
+For multiclass training with raw logits, use an identity output and
+`cost_function: :c_ent_sm`; targets can be one-hot vectors or single class indices.
+`:mse` and `:c_ent` remain elementwise losses. TransformerBlock training currently
+supports SGD only (its internal sublayers use plain SGD; momentum applies to
+dense projections). Embeddings and output projections are also updated; inference-only
+LLaMA, Gated DeltaNet and quantized blocks cannot be trained through `Network#train`.
+Transformer dropout is applied only during training.
+
+`save_as_string` / `load_from_string` preserve topology, weights and supported
+activations for **plain dense networks only**. Loading requires an empty network.
+Legacy files containing a `Proc` address instead of an activation name cannot
+be restored safely; embedding, transformer and quantized models need their
+dedicated model loaders rather than this dense JSON format.
+
 ### Load a GGUF model (Ollama blob or `.gguf` file)
 
 Point `HFLoader.load` at an Ollama model name, a blob, or a `.gguf` file. Q4_K and
@@ -170,14 +184,14 @@ the model's `config.json`:
 ```crystal
 require "shainet"
 
-# Auto-detects the architecture (gpt2 / llama / mistral / qwen2 / qwen3 / qwen3_moe / qwen3_5)
+# Auto-detects the architecture (llama / mistral / qwen2 / qwen3 / qwen3_moe / qwen3_5)
 net = SHAInet::HFLoader.load("/path/to/model-dir")
 
 # Optionally quantize weights to int8 at load time (Q8):
 net = SHAInet::HFLoader.load("/path/to/model-dir", quantize: true, bits: 8)
 ```
 
-Supported architectures: **GPT-2, LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5**.
+Supported architectures: **LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5**.
 Supported tensor dtypes: F16, BF16, F32, F64.
 
 For a full chat loop (tokenizer, KV-cache decoding, sampling) see

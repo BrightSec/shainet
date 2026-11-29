@@ -26,13 +26,15 @@ module SHAInet
 
     @ids : Array(Int32)
     @vals : Array(Float64)
+    @seen : Set(Int32) = Set(Int32).new
 
     def initialize(@temperature : Float64 = 1.0, @top_k : Int32 = 40,
                    @repetition_penalty : Float64 = 1.0, @rng : Random = Random.new,
                    @top_p : Float64 = 1.0)
       raise ArgumentError.new("top_k must be >= 1") unless @top_k >= 1
-      raise ArgumentError.new("temperature must be > 0") unless @temperature > 0.0
+      raise ArgumentError.new("temperature must be finite and positive") unless @temperature.finite? && @temperature > 0.0
       raise ArgumentError.new("top_p must be in (0, 1]") unless 0.0 < @top_p <= 1.0
+      raise ArgumentError.new("repetition_penalty must be finite and positive") unless @repetition_penalty.finite? && @repetition_penalty > 0.0
       # Reused across calls; capacity fixed at top_k so no per-token growth.
       @ids = Array(Int32).new(@top_k)
       @vals = Array(Float64).new(@top_k)
@@ -83,13 +85,15 @@ module SHAInet
       cols = logits.cols
       ptr = logits.data.to_unsafe + row.to_i64 * cols
       p = @repetition_penalty
+      raise ArgumentError.new("repetition_penalty must be finite and positive") unless p.finite? && p > 0.0
       n = recent_ids.size
       start = n - window
       start = 0 if start < 0
+      @seen.clear
       i = start
       while i < n
         id = recent_ids.unsafe_fetch(i)
-        if 0 <= id < cols
+        if 0 <= id < cols && @seen.add?(id)
           v = ptr[id]
           ptr[id] = (v > 0 ? v / p : v * p).to_f32
         end
@@ -100,7 +104,7 @@ module SHAInet
     # Sample a token id from a logits row using temperature + top-k softmax.
     #
     # Selection is an O(vocab) partial selection into a sorted k-buffer (no full
-    # sort). NaN logits are never selected. With `top_k == 1` this is equivalent
+    # sort). Non-finite logits are never selected. With `top_k == 1` this is equivalent
     # to greedy. Uses the instance `rng` so callers can seed for determinism.
     def sample(logits : SimpleMatrix, row : Int32 = logits.rows - 1) : Int32
       cols = logits.cols
@@ -116,8 +120,8 @@ module SHAInet
       # Partial top-k selection over the full vocab (descending by value).
       j = 0
       while j < cols
-        v = ptr[j].to_f64 / t
-        unless v.nan?
+        v = ptr[j].to_f64
+        if v.finite?
           sz = vals.size
           if sz < k
             pos = vals.bsearch_index { |x| x < v } || sz
@@ -135,7 +139,7 @@ module SHAInet
       end
 
       szk = vals.size
-      return 0 if szk == 0 # all-NaN row; nothing to sample
+      return 0 if szk == 0 # no finite logit; nothing to sample
 
       # Buffers are stable now (no more insert/pop) — take raw pointers.
       vp = vals.to_unsafe
@@ -146,7 +150,7 @@ module SHAInet
       sum = 0.0
       i = 0
       while i < szk
-        e = Math.exp(vp[i] - max_val)
+        e = Math.exp((vp[i] - max_val) / t)
         vp[i] = e
         sum += e
         i += 1

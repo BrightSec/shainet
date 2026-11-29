@@ -7,6 +7,28 @@ private def logits_row(values : Array(Float32)) : SHAInet::SimpleMatrix
 end
 
 describe SHAInet::Sampler do
+  it "penalizes distinct tokens once within the requested window" do
+    s = SHAInet::Sampler.new(repetition_penalty: 2.0)
+    m = logits_row([4.0_f32, -4.0_f32])
+    s.apply_repetition_penalty!(m, [0, 0, 1, 1], window: 4)
+    m.data.should eq([2.0_f32, -8.0_f32])
+    s.apply_repetition_penalty!(m, [0, 1, 0], window: 1)
+    m.data.should eq([1.0_f32, -8.0_f32])
+    expect_raises(ArgumentError) { SHAInet::Sampler.new(repetition_penalty: Float64::NAN) }
+    expect_raises(ArgumentError) { SHAInet::Sampler.new(repetition_penalty: 0.0) }
+  end
+
+  it "samples finite logits in the presence of infinities" do
+    m = logits_row([Float32::INFINITY, Float32::NAN, 1.0_f32, -Float32::INFINITY])
+    SHAInet::Sampler.new(top_k: 4).sample(m).should eq(2)
+  end
+
+  it "keeps finite logits usable at very small positive temperatures" do
+    m = logits_row([1.0_f32, 2.0_f32, 3.0_f32])
+    SHAInet::Sampler.new(temperature: 1e-310, top_k: 3).sample(m).should eq(2)
+    expect_raises(ArgumentError) { SHAInet::Sampler.new(temperature: Float64::INFINITY) }
+  end
+
   describe ".greedy" do
     it "picks the argmax" do
       m = logits_row([0.1_f32, 3.2_f32, -1.0_f32, 2.9_f32])

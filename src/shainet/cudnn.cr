@@ -523,11 +523,16 @@ module SHAInet
 
       # Do NOT compute softmax into grad_output before calling the kernel!
       # The kernel expects logits as input and writes softmax/grad to grad_output.
+      predicted.sync_to_device!("sm_xent_logits") unless predicted.device_dirty?
 
       # Pull labels to host as Int32 array
       labels.sync_from_device!("sm_xent_labels") if labels.device_dirty?
       label_ids = Array(Int32).new(labels.rows) do |i|
-        labels.unsafe_get(i, 0).to_i
+        value = labels.unsafe_get(i, 0)
+        unless value.finite? && value >= 0 && value < predicted.cols && value == value.floor
+          raise ArgumentError.new("label #{value} outside 0...#{predicted.cols}")
+        end
+        value.to_i
       end
 
       bytes = (label_ids.size * 4).to_u64
@@ -539,7 +544,7 @@ module SHAInet
         # Compute cross-entropy using CUDA kernel
         loss_f32 = 0.0_f32
         result = CUDA.softmax_cross_entropy_label(
-          grad_output.device_ptr.not_nil!,
+          predicted.device_ptr.not_nil!,
           labels_dev,
           grad_output.device_ptr.not_nil!,
           pointerof(loss_f32),

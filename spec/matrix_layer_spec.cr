@@ -1,6 +1,19 @@
 require "./spec_helper"
 
 describe SHAInet::MatrixLayer do
+  it "retains SGD momentum across updates" do
+    layer = SHAInet::MatrixLayer.new(1, 1, SHAInet.none)
+    layer.weights = SHAInet::SimpleMatrix.from_a([[0.0]])
+    layer.biases = SHAInet::SimpleMatrix.from_a([[0.0]])
+    2.times do
+      layer.g_w = SHAInet::SimpleMatrix.from_a([[1.0]])
+      layer.g_b = SHAInet::SimpleMatrix.from_a([[1.0]])
+      layer.update_weights(0.1, :sgdm, momentum: 0.9)
+    end
+    layer.weights[0, 0].should be_close(-0.29, 1e-5)
+    layer.biases[0, 0].should be_close(-0.29, 1e-5)
+  end
+
   it "computes forward output and propagates gradients" do
     mat_klass = SHAInet::CUDA.fully_available? ? SHAInet::CudaMatrix : SHAInet::SimpleMatrix
     layer = SHAInet::MatrixLayer.new(2, 3, SHAInet.none)
