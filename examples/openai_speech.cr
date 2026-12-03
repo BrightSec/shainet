@@ -9,7 +9,9 @@ require "json"
 #   response_format  "wav" (default here; OpenAI's default mp3 needs an encoder this server lacks) or
 #                    "pcm" (raw 16-bit signed little-endian mono at the model's 24 kHz, as OpenAI's)
 #   speed            only 1.0: the model has no rate control
-#   instructions     speaking-style instruction; the 0.6B models ignore it, as the reference does
+#   instructions     speaking-style instruction; the 0.6B models ignore it, as the reference does. On a
+#                    VoiceDesign model it is the voice itself ("an old man with a raspy voice"), and
+#                    `voice` stands in for it when absent
 #   model            echoed in logs only; there is one speech model per server
 # Plus one field OpenAI does not have:
 #   language         "auto" (default) or a language the model lists, e.g. "english", "chinese"
@@ -24,7 +26,12 @@ module OpenAISpeech
     instructions : String?, model : String?
 
   # Parse and validate a request body against the loaded model's speakers and languages.
-  def self.parse(body : String, speakers : Array(String), languages : Array(String)) : Request
+  #
+  # A VoiceDesign model (`design`) has no speakers: the voice is described in words. The description is
+  # `instructions`, or `voice` when that is all a client lets you set (many only expose a voice field),
+  # and the returned voice is "". One of the two is required.
+  def self.parse(body : String, speakers : Array(String), languages : Array(String),
+                 design : Bool = false) : Request
     rq = begin
       JSON.parse(body)
     rescue ex : JSON::ParseException
@@ -37,10 +44,20 @@ module OpenAISpeech
     raise RequestError.new("'input' is #{input.size} characters; the limit is #{MAX_INPUT}.") if input.size > MAX_INPUT
 
     voice = rq["voice"]?.try { |v| v.as_s? || v.as_h?.try { |h| h["id"]?.try(&.as_s?) } }
-    raise RequestError.new("'voice' is required. Voices: #{speakers.join(", ")}.") unless voice
-    voice = voice.downcase
-    unless speakers.includes?(voice)
-      raise RequestError.new("Unknown voice '#{voice}'. Voices: #{speakers.join(", ")}.")
+    instructions = rq["instructions"]?.try(&.as_s?).presence
+    if design
+      instructions ||= voice.presence
+      unless instructions
+        raise RequestError.new("This is a voice-design model: describe the voice in 'instructions' " \
+                               "(or 'voice'), e.g. \"an old man with a deep, raspy voice\".")
+      end
+      voice = ""
+    else
+      raise RequestError.new("'voice' is required. Voices: #{speakers.join(", ")}.") unless voice
+      voice = voice.downcase
+      unless speakers.includes?(voice)
+        raise RequestError.new("Unknown voice '#{voice}'. Voices: #{speakers.join(", ")}.")
+      end
     end
 
     format = (rq["response_format"]?.try(&.as_s?) || "wav").downcase
@@ -63,8 +80,7 @@ module OpenAISpeech
       raise RequestError.new("stream_format '#{sf}' is not supported; the audio is returned whole.")
     end
 
-    Request.new(input, voice, format, language, rq["instructions"]?.try(&.as_s?).presence,
-      rq["model"]?.try(&.as_s?))
+    Request.new(input, voice, format, language, instructions, rq["model"]?.try(&.as_s?))
   end
 
   def self.content_type(format : String) : String

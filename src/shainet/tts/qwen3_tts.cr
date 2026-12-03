@@ -87,6 +87,12 @@ module SHAInet
       @model_size != "0b6"
     end
 
+    # A VoiceDesign model has no speakers: the voice comes from the instruction ("an old man with a
+    # raspy voice..."), placed before the text as a user turn.
+    def voice_design? : Bool
+      @model_type == "voice_design"
+    end
+
     ROLE_IDS = [151644, 77091, 198] # <|im_start|> assistant \n
 
     # The speech-tokenizer decoder from <dir>/speech_tokenizer, loaded on first use.
@@ -121,8 +127,9 @@ module SHAInet
       raise ArgumentError.new("#{dir} is not a Qwen3-TTS checkpoint") unless Qwen3TTS.checkpoint?(dir)
       @model_type = cfg["tts_model_type"]?.try(&.as_s?) || "custom_voice"
       @model_size = cfg["tts_model_size"]?.try(&.as_s?) || ""
-      unless @model_type == "custom_voice"
-        raise ArgumentError.new("#{dir} is a Qwen3-TTS #{@model_type} model; only custom_voice (built-in speakers) is supported")
+      unless @model_type == "custom_voice" || @model_type == "voice_design"
+        raise ArgumentError.new("#{dir} is a Qwen3-TTS #{@model_type} model; supported: custom_voice " \
+                                "(built-in speakers), voice_design (voice from a description)")
       end
       t = cfg["talker_config"]
       cp = t["code_predictor_config"]
@@ -294,8 +301,13 @@ module SHAInet
                  instruct : String? = nil, &on_frame : Array(Int32) ->) : Array(Array(Int32))
       ids = @tokenizer.encode(text)
       instruct = nil unless instruct_supported?
-      ins = instruct.presence.try { |s| [151644] + @tokenizer.encode("user\n#{s}") + [151645] + @tokenizer.encode("\n") }
+      ins = instruct.presence.try { |s| instruct_ids(s) }
       generate_ids(ids, speaker, language, sampling, max_frames, ins, &on_frame)
+    end
+
+    # Token ids of the instruction turn `<|im_start|>user\n{instruct}<|im_end|>\n`.
+    def instruct_ids(instruct : String) : Array(Int32)
+      [151644] + @tokenizer.encode("user\n#{instruct}") + [151645] + @tokenizer.encode("\n")
     end
 
     def generate(text : String, speaker : String?, language : String = "auto",
@@ -341,9 +353,9 @@ module SHAInet
     # them: {group-0 matches, groups 1-15 matches, frames}. Separates precision loss from a bug,
     # since free-running greedy decoding diverges after the first differing code.
     def agreement(text_ids : Array(Int32), speaker : String?, language : String,
-                  frames : Array(Array(Int32))) : {Int32, Int32, Int32}
+                  frames : Array(Array(Int32)), instruct_ids : Array(Int32)? = nil) : {Int32, Int32, Int32}
       @talker.clear_cache!
-      h = last_row(@talker.run(prompt_embeds(text_ids, speaker, language), stealth: true))
+      h = last_row(@talker.run(prompt_embeds(text_ids, speaker, language, instruct_ids), stealth: true))
       g0 = rest = 0
       d = @hidden
       greedy = Sampling.new(greedy: true)

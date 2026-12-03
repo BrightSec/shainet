@@ -1,8 +1,9 @@
 require "spec"
 require "../examples/openai_speech"
 
-private SPEAKERS  = ["aiden", "ryan", "vivian"]
-private LANGUAGES = ["chinese", "english"]
+private SPEAKERS    = ["aiden", "ryan", "vivian"]
+private LANGUAGES   = ["chinese", "english"]
+private NO_SPEAKERS = [] of String
 
 private def parse(body : String) : OpenAISpeech::Request
   OpenAISpeech.parse(body, SPEAKERS, LANGUAGES)
@@ -45,6 +46,16 @@ describe OpenAISpeech do
     rejects(%({"input":"hi","voice":"ryan","stream_format":"sse"}), "not supported")
     rejects(%([1, 2]), "JSON object")
     rejects(%({bad), "Invalid request body")
+  end
+
+  it "takes a voice-design description from instructions, or from voice when that is all a client sends" do
+    r = OpenAISpeech.parse(%({"input":"x","voice":"ignored","instructions":"an old raspy man"}), NO_SPEAKERS, LANGUAGES, design: true)
+    r.voice.should eq("")
+    r.instructions.should eq("an old raspy man")
+    r = OpenAISpeech.parse(%({"input":"x","voice":"a booming warlord"}), NO_SPEAKERS, LANGUAGES, design: true)
+    r.instructions.should eq("a booming warlord")
+    ex = expect_raises(OpenAISpeech::RequestError) { OpenAISpeech.parse(%({"input":"x"}), NO_SPEAKERS, LANGUAGES, design: true) }
+    ex.message.to_s.should contain("describe the voice")
   end
 
   it "encodes pcm as clamped 16-bit little-endian samples" do

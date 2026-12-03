@@ -1072,7 +1072,8 @@ end
     tts_model.vocoder # load now, not on the first request
     tts = tts_model
     tts_name = File.basename(tts_dir.rstrip("/"))
-    STDERR.puts "  #{tts_name}: voices #{tts_model.speakers.keys.sort.join(", ")} " \
+    voices = tts_model.voice_design? ? "described in 'instructions' (voice design)" : tts_model.speakers.keys.sort.join(", ")
+    STDERR.puts "  #{tts_name}: voices #{voices} " \
                 "(#{(Time.instant - t).total_seconds.round(1)}s)"
   end
   tts_lock = Mutex.new
@@ -1240,7 +1241,7 @@ end
         end
         body = req.body.try(&.gets_to_end) || ""
         sr = begin
-          OpenAISpeech.parse(body, speech.speakers.keys.sort, speech.languages.keys.sort)
+          OpenAISpeech.parse(body, speech.speakers.keys.sort, speech.languages.keys.sort, speech.voice_design?)
         rescue ex : OpenAISpeech::RequestError
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "application/json"
@@ -1248,13 +1249,13 @@ end
           next
         end
         OpenAIServer::Log.info do
-          "#{peer} speech voice=#{sr.voice} lang=#{sr.language} format=#{sr.format} chars=#{sr.input.size}" \
+          "#{peer} speech voice=#{sr.voice.presence || "designed"} lang=#{sr.language} format=#{sr.format} chars=#{sr.input.size}" \
           "#{sr.instructions ? (speech.instruct_supported? ? " instructions" : " instructions(ignored by #{speech.model_size})") : ""}"
         end
         # One request at a time: the talker and code predictor each hold one KV cache.
         tg = Time.instant
         wav = tts_lock.synchronize do
-          speech.synthesize(sr.input, sr.voice, sr.language, instruct: sr.instructions)
+          speech.synthesize(sr.input, sr.voice.presence, sr.language, instruct: sr.instructions)
         end
         secs = (Time.instant - tg).total_seconds
         audio = wav.size / speech.sample_rate
