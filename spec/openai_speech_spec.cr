@@ -83,9 +83,48 @@ describe OpenAISpeech do
     (0...3).map { |i| IO::ByteFormat::LittleEndian.decode(Int16, b[2 * i, 2]) }.should eq([0, 32767, -32767])
   end
 
-  it "lists voices and languages" do
-    j = JSON.parse(OpenAISpeech.voices_json("m", SPEAKERS, LANGUAGES))
-    j["voices"].as_a.map(&.as_s).should eq(SPEAKERS)
+  it "lists voices and languages across models" do
+    models = [OpenAISpeech::ModelInfo.new("vd", "voice_design", NO_SPEAKERS),
+              OpenAISpeech::ModelInfo.new("base", "base", ["witch", "hermit"])]
+    j = JSON.parse(OpenAISpeech.voices_json(models, LANGUAGES))
+    j["voices"].as_a.map(&.as_s).should eq(["hermit", "witch"])
+    j["design"].as_bool.should be_true
     j["languages"].as_a.first.as_s.should eq("auto")
+    j["models"].as_a.map(&.["kind"].as_s).should eq(["voice_design", "base"])
+  end
+
+  it "routes a request to the model that can serve it" do
+    models = [OpenAISpeech::ModelInfo.new("1.7b-voicedesign", "voice_design", NO_SPEAKERS),
+              OpenAISpeech::ModelInfo.new("1.7b-base", "base", ["hermit"]),
+              OpenAISpeech::ModelInfo.new("0.6b-customvoice", "custom_voice", ["ryan", "vivian"])]
+    OpenAISpeech.route(%({"input":"x","voice":"hermit"}), models).should eq(1)
+    OpenAISpeech.route(%({"input":"x","voice":"Ryan"}), models).should eq(2)
+    OpenAISpeech.route(%({"input":"x","instructions":"an old raspy man"}), models).should eq(0)
+    OpenAISpeech.route(%({"input":"x","voice":"an old raspy man"}), models).should eq(0)
+    OpenAISpeech.route(%({"input":"x","model":"base","voice":"hermit"}), models).should eq(1)
+    OpenAISpeech.route(%({"input":"x","model":"1.7B-VoiceDesign","instructions":"a voice"}), models).should eq(0)
+    # A client's own model name ("tts-1") does not pin anything.
+    OpenAISpeech.route(%({"input":"x","model":"tts-1","voice":"vivian"}), models).should eq(2)
+    ex = expect_raises(OpenAISpeech::RequestError) { OpenAISpeech.route(%({"input":"x","voice":"nobody"}), models) }
+    ex.message.to_s.should contain("Unknown voice 'nobody'")
+    ex.message.to_s.should contain("hermit, ryan, vivian")
+    ex.message.to_s.should contain("describe one in 'instructions'")
+  end
+
+  it "does not read a one-word voice as a description" do
+    ex = expect_raises(OpenAISpeech::RequestError) { OpenAISpeech.parse(%({"input":"x","voice":"nobody"}), NO_SPEAKERS, LANGUAGES, design: true) }
+    ex.message.to_s.should contain("describe the voice")
+  end
+
+  it "parses a voice design request with defaults" do
+    OpenAISpeech.design_request?(%({"name":"a","description":"an old man"})).should be_true
+    OpenAISpeech.design_request?(%({"name":"a","audio":"UklGRg==","description":"x"})).should be_false
+    d = OpenAISpeech.parse_voice_design(%({"name":"Hermit","description":"an old man","seed":3}))
+    d.name.should eq("hermit")
+    d.text.should eq(OpenAISpeech::DESIGN_TEXT)
+    d.language.should eq("auto")
+    d.seed.should eq(3_u64)
+    expect_raises(OpenAISpeech::RequestError, /description/) { OpenAISpeech.parse_voice_design(%({"name":"a"})) }
+    expect_raises(OpenAISpeech::RequestError) { OpenAISpeech.parse_voice_design(%({"name":"../x","description":"y"})) }
   end
 end

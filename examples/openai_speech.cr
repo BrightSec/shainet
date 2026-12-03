@@ -12,8 +12,8 @@ require "base64"
 #                    "pcm" (raw 16-bit signed little-endian mono at the model's 24 kHz, as OpenAI's)
 #   speed            only 1.0: the model has no rate control
 #   instructions     speaking-style instruction; the 0.6B models ignore it, as the reference does. On a
-#                    VoiceDesign model it is the voice itself ("an old man with a raspy voice"), and
-#                    `voice` stands in for it when absent
+#                    VoiceDesign model it is the voice itself ("an old man with a raspy voice"), and a
+#                    several-word `voice` stands in for it when absent
 #   model            echoed in logs only; there is one speech model per server
 # Plus one field OpenAI does not have:
 #   language         "auto" (default) or a language the model lists, e.g. "english", "chinese"
@@ -50,7 +50,7 @@ module OpenAISpeech
     voice = rq["voice"]?.try { |v| v.as_s? || v.as_h?.try(&.["id"]?.try(&.as_s?)) }
     instructions = rq["instructions"]?.try(&.as_s?).presence
     if design
-      instructions ||= voice.presence
+      instructions ||= voice if description?(voice)
       unless instructions
         raise RequestError.new("This is a voice-design model: describe the voice in 'instructions' " \
                                "(or 'voice'), e.g. \"an old man with a deep, raspy voice\".")
@@ -89,6 +89,13 @@ module OpenAISpeech
     Request.new(input, voice, format, language, instructions, rq["model"]?.try(&.as_s?))
   end
 
+  # A `voice` counts as a voice description only when it is several words: a single word ("alloy", a
+  # mistyped name) is a voice name, and naming an unknown voice should fail, not be read as a
+  # one-word description.
+  def self.description?(voice : String?) : Bool
+    !!voice.try(&.strip.includes?(' '))
+  end
+
   # Saved voice names: they become file names, so nothing that could leave the voices directory.
   VOICE_NAME = /\A[a-z0-9][a-z0-9_-]{0,63}\z/
   # Reference clips past this are refused: the ICL prompt grows by one row per 80 ms of audio, and
@@ -122,6 +129,73 @@ module OpenAISpeech
     VoiceCreate.new(name, audio, rq["text"]?.try(&.as_s?).presence)
   end
 
+  # What routing needs to know about one loaded speech model. `kind` is its tts_model_type
+  # ("custom_voice", "voice_design" or "base"); `voices` its built-in speakers or saved voices.
+  record ModelInfo, name : String, kind : String, voices : Array(String)
+
+  # Which loaded model serves a speech request, when several are loaded (say a VoiceDesign model and
+  # a Base model side by side):
+  #   1. `model` naming a loaded model, or one of the kinds ("base", "voice_design", "custom_voice")
+  #   2. a `voice` that a CustomVoice or Base model knows (a built-in speaker or a saved voice)
+  #   3. a VoiceDesign model, when there is a description (`instructions`, or `voice` as the description)
+  # Anything else is an error that lists every voice and says a description works too. Other model
+  # names ("tts-1", the name a client was configured with) are ignored.
+  def self.route(body : String, models : Array(ModelInfo)) : Int32
+    raise RequestError.new("No speech model loaded.") if models.empty?
+    rq = JSON.parse(body) rescue return 0 # parse reports the syntax error with the chosen model
+    return 0 unless rq.as_h?
+    if m = rq["model"]?.try(&.as_s?).try(&.downcase)
+      if i = models.index { |x| x.name.downcase == m || x.kind == m }
+        return i
+      end
+    end
+    voice = rq["voice"]?.try { |v| v.as_s? || v.as_h?.try(&.["id"]?.try(&.as_s?)) }.try(&.downcase)
+    if voice && (i = models.index { |x| x.kind != "voice_design" && x.voices.includes?(voice) })
+      return i
+    end
+    described = rq["instructions"]?.try(&.as_s?).presence || (voice if description?(voice))
+    if described && (i = models.index { |x| x.kind == "voice_design" })
+      return i
+    end
+    return 0 if models.size == 1
+    known = models.flat_map(&.voices).uniq!.sort!
+    listed = known.empty? ? "none yet" : known.join(", ")
+    design = models.any? { |x| x.kind == "voice_design" } ? ", or describe one in 'instructions'" : ""
+    raise RequestError.new(voice ? "Unknown voice '#{voice}'. Voices: #{listed}#{design}." : "'voice' is required. Voices: #{listed}#{design}.")
+  end
+
+  record VoiceDesign, name : String, description : String, text : String, language : String, seed : UInt64?
+
+  # The sentence a designed voice speaks when none is given: long enough (about 5 s) for a good
+  # clone, plain enough that the delivery comes from the description rather than the words.
+  DESIGN_TEXT = "I have walked a long road to get here, and there is much I could tell you, if you have the time to listen."
+
+  # POST /v1/audio/voices without audio: {name, description, text?, language?, seed?}. The designer
+  # speaks `text` in the described voice and the Base model clones that clip.
+  def self.parse_voice_design(body : String) : VoiceDesign
+    rq = JSON.parse(body) rescue raise RequestError.new("Invalid request body.")
+    raise RequestError.new("Request body must be a JSON object.") unless rq.as_h?
+    name = rq["name"]?.try(&.as_s?).try(&.downcase) || raise RequestError.new("'name' is required.")
+    unless VOICE_NAME.matches?(name)
+      raise RequestError.new("'name' must be 1-64 characters of a-z, 0-9, '_' or '-', starting with a letter or digit.")
+    end
+    desc = rq["description"]?.try(&.as_s?).presence || raise RequestError.new("'description' (or 'audio') is required.")
+    text = rq["text"]?.try(&.as_s?).presence || DESIGN_TEXT
+    raise RequestError.new("'text' is #{text.size} characters; keep the sample line under 500.") if text.size > 500
+    seed = rq["seed"]?.try(&.as_i64?.try(&.to_u64!))
+    VoiceDesign.new(name, desc, text, (rq["language"]?.try(&.as_s?) || "auto").downcase, seed)
+  end
+
+  # A voice-creation body carries either audio (clone a clip) or a description (design, then clone).
+  def self.design_request?(body : String) : Bool
+    rq = JSON.parse(body) rescue return false
+    !!(rq.as_h? && rq["audio"]?.nil? && rq["description"]?)
+  end
+
+  def self.error_json(message : String, type : String = "invalid_request_error") : String
+    {error: {message: message, type: type}}.to_json
+  end
+
   def self.content_type(format : String) : String
     FORMATS[format]
   end
@@ -133,13 +207,25 @@ module OpenAISpeech
     io.to_slice
   end
 
-  # GET /v1/audio/voices (not an OpenAI route): the loaded model's speakers and languages.
-  def self.voices_json(model : String, speakers : Array(String), languages : Array(String)) : String
+  # GET /v1/audio/voices (not an OpenAI route): every voice a request can name, per model too, the
+  # languages, and whether a description works as a voice (a VoiceDesign model is loaded).
+  def self.voices_json(models : Array(ModelInfo), languages : Array(String)) : String
     JSON.build do |j|
       j.object do
-        j.field "model", model
-        j.field "voices", speakers
+        j.field "voices", models.flat_map(&.voices).uniq!.sort!
+        j.field "design", models.any? { |m| m.kind == "voice_design" }
         j.field "languages", ["auto"] + languages
+        j.field "models" do
+          j.array do
+            models.each do |m|
+              j.object do
+                j.field "name", m.name
+                j.field "kind", m.kind
+                j.field "voices", m.voices
+              end
+            end
+          end
+        end
       end
     end
   end

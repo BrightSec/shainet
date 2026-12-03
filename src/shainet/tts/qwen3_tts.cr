@@ -100,6 +100,28 @@ module SHAInet
       @vocoder ||= Qwen3TTSVocoder.load(File.join(@dir, "speech_tokenizer"))
     end
 
+    # Share one vocoder between models: every 12 Hz checkpoint ships the same speech tokenizer
+    # (byte-identical across 0.6B CustomVoice, 1.7B VoiceDesign and 1.7B Base), and it is ~700 MB.
+    def vocoder=(v : Qwen3TTSVocoder)
+      @vocoder = v
+    end
+
+    # Path of the speech tokenizer weights, to tell whether two models can share a vocoder.
+    def speech_tokenizer_path : String
+      File.join(@dir, "speech_tokenizer", "model.safetensors")
+    end
+
+    # True when `other` ships the same speech tokenizer, so the two can share one vocoder. Compares
+    # size and the first MiB, which holds the safetensors header with every tensor's name and offset.
+    def same_speech_tokenizer?(other : Qwen3TTS) : Bool
+      a, b = speech_tokenizer_path, other.speech_tokenizer_path
+      return true if File.realpath(a) == File.realpath(b)
+      return false unless File.size(a) == File.size(b)
+      n = Math.min(File.size(a), 1_i64 << 20).to_i
+      head = ->(path : String) { File.open(path, "rb") { |f| Bytes.new(n).tap { |buf| f.read_fully(buf) } } }
+      head.call(a) == head.call(b)
+    end
+
     def sample_rate : Int32
       vocoder.sample_rate
     end
