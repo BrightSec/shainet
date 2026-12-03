@@ -14,9 +14,13 @@ require "base64"
 #   instructions     speaking-style instruction; the 0.6B models ignore it, as the reference does. On a
 #                    VoiceDesign model it is the voice itself ("an old man with a raspy voice"), and a
 #                    several-word `voice` stands in for it when absent
-#   model            echoed in logs only; there is one speech model per server
-# Plus one field OpenAI does not have:
+#   model            a loaded model's name or kind picks it (see route); other names are ignored
+# Plus fields OpenAI does not have:
 #   language         "auto" (default) or a language the model lists, e.g. "english", "chinese"
+#   seed             sampling seed, for a repeatable take
+#   cfg_scale        Breeze guidance strength for an instruction (default 4 with one, else 1)
+#
+# Breeze TTS 2 takes inline vocal events in `input`: (sigh), (laugh), (cough), (clears throat).
 module OpenAISpeech
   MAX_INPUT = 4096
   FORMATS   = {"wav" => "audio/wav", "pcm" => "audio/pcm"}
@@ -25,7 +29,7 @@ module OpenAISpeech
   end
 
   record Request, input : String, voice : String, format : String, language : String,
-    instructions : String?, model : String?
+    instructions : String?, model : String?, seed : UInt64? = nil, cfg_scale : Float64? = nil
 
   # Parse and validate a request body against the loaded model's speakers and languages.
   #
@@ -34,8 +38,12 @@ module OpenAISpeech
   # and the returned voice is "". One of the two is required.
   #
   # On a Base model (`clone`), `speakers` is the list of saved voices.
+  #
+  # Breeze (`free`) takes any of: a saved voice (clone), a description in `instructions` (design, or
+  # with a saved voice, direction), or neither (its default voice). A several-word `voice` is read as
+  # the description, as for VoiceDesign.
   def self.parse(body : String, speakers : Array(String), languages : Array(String),
-                 design : Bool = false, clone : Bool = false) : Request
+                 design : Bool = false, clone : Bool = false, free : Bool = false) : Request
     rq = begin
       JSON.parse(body)
     rescue ex : JSON::ParseException
@@ -49,7 +57,19 @@ module OpenAISpeech
 
     voice = rq["voice"]?.try { |v| v.as_s? || v.as_h?.try(&.["id"]?.try(&.as_s?)) }
     instructions = rq["instructions"]?.try(&.as_s?).presence
-    if design
+    if free
+      if description?(voice)
+        instructions ||= voice
+        voice = nil
+      end
+      voice = voice.try(&.downcase).presence
+      if voice && !speakers.includes?(voice)
+        listed = speakers.empty? ? "none yet" : speakers.join(", ")
+        raise RequestError.new("Unknown voice '#{voice}'. Saved voices: #{listed}. Create one with POST /v1/audio/voices, " \
+                               "describe one in 'instructions', or leave 'voice' out for the default voice.")
+      end
+      voice ||= ""
+    elsif design
       instructions ||= voice if description?(voice)
       unless instructions
         raise RequestError.new("This is a voice-design model: describe the voice in 'instructions' " \
@@ -86,7 +106,12 @@ module OpenAISpeech
       raise RequestError.new("stream_format '#{sf}' is not supported; the audio is returned whole.")
     end
 
-    Request.new(input, voice, format, language, instructions, rq["model"]?.try(&.as_s?))
+    seed = rq["seed"]?.try(&.as_i64?.try(&.to_u64!))
+    cfg = rq["cfg_scale"]?.try { |c| c.as_f? || c.as_i?.try(&.to_f) }
+    if cfg && !(cfg > 0 && cfg <= 20)
+      raise RequestError.new("'cfg_scale' must be in (0, 20].")
+    end
+    Request.new(input, voice, format, language, instructions, rq["model"]?.try(&.as_s?), seed, cfg)
   end
 
   # A `voice` counts as a voice description only when it is several words: a single word ("alloy", a
@@ -136,8 +161,10 @@ module OpenAISpeech
   # Which loaded model serves a speech request, when several are loaded (say a VoiceDesign model and
   # a Base model side by side):
   #   1. `model` naming a loaded model, or one of the kinds ("base", "voice_design", "custom_voice")
-  #   2. a `voice` that a CustomVoice or Base model knows (a built-in speaker or a saved voice)
-  #   3. a VoiceDesign model, when there is a description (`instructions`, or `voice` as the description)
+  #   2. a `voice` that a CustomVoice, Base or Breeze model knows (a built-in speaker or a saved voice)
+  #   3. a VoiceDesign or Breeze model, when there is a description (`instructions`, or `voice` as the
+  #      description)
+  #   4. a Breeze model, when there is no voice at all (its default voice)
   # Anything else is an error that lists every voice and says a description works too. Other model
   # names ("tts-1", the name a client was configured with) are ignored.
   def self.route(body : String, models : Array(ModelInfo)) : Int32
@@ -154,13 +181,16 @@ module OpenAISpeech
       return i
     end
     described = rq["instructions"]?.try(&.as_s?).presence || (voice if description?(voice))
-    if described && (i = models.index { |x| x.kind == "voice_design" })
+    if described && (i = models.index { |x| x.kind == "voice_design" || x.kind == "breeze" })
+      return i
+    end
+    if voice.nil? && !described && (i = models.index { |x| x.kind == "breeze" })
       return i
     end
     return 0 if models.size == 1
     known = models.flat_map(&.voices).uniq!.sort!
     listed = known.empty? ? "none yet" : known.join(", ")
-    design = models.any? { |x| x.kind == "voice_design" } ? ", or describe one in 'instructions'" : ""
+    design = models.any? { |x| x.kind == "voice_design" || x.kind == "breeze" } ? ", or describe one in 'instructions'" : ""
     raise RequestError.new(voice ? "Unknown voice '#{voice}'. Voices: #{listed}#{design}." : "'voice' is required. Voices: #{listed}#{design}.")
   end
 
@@ -213,7 +243,7 @@ module OpenAISpeech
     JSON.build do |j|
       j.object do
         j.field "voices", models.flat_map(&.voices).uniq!.sort!
-        j.field "design", models.any? { |m| m.kind == "voice_design" }
+        j.field "design", models.any? { |m| m.kind == "voice_design" || m.kind == "breeze" }
         j.field "languages", ["auto"] + languages
         j.field "models" do
           j.array do

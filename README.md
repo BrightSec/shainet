@@ -320,6 +320,64 @@ together take about 11.5 GB of VRAM in fp32.
 `SHAINET_TTS_BITS=8` loads the speech models' weights as Q8 (about a quarter of
 the fp32 VRAM).
 
+### Text to speech with vocal events (Breeze TTS 2)
+
+[Breeze TTS 2](https://huggingface.co/BreezeBlue/Breeze-TTS-2) loads the same
+way and adds inline vocal events: `(sigh)`, `(laugh)`, `(cough)` and
+`(clears throat)` in English text (`[叹气]`, `[笑]` in Chinese). It speaks
+English and Chinese. One model covers four uses:
+
+| Use | Input |
+|---|---|
+| Default voice | text only |
+| Voice design | an instruction describing the voice |
+| Voice clone | a reference clip's codes and its exact transcript |
+| Voice direction | a clone plus an instruction steering tone and pace |
+
+Its weights and the audio it generates are licensed for research and
+non-commercial use only (BreezeBlue Research and Non-Commercial License).
+
+```crystal
+breeze = SHAInet::BreezeTTS.load("~/models/Breeze-TTS-2")
+wav = breeze.synthesize("(sigh) Turn back, traveler. (cough) Nothing waits in those hills.",
+  "An old man in his eighties, with a deep, raspy, gravelly voice.", cfg_scale: 4.0)
+SHAInet::WAV.write("hermit.wav", wav, breeze.sample_rate)
+
+# Clone that clip and direct it.
+codes = breeze.speech_encoder.encode(wav)
+wav = breeze.synthesize("(clears throat) Listen to me. You will die out there.",
+  "Angry and urgent.", "Turn back, traveler. Nothing waits in those hills.", codes, cfg_scale: 4.0)
+```
+
+An instruction is applied by classifier-free guidance: a second pass over the
+prompt without it, mixed as `uncond + cfg_scale * (cond - uncond)`. Breeze
+recommends `cfg_scale` 4; at 1 the instruction is only a hint. Checked against the
+reference implementation in fp32: the tokenizer, text encoder and prompt match,
+and teacher-forced the port picks the same code at 99.6-99.9% of positions (plain,
+designed with guidance, and cloned). It needs about 7 GB of VRAM in fp32 and runs
+at 10-11 frames/s on a laptop RTX 4090, or 4-5 with guidance (12.5 is real
+time).
+
+On the server it routes like the Qwen models (it lists as kind `breeze`): no
+`voice` uses its default voice, `instructions` designs one, and a saved voice
+clones it. Voices saved by a Qwen Base model work too, since both keep the
+clip's codes and transcript. Without a Qwen designer, `POST /v1/audio/voices`
+with a `description` designs the voice with Breeze itself:
+
+```sh
+./openai_server ~/models/Breeze-TTS-2 8080
+curl localhost:8080/v1/audio/voices -d '{"name":"warlord","seed":9,
+  "description":"A middle-aged warlord with a booming, harsh, commanding voice",
+  "text":"You dare come to my camp empty handed?"}'
+curl localhost:8080/v1/audio/speech -o line.wav \
+  -d '{"input":"(laugh) The desert takes the weak. It will not take me.","voice":"warlord"}'
+curl localhost:8080/v1/audio/speech -o whisper.wav \
+  -d '{"input":"We ride at dawn.","voice":"warlord","instructions":"Quietly, almost whispering."}'
+```
+
+Requests also take `seed` (a repeatable take) and `cfg_scale` (default 4 with an
+instruction, else 1).
+
 ### Iris Classification
 
 ```crystal

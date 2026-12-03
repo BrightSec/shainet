@@ -113,8 +113,11 @@ module SHAInet
 
     # True when `other` ships the same speech tokenizer, so the two can share one vocoder. Compares
     # size and the first MiB, which holds the safetensors header with every tensor's name and offset.
-    def same_speech_tokenizer?(other : Qwen3TTS) : Bool
-      a, b = speech_tokenizer_path, other.speech_tokenizer_path
+    def same_speech_tokenizer?(other) : Bool
+      Qwen3TTS.same_weights_file?(speech_tokenizer_path, other.speech_tokenizer_path)
+    end
+
+    def self.same_weights_file?(a : String, b : String) : Bool
       return true if File.realpath(a) == File.realpath(b)
       return false unless File.size(a) == File.size(b)
       n = Math.min(File.size(a), 1_i64 << 20).to_i
