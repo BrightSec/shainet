@@ -67,7 +67,27 @@ module SHAInet
     @sf : SafeTensors::File
     @pad_embed : SimpleMatrix # text_projection(tts_pad), [1, hidden]
 
+    @dir : String
+    @vocoder : Qwen3TTSVocoder? = nil
+
     ROLE_IDS = [151644, 77091, 198] # <|im_start|> assistant \n
+
+    # The speech-tokenizer decoder from <dir>/speech_tokenizer, loaded on first use.
+    def vocoder : Qwen3TTSVocoder
+      @vocoder ||= Qwen3TTSVocoder.load(File.join(@dir, "speech_tokenizer"))
+    end
+
+    def sample_rate : Int32
+      vocoder.sample_rate
+    end
+
+    # Text to mono float samples at `sample_rate`.
+    def synthesize(text : String, speaker : String?, language : String = "auto",
+                   sampling : Sampling = Sampling.new, max_frames : Int32 = 4096,
+                   instruct : String? = nil) : Array(Float32)
+      frames = generate(text, speaker, language, sampling, max_frames, instruct)
+      frames.empty? ? [] of Float32 : vocoder.decode(frames)
+    end
 
     # Weight storage on the GPU per decoder: 32 keeps fp32 (the default), 8 is Q8, 4 is Q4. Measured
     # on 0.6B-CustomVoice against the fp32 reference, teacher-forced greedy, groups 1-15: fp32 99.8%,
@@ -79,6 +99,7 @@ module SHAInet
     end
 
     def initialize(dir : String, talker_bits : Int32, predictor_bits : Int32, max_context : Int32)
+      @dir = dir
       cfg = JSON.parse(File.read(File.join(dir, "config.json")))
       raise ArgumentError.new("#{dir} is not a Qwen3-TTS checkpoint") unless cfg["model_type"]?.try(&.as_s?) == "qwen3_tts"
       t = cfg["talker_config"]
