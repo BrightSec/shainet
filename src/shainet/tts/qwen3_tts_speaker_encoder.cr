@@ -88,8 +88,8 @@ module SHAInet
 
     # `sf` is the Base checkpoint's model.safetensors (tensors under speaker_encoder.).
     def initialize(sf : SafeTensors::File, cfg : JSON::Any? = nil)
-      dil = cfg.try { |c| c["enc_dilations"]?.try(&.as_a.map(&.as_i)) } || [1, 2, 3, 4, 1]
-      scale = cfg.try { |c| c["enc_res2net_scale"]?.try(&.as_i) } || 8
+      dil = cfg.try(&.["enc_dilations"]?.try(&.as_a.map(&.as_i))) || [1, 2, 3, 4, 1]
+      scale = cfg.try(&.["enc_res2net_scale"]?.try(&.as_i)) || 8
       p = "speaker_encoder"
       @first = TDNN.new(sf, "#{p}.blocks.0.conv", dil[0])
       @blocks = (1..3).map { |i| SERes2Net.new(sf, "#{p}.blocks.#{i}", dil[i], scale) }

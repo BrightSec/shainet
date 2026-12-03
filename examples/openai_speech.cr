@@ -47,7 +47,7 @@ module OpenAISpeech
     raise RequestError.new("'input' must not be empty.") if input.strip.empty?
     raise RequestError.new("'input' is #{input.size} characters; the limit is #{MAX_INPUT}.") if input.size > MAX_INPUT
 
-    voice = rq["voice"]?.try { |v| v.as_s? || v.as_h?.try { |h| h["id"]?.try(&.as_s?) } }
+    voice = rq["voice"]?.try { |v| v.as_s? || v.as_h?.try(&.["id"]?.try(&.as_s?)) }
     instructions = rq["instructions"]?.try(&.as_s?).presence
     if design
       instructions ||= voice.presence
