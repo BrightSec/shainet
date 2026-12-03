@@ -1,0 +1,61 @@
+require "spec"
+require "../examples/openai_speech"
+
+private SPEAKERS  = ["aiden", "ryan", "vivian"]
+private LANGUAGES = ["chinese", "english"]
+
+private def parse(body : String) : OpenAISpeech::Request
+  OpenAISpeech.parse(body, SPEAKERS, LANGUAGES)
+end
+
+private def rejects(body : String, message : String)
+  ex = expect_raises(OpenAISpeech::RequestError) { parse(body) }
+  ex.message.to_s.should contain(message)
+end
+
+describe OpenAISpeech do
+  it "parses an OpenAI speech request with defaults" do
+    r = parse(%({"model":"tts-1","input":"Hello there.","voice":"Ryan"}))
+    r.input.should eq("Hello there.")
+    r.voice.should eq("ryan")
+    r.format.should eq("wav")
+    r.language.should eq("auto")
+    r.instructions.should be_nil
+    r.model.should eq("tts-1")
+  end
+
+  it "accepts pcm, a language, speed 1, instructions and the object form of voice" do
+    r = parse(%({"input":"x","voice":{"id":"vivian"},"response_format":"PCM","language":"English","speed":1,"instructions":"calm"}))
+    r.voice.should eq("vivian")
+    r.format.should eq("pcm")
+    r.language.should eq("english")
+    r.instructions.should eq("calm")
+    OpenAISpeech.content_type(r.format).should eq("audio/pcm")
+  end
+
+  it "rejects what it cannot serve, naming the alternatives" do
+    rejects(%({"voice":"ryan"}), "'input' is required")
+    rejects(%({"input":"  ","voice":"ryan"}), "must not be empty")
+    rejects(%({"input":"#{"a" * 4097}","voice":"ryan"}), "limit is 4096")
+    rejects(%({"input":"hi"}), "Voices: aiden, ryan, vivian")
+    rejects(%({"input":"hi","voice":"alloy"}), "Unknown voice 'alloy'")
+    rejects(%({"input":"hi","voice":"ryan","response_format":"mp3"}), "Supported: wav, pcm")
+    rejects(%({"input":"hi","voice":"ryan","speed":1.5}), "1.0 only")
+    rejects(%({"input":"hi","voice":"ryan","language":"klingon"}), "Languages: auto, chinese, english")
+    rejects(%({"input":"hi","voice":"ryan","stream_format":"sse"}), "not supported")
+    rejects(%([1, 2]), "JSON object")
+    rejects(%({bad), "Invalid request body")
+  end
+
+  it "encodes pcm as clamped 16-bit little-endian samples" do
+    b = OpenAISpeech.pcm16([0.0_f32, 1.0_f32, -2.0_f32])
+    b.size.should eq(6)
+    (0...3).map { |i| IO::ByteFormat::LittleEndian.decode(Int16, b[2 * i, 2]) }.should eq([0, 32767, -32767])
+  end
+
+  it "lists voices and languages" do
+    j = JSON.parse(OpenAISpeech.voices_json("m", SPEAKERS, LANGUAGES))
+    j["voices"].as_a.map(&.as_s).should eq(SPEAKERS)
+    j["languages"].as_a.first.as_s.should eq("auto")
+  end
+end

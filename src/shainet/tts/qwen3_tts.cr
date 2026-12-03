@@ -69,6 +69,23 @@ module SHAInet
 
     @dir : String
     @vocoder : Qwen3TTSVocoder? = nil
+    # config.tts_model_type ("custom_voice", "base", "voice_design") and tts_model_size ("0b6", "1b7").
+    getter model_type : String
+    getter model_size : String
+
+    # True when `dir` holds a Qwen3-TTS checkpoint (config.json model_type "qwen3_tts").
+    def self.checkpoint?(dir : String) : Bool
+      path = File.join(dir, "config.json")
+      return false unless File.file?(path)
+      JSON.parse(File.read(path))["model_type"]?.try(&.as_s?) == "qwen3_tts"
+    rescue JSON::ParseException
+      false
+    end
+
+    # The 0.6B CustomVoice model was not trained on style instructions; the reference drops them.
+    def instruct_supported? : Bool
+      @model_size != "0b6"
+    end
 
     ROLE_IDS = [151644, 77091, 198] # <|im_start|> assistant \n
 
@@ -101,7 +118,12 @@ module SHAInet
     def initialize(dir : String, talker_bits : Int32, predictor_bits : Int32, max_context : Int32)
       @dir = dir
       cfg = JSON.parse(File.read(File.join(dir, "config.json")))
-      raise ArgumentError.new("#{dir} is not a Qwen3-TTS checkpoint") unless cfg["model_type"]?.try(&.as_s?) == "qwen3_tts"
+      raise ArgumentError.new("#{dir} is not a Qwen3-TTS checkpoint") unless Qwen3TTS.checkpoint?(dir)
+      @model_type = cfg["tts_model_type"]?.try(&.as_s?) || "custom_voice"
+      @model_size = cfg["tts_model_size"]?.try(&.as_s?) || ""
+      unless @model_type == "custom_voice"
+        raise ArgumentError.new("#{dir} is a Qwen3-TTS #{@model_type} model; only custom_voice (built-in speakers) is supported")
+      end
       t = cfg["talker_config"]
       cp = t["code_predictor_config"]
       @hidden = t["hidden_size"].as_i
@@ -271,6 +293,7 @@ module SHAInet
                  sampling : Sampling = Sampling.new, max_frames : Int32 = 4096,
                  instruct : String? = nil, &on_frame : Array(Int32) ->) : Array(Array(Int32))
       ids = @tokenizer.encode(text)
+      instruct = nil unless instruct_supported?
       ins = instruct.presence.try { |s| [151644] + @tokenizer.encode("user\n#{s}") + [151645] + @tokenizer.encode("\n") }
       generate_ids(ids, speaker, language, sampling, max_frames, ins, &on_frame)
     end
