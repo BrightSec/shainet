@@ -429,7 +429,7 @@ module SHAInet
     # One pass of the decoder over `frames`, returning frames.size * samples_per_frame samples.
     def decode_chunk(frames : Array(Array(Int32))) : Array(Float32)
       x = stages(frames) { }
-      x.data.map { |v| v.clamp(-1.0_f32, 1.0_f32) }
+      x.data.map(&.clamp(-1.0_f32, 1.0_f32))
     end
 
     # The decoder with each stage's output yielded as {name, [T, C]}: the check harness compares

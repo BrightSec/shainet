@@ -58,6 +58,25 @@ describe OpenAISpeech do
     ex.message.to_s.should contain("describe the voice")
   end
 
+  it "lists saved voices for a Base model and points at voice creation" do
+    ex = expect_raises(OpenAISpeech::RequestError) { OpenAISpeech.parse(%({"input":"x","voice":"hermit"}), NO_SPEAKERS, LANGUAGES, clone: true) }
+    ex.message.to_s.should contain("none yet")
+    ex.message.to_s.should contain("POST /v1/audio/voices")
+    OpenAISpeech.parse(%({"input":"x","voice":"Hermit"}), ["hermit"], LANGUAGES, clone: true).voice.should eq("hermit")
+  end
+
+  it "parses a voice-creation request and refuses unsafe names" do
+    v = OpenAISpeech.parse_voice_create(%({"name":"Old_Hermit","audio":"data:audio/wav;base64,UklGRg==","text":"hi"}))
+    v.name.should eq("old_hermit")
+    String.new(v.audio).should eq("RIFF")
+    v.text.should eq("hi")
+    OpenAISpeech.parse_voice_create(%({"name":"a","audio":"UklGRg=="})).text.should be_nil
+    ["../etc", "a/b", "", ".hidden", "x" * 65].each do |bad|
+      expect_raises(OpenAISpeech::RequestError) { OpenAISpeech.parse_voice_create(%({"name":#{bad.to_json},"audio":"UklGRg=="})) }
+    end
+    expect_raises(OpenAISpeech::RequestError, /required/) { OpenAISpeech.parse_voice_create(%({"name":"a"})) }
+  end
+
   it "encodes pcm as clamped 16-bit little-endian samples" do
     b = OpenAISpeech.pcm16([0.0_f32, 1.0_f32, -2.0_f32])
     b.size.should eq(6)

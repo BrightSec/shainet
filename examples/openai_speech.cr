@@ -1,11 +1,13 @@
 require "json"
+require "base64"
 
 # POST /v1/audio/speech for the OpenAI-compatible server: request validation and response encoding,
 # kept apart from the server so it can be specced without loading a model.
 #
 # Request fields, as OpenAI's:
 #   input            text to speak (required, at most 4096 characters)
-#   voice            a built-in speaker of the loaded model, case-insensitive (required)
+#   voice            a built-in speaker of the loaded model, case-insensitive (required). On a Base model,
+#                    the name of a voice saved with POST /v1/audio/voices
 #   response_format  "wav" (default here; OpenAI's default mp3 needs an encoder this server lacks) or
 #                    "pcm" (raw 16-bit signed little-endian mono at the model's 24 kHz, as OpenAI's)
 #   speed            only 1.0: the model has no rate control
@@ -30,8 +32,10 @@ module OpenAISpeech
   # A VoiceDesign model (`design`) has no speakers: the voice is described in words. The description is
   # `instructions`, or `voice` when that is all a client lets you set (many only expose a voice field),
   # and the returned voice is "". One of the two is required.
+  #
+  # On a Base model (`clone`), `speakers` is the list of saved voices.
   def self.parse(body : String, speakers : Array(String), languages : Array(String),
-                 design : Bool = false) : Request
+                 design : Bool = false, clone : Bool = false) : Request
     rq = begin
       JSON.parse(body)
     rescue ex : JSON::ParseException
@@ -53,10 +57,12 @@ module OpenAISpeech
       end
       voice = ""
     else
-      raise RequestError.new("'voice' is required. Voices: #{speakers.join(", ")}.") unless voice
+      listed = speakers.empty? ? "none yet" : speakers.join(", ")
+      hint = clone ? " Create one with POST /v1/audio/voices." : ""
+      raise RequestError.new("'voice' is required. Voices: #{listed}.#{hint}") unless voice
       voice = voice.downcase
       unless speakers.includes?(voice)
-        raise RequestError.new("Unknown voice '#{voice}'. Voices: #{speakers.join(", ")}.")
+        raise RequestError.new("Unknown voice '#{voice}'. Voices: #{listed}.#{hint}")
       end
     end
 
@@ -81,6 +87,39 @@ module OpenAISpeech
     end
 
     Request.new(input, voice, format, language, instructions, rq["model"]?.try(&.as_s?))
+  end
+
+  # Saved voice names: they become file names, so nothing that could leave the voices directory.
+  VOICE_NAME = /\A[a-z0-9][a-z0-9_-]{0,63}\z/
+  # Reference clips past this are refused: the ICL prompt grows by one row per 80 ms of audio, and
+  # Qwen recommends a few seconds of clean speech anyway.
+  MAX_REF_SECONDS = 30
+  MAX_REF_BYTES   = 16 * 1024 * 1024
+
+  record VoiceCreate, name : String, audio : Bytes, text : String?
+
+  # POST /v1/audio/voices (not an OpenAI route) on a Base model: {name, audio (base64 WAV), text
+  # (the clip's transcript; omit for an x-vector-only voice)}.
+  def self.parse_voice_create(body : String) : VoiceCreate
+    rq = begin
+      JSON.parse(body)
+    rescue ex : JSON::ParseException
+      raise RequestError.new("Invalid request body: #{ex.message}")
+    end
+    raise RequestError.new("Request body must be a JSON object.") unless rq.as_h?
+    name = rq["name"]?.try(&.as_s?).try(&.downcase) || raise RequestError.new("'name' is required.")
+    unless VOICE_NAME.matches?(name)
+      raise RequestError.new("'name' must be 1-64 characters of a-z, 0-9, '_' or '-', starting with a letter or digit.")
+    end
+    b64 = rq["audio"]?.try(&.as_s?) || raise RequestError.new("'audio' is required: a base64-encoded WAV clip of the voice.")
+    b64 = b64.sub(/\Adata:[^,]*,/, "") # accept a data: URL too
+    raise RequestError.new("'audio' is larger than #{MAX_REF_BYTES // (1024 * 1024)} MB.") if b64.bytesize > MAX_REF_BYTES * 4 // 3 + 4
+    audio = begin
+      Base64.decode(b64)
+    rescue ex : Base64::Error
+      raise RequestError.new("'audio' is not valid base64: #{ex.message}")
+    end
+    VoiceCreate.new(name, audio, rq["text"]?.try(&.as_s?).presence)
   end
 
   def self.content_type(format : String) : String

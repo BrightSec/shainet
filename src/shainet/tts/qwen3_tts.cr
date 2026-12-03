@@ -19,7 +19,7 @@ module SHAInet
   # three axes for text-and-audio sequences, which is ordinary RoPE.
   class Qwen3TTS
     struct Sampling
-      property greedy : Bool
+      property? greedy : Bool
       property temperature : Float64
       property top_k : Int32
       property top_p : Float64
@@ -75,7 +75,7 @@ module SHAInet
 
     # True when `dir` holds a Qwen3-TTS checkpoint (config.json model_type "qwen3_tts").
     def self.checkpoint?(dir : String) : Bool
-      path = File.join(dir, "config.json")
+      path = File.join(File.expand_path(dir, home: true), "config.json")
       return false unless File.file?(path)
       JSON.parse(File.read(path))["model_type"]?.try(&.as_s?) == "qwen3_tts"
     rescue JSON::ParseException
@@ -122,14 +122,15 @@ module SHAInet
     end
 
     def initialize(dir : String, talker_bits : Int32, predictor_bits : Int32, max_context : Int32)
+      dir = File.expand_path(dir, home: true)
       @dir = dir
       cfg = JSON.parse(File.read(File.join(dir, "config.json")))
       raise ArgumentError.new("#{dir} is not a Qwen3-TTS checkpoint") unless Qwen3TTS.checkpoint?(dir)
       @model_type = cfg["tts_model_type"]?.try(&.as_s?) || "custom_voice"
       @model_size = cfg["tts_model_size"]?.try(&.as_s?) || ""
-      unless @model_type == "custom_voice" || @model_type == "voice_design"
+      unless {"custom_voice", "voice_design", "base"}.includes?(@model_type)
         raise ArgumentError.new("#{dir} is a Qwen3-TTS #{@model_type} model; supported: custom_voice " \
-                                "(built-in speakers), voice_design (voice from a description)")
+                                "(built-in speakers), voice_design (voice from a description), base (voice cloning)")
       end
       t = cfg["talker_config"]
       cp = t["code_predictor_config"]
@@ -319,10 +320,17 @@ module SHAInet
     def generate_ids(text_ids : Array(Int32), speaker : String?, language : String, sampling : Sampling,
                      max_frames : Int32, instruct_ids : Array(Int32)? = nil,
                      &on_frame : Array(Int32) ->) : Array(Array(Int32))
+      generate_from(prompt_embeds(text_ids, speaker, language, instruct_ids), nil, sampling, max_frames, &on_frame)
+    end
+
+    # The decode loop over a finished prompt. `trailing` holds text rows still to be fed, one per
+    # generated frame (the reference's streaming-text layout, used by voice cloning); once they run
+    # out, or when it is nil, each step adds the tts_pad embedding instead.
+    def generate_from(prompt : SimpleMatrix, trailing : SimpleMatrix?, sampling : Sampling, max_frames : Int32,
+                      &on_frame : Array(Int32) ->) : Array(Array(Int32))
       rng = (s = sampling.seed) ? Random.new(s) : Random.new
       @talker.clear_cache!
-      x = prompt_embeds(text_ids, speaker, language, instruct_ids)
-      h = last_row(@talker.run(x, stealth: true))
+      h = last_row(@talker.run(prompt, stealth: true))
       frames = [] of Array(Int32)
       seen = Set(Int32).new
       max_frames.times do |step|
@@ -333,20 +341,29 @@ module SHAInet
         frame = predict_rest(h, c0, sampling, rng)
         frames << frame
         on_frame.call(frame)
-
-        # Next talker input: the frame's code embeddings summed, plus the tts_pad text embedding.
-        nxt = SimpleMatrix.new(1, @hidden)
-        d = @hidden
-        e0 = @codec_emb.data
-        d.times { |c| nxt.data[c] = e0[c0 * d + c] + @pad_embed.data[c] }
-        (1...@num_groups).each do |g|
-          e = @cp_emb[g - 1].data
-          code = frame[g]
-          d.times { |c| nxt.data[c] += e[code * d + c] }
-        end
-        h = last_row(@talker.run(nxt, stealth: true))
+        h = last_row(@talker.run(next_input(frame, trailing, step), stealth: true))
       end
       frames
+    end
+
+    # Next talker input: the frame's 16 code embeddings summed, plus the text row for this step.
+    private def next_input(frame : Array(Int32), trailing : SimpleMatrix?, step : Int32) : SimpleMatrix
+      d = @hidden
+      nxt = SimpleMatrix.new(1, d)
+      text = @pad_embed.data
+      off = 0
+      if (tr = trailing) && step < tr.rows
+        text = tr.data
+        off = step * d
+      end
+      e0 = @codec_emb.data
+      d.times { |c| nxt.data[c] = e0[frame[0] * d + c] + text[off + c] }
+      (1...@num_groups).each do |g|
+        e = @cp_emb[g - 1].data
+        code = frame[g]
+        d.times { |c| nxt.data[c] += e[code * d + c] }
+      end
+      nxt
     end
 
     # Feed known frames (teacher forcing) and count how often the model's own greedy choice matches
@@ -354,10 +371,13 @@ module SHAInet
     # since free-running greedy decoding diverges after the first differing code.
     def agreement(text_ids : Array(Int32), speaker : String?, language : String,
                   frames : Array(Array(Int32)), instruct_ids : Array(Int32)? = nil) : {Int32, Int32, Int32}
+      agreement_from(prompt_embeds(text_ids, speaker, language, instruct_ids), nil, frames)
+    end
+
+    def agreement_from(prompt : SimpleMatrix, trailing : SimpleMatrix?, frames : Array(Array(Int32))) : {Int32, Int32, Int32}
       @talker.clear_cache!
-      h = last_row(@talker.run(prompt_embeds(text_ids, speaker, language, instruct_ids), stealth: true))
+      h = last_row(@talker.run(prompt, stealth: true))
       g0 = rest = 0
-      d = @hidden
       greedy = Sampling.new(greedy: true)
       seen = Set(Int32).new
       frames.each_with_index do |frame, step|
@@ -368,13 +388,10 @@ module SHAInet
         (@num_groups - 1).times do |g|
           hp = last_row(@predictor.run(project(inp), stealth: true))
           lg = Qwen3TTS.matmul(hp, @cp_heads[g]).data
-          rest += 1 if Qwen3TTS.pick(lg, Sampling.new(greedy: true), Random.new) == frame[g + 1]
+          rest += 1 if Qwen3TTS.pick(lg, greedy, Random.new) == frame[g + 1]
           inp = Qwen3TTS.gather(@cp_emb[g], [frame[g + 1]])
         end
-        nxt = SimpleMatrix.new(1, d)
-        d.times { |c| nxt.data[c] = @codec_emb.data[frame[0] * d + c] + @pad_embed.data[c] }
-        (1...@num_groups).each { |g| d.times { |c| nxt.data[c] += @cp_emb[g - 1].data[frame[g] * d + c] } }
-        h = last_row(@talker.run(nxt, stealth: true))
+        h = last_row(@talker.run(next_input(frame, trailing, step), stealth: true))
       end
       {g0, rest, frames.size}
     end
@@ -399,7 +416,7 @@ module SHAInet
       (@num_groups - 1).times do |g|
         hp = last_row(@predictor.run(project(inp), stealth: true))
         logits = Qwen3TTS.matmul(hp, @cp_heads[g]).data
-        code = Qwen3TTS.pick(logits, Sampling.new(sampling.greedy, sampling.temperature, sampling.top_k, sampling.top_p, 1.0), rng)
+        code = Qwen3TTS.pick(logits, Sampling.new(sampling.greedy?, sampling.temperature, sampling.top_k, sampling.top_p, 1.0), rng)
         codes << code
         inp = Qwen3TTS.gather(@cp_emb[g], [code]) if g < @num_groups - 2
       end
@@ -422,7 +439,7 @@ module SHAInet
 
     # Greedy or temperature/top-k/top-p sampling, in the reference's order.
     def self.pick(logits : Array(Float32), s : Sampling, rng : Random) : Int32
-      if s.greedy
+      if s.greedy?
         best = 0
         logits.size.times { |i| best = i if logits[i] > logits[best] }
         return best
