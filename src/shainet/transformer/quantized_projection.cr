@@ -20,19 +20,22 @@ module SHAInet
     @q8_in_bufs = Hash(Int32, CudaMatrix).new
     @q8_out_bufs = Hash(Int32, CudaMatrix).new
 
-    # Quantize a weight to the requested width: 4 -> Q4, 8 -> Q8. With `offload` the (Q4-only)
+    # Quantize a weight to the requested width: 4 -> Q4, 8 -> Q8, 32 -> resident fp32 behind the same
+    # interface (DenseCudaWeight), for models Q8 hurts. With `offload` the (Q4-only)
     # weight stays in host RAM as a Q4HostMatrix and is streamed on demand. An already-quantized
     # weight is returned untouched: quantization happens once during load, and switching format
     # in place would silently double the peak it exists to avoid.
     def to_quant(w : SimpleMatrix | CudaMatrix | QuantizedWeight, bits : Int32, offload : Bool = false) : QuantizedWeight
-      raise ArgumentError.new("unsupported quantization bits: #{bits} (expected 8 or 4)") unless bits == 8 || bits == 4
+      raise ArgumentError.new("unsupported quantization bits: #{bits} (expected 4, 8 or 32)") unless {4, 8, 32}.includes?(bits)
       raise ArgumentError.new("dense offload currently supports 4-bit only (got #{bits}-bit)") if offload && bits != 4
       case w
       when QuantizedWeight then w
       when CudaMatrix
+        return DenseCudaWeight.new(w) if bits == 32
         sm = w.to_simple
         offload ? Q4HostMatrix.from_simple(sm) : (bits == 4 ? Q4CudaMatrix.from_simple(sm) : QuantizedCudaMatrix.from_simple(sm))
       else
+        return DenseCudaWeight.from_simple(w.as(SimpleMatrix)) if bits == 32
         sm = w.as(SimpleMatrix)
         offload ? Q4HostMatrix.from_simple(sm) : (bits == 4 ? Q4CudaMatrix.from_simple(sm) : QuantizedCudaMatrix.from_simple(sm))
       end
@@ -69,6 +72,21 @@ module SHAInet
           result_gpu.free!
           result
         end
+      elsif w.is_a?(CudaMatrix) && x.rows == 1
+        # Decode (M=1) on a resident fp32 weight: the same persistent buffers as the quantized arm.
+        # Allocating and freeing both per call made each projection cost ~85 us on Qwen3-TTS-0.6B
+        # (seven per layer, 33 layers, 16 decoder passes per audio frame).
+        xb = (@q8_in_bufs[x.cols] ||= CudaMatrix.new(1, x.cols))
+        xb.raw_data.to_unsafe.copy_from(x.data.to_unsafe, x.cols)
+        xb.mark_host_modified!
+        xb.sync_to_device!("gemm_in")
+        ob = (@q8_out_bufs[w.cols] ||= CudaMatrix.new(1, w.cols))
+        ob.mark_device_dirty!
+        ob.gemm!(xb, w)
+        ob.sync_from_device!("gemm_out")
+        result = SimpleMatrix.new(1, w.cols)
+        result.data.to_unsafe.copy_from(ob.raw_data.to_unsafe, w.cols)
+        result
       elsif w.is_a?(CudaMatrix)
         x_gpu = CudaMatrix.new(x.rows, x.cols)
         # Bulk copy, not element-by-element. The quantized branch above already did this; this one

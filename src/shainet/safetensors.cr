@@ -106,6 +106,38 @@ module SHAInet
         @tensors.has_key?(name)
       end
 
+      # Selected rows of a 2-D tensor as fp32 [rows.size, cols], reading only those rows: a large
+      # embedding table (Qwen3-TTS's text embedding is 151936 x 2048) needs a handful of rows per
+      # prompt, not 1.2 GB.
+      def read_rows(name : String, rows : Array(Int32)) : SimpleMatrix
+        info = @tensors[name]? || raise "Tensor '#{name}' not found"
+        raise ArgumentError.new("read_rows: '#{name}' is not 2-D") unless info.shape.size == 2
+        n_rows = info.shape[0]
+        cols = info.shape[1].to_i32
+        es = info.dtype.byte_size
+        raise ArgumentError.new("read_rows: unsupported dtype #{info.dtype}") unless info.dtype.f32? || info.dtype.bf16? || info.dtype.f16?
+        res = SimpleMatrix.new(rows.size, cols)
+        raw = Bytes.new(cols * es)
+        rows.each_with_index do |r, i|
+          raise ArgumentError.new("read_rows: row #{r} outside #{name} (#{n_rows} rows)") unless 0 <= r < n_rows
+          @io.seek(@data_offset + info.data_offset_start + r.to_i64 * cols * es)
+          @io.read_fully(raw)
+          base = i * cols
+          cols.times do |c|
+            v = case info.dtype
+                when .f32?
+                  IO::ByteFormat::LittleEndian.decode(Float32, raw[c * 4, 4])
+                when .bf16?
+                  bf16_to_f32(IO::ByteFormat::LittleEndian.decode(UInt16, raw[c * 2, 2]))
+                else
+                  f16_to_f32(IO::ByteFormat::LittleEndian.decode(UInt16, raw[c * 2, 2]))
+                end
+            res.data[base + c] = v
+          end
+        end
+        res
+      end
+
       # Read a tensor as Float32 array (handles F32 and F16 conversion)
       def read_f32(name : String) : Array(Float32)
         info = @tensors[name]? || raise "Tensor '#{name}' not found"

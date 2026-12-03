@@ -52,6 +52,10 @@ module SHAInet
 
     # The MTP draft head, when one is attached (HFLoader.load_gguf_mtp).
     property mtp : MTPHead?
+    # Return the final-normed hidden rows of each pass instead of logits (the output layer is not
+    # run). For models whose heads the caller applies itself, such as Qwen3-TTS's talker and code
+    # predictor.
+    property? hidden_only : Bool = false
     # Run the head over every token the trunk processes, so its KV cache stays in lockstep. Off
     # inside verify, whose rows are only committed once the accepted count is known.
     property? mtp_auto : Bool = true

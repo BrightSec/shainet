@@ -156,6 +156,51 @@ module SHAInet
       tok
     end
 
+    # Qwen2's pre-tokenizer split, the one its tokenizer.json carries.
+    QWEN2_SPLIT_REGEX = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+
+    # Load a byte-level BPE tokenizer from the slow-tokenizer files (vocab.json + merges.txt), for
+    # checkpoints that ship no tokenizer.json (Qwen3-TTS). Added tokens come from tokenizer_config.json's
+    # added_tokens_decoder when that file is given. `split_regex` defaults to Qwen2's.
+    def self.from_vocab_merges(vocab_path : String, merges_path : String, config_path : String? = nil,
+                               split_regex : String = QWEN2_SPLIT_REGEX) : BPETokenizer
+      tok = new
+      tok.hf_mode = true
+      JSON.parse(File.read(vocab_path)).as_h.each { |token, id| tok.vocab[token] = id.as_i }
+      max_id = tok.vocab.values.max? || 0
+      tok.inv_vocab.concat(Array(String).new(max_id + 1, ""))
+      tok.vocab.each { |token, id| tok.inv_vocab[id] = token }
+
+      rank = 0
+      File.each_line(merges_path) do |line|
+        next if line.starts_with?("#version") || line.empty?
+        parts = line.split(' ', 2)
+        next unless parts.size == 2
+        pair = {parts[0], parts[1]}
+        tok.merges << pair
+        tok.merges_map[pair] = parts[0] + parts[1]
+        tok.merges_rank[pair] = rank
+        rank += 1
+      end
+      tok.pre_regex = Regex.new(split_regex)
+
+      if config_path && File.exists?(config_path)
+        if added = JSON.parse(File.read(config_path))["added_tokens_decoder"]?.try(&.as_h?)
+          added.each do |id_s, t|
+            id = id_s.to_i
+            token = t["content"].as_s
+            tok.vocab[token] = id
+            tok.add_literal_token(token, id) unless t["special"]?.try(&.as_bool?)
+            while tok.inv_vocab.size <= id
+              tok.inv_vocab << ""
+            end
+            tok.inv_vocab[id] = token
+          end
+        end
+      end
+      tok
+    end
+
     # The Split regex of a tokenizer.json pre_tokenizer, alone or inside a Sequence.
     private def self.hf_split_regex(pre : JSON::Any?) : String?
       return unless pre && (h = pre.as_h?)

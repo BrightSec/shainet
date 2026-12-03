@@ -170,15 +170,16 @@ module SHAInet
     end
 
     # Quantize a weight to the requested bit width: bits == 4 -> Q4, bits == 8 ->
-    # Q8. When offload is true the (Q4-only) weights are kept in host RAM as a
+    # Q8, bits == 32 -> resident fp32 (DenseCudaWeight). When offload is true the (Q4-only) weights are kept in host RAM as a
     # Q4HostMatrix and streamed to the GPU on demand. Already-quantized weights
     # are returned unchanged.
     private def to_quant(w : SimpleMatrix | CudaMatrix | QuantizedWeight, bits : Int32, offload : Bool = false) : QuantizedWeight
-      raise ArgumentError.new("unsupported quantization bits: #{bits} (expected 8 or 4)") unless bits == 8 || bits == 4
+      raise ArgumentError.new("unsupported quantization bits: #{bits} (expected 4, 8 or 32)") unless {4, 8, 32}.includes?(bits)
       raise ArgumentError.new("expert offload currently supports 4-bit only (got #{bits}-bit)") if offload && bits != 4
       case w
       when QuantizedWeight then w
       when CudaMatrix
+        return DenseCudaWeight.new(w) if bits == 32
         sm = w.to_simple
         if offload
           Q4HostMatrix.from_simple(sm)
@@ -187,6 +188,7 @@ module SHAInet
         end
       else
         sm = w.as(SimpleMatrix)
+        return DenseCudaWeight.from_simple(sm) if bits == 32
         if offload
           Q4HostMatrix.from_simple(sm)
         else
@@ -264,13 +266,23 @@ module SHAInet
           result
         end
       elsif w.is_a?(CudaMatrix)
-        x_gpu = CudaMatrix.new(x.rows, x.cols)
-        x.rows.times { |r| x.cols.times { |c| x_gpu[r, c] = x[r, c] } }
+        # Bulk copies and, at M=1, the persistent buffers: the per-element accessors and a fresh
+        # device pair per call made this the slowest arm on Qwen3-TTS, whose weights stay fp32.
+        one = x.rows == 1
+        x_gpu = one ? (@q8_in_bufs[x.cols] ||= CudaMatrix.new(1, x.cols)) : CudaMatrix.new(x.rows, x.cols)
+        x_gpu.raw_data.to_unsafe.copy_from(x.data.to_unsafe, x.rows * x.cols)
+        x_gpu.mark_host_modified!
         x_gpu.sync_to_device!("ffn_in")
-        result_gpu = x_gpu * w
-        result_gpu.sync_from_device!("ffn_out") if result_gpu.device_dirty?
+        result_gpu = one ? (@q8_out_bufs[w.cols] ||= CudaMatrix.new(1, w.cols)) : CudaMatrix.new(x.rows, w.cols)
+        result_gpu.mark_device_dirty!
+        result_gpu.gemm!(x_gpu, w)
+        result_gpu.sync_from_device!("ffn_out")
         result = SimpleMatrix.new(result_gpu.rows, result_gpu.cols)
-        result_gpu.rows.times { |r| result_gpu.cols.times { |c| result[r, c] = result_gpu[r, c].to_f32 } }
+        result.data.to_unsafe.copy_from(result_gpu.raw_data.to_unsafe, result_gpu.rows * result_gpu.cols)
+        unless one
+          x_gpu.free!
+          result_gpu.free!
+        end
         result
       else
         x * w

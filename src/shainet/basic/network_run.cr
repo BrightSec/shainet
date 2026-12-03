@@ -474,6 +474,7 @@ module SHAInet
         if fn = @final_norm
           matrix = Profile.measure("net.final_norm") { fn.forward(matrix.as(SimpleMatrix)) }
         end
+        return matrix.as(SimpleMatrix) if @hidden_only
         # The MTP head reads the trunk's final hidden rows (after output_norm, as llama.cpp's
         # h_nextn), paired with the tokens one position later.
         if head = @mtp
