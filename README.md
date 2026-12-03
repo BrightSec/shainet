@@ -21,6 +21,9 @@ SHAInet (Super Human Artificial Intelligence Network) is a neural network librar
   mixed-precision files like ISTA-DASLab's GSQ-RCO builds work as shipped
 - KV-cache decoding, Q8/Q4 weight quantization, and MoE expert offload
   (run large Mixture-of-Experts models on small GPUs)
+- Text to speech with Qwen3-TTS: built-in speakers, voices designed from a text
+  description, and voice cloning from a short clip, plus an OpenAI-compatible
+  `/v1/audio/speech` endpoint
 
 ---
 
@@ -197,6 +200,100 @@ Supported tensor dtypes: F16, BF16, F32, F64.
 For a full chat loop (tokenizer, KV-cache decoding, sampling) see
 `examples/llama_chat.cr`; for a tool-using coding agent built on `Network#run`
 see `examples/agent.cr`.
+
+### Text to speech (Qwen3-TTS)
+
+[Qwen3-TTS](https://huggingface.co/collections/Qwen/qwen3-tts) 12 Hz checkpoints
+(Apache 2.0) load from their HuggingFace directory. Output is 24 kHz mono. Three
+kinds of checkpoint are supported, and they differ in where the voice comes from:
+
+| Checkpoint | Voice |
+|---|---|
+| `Qwen3-TTS-12Hz-0.6B/1.7B-CustomVoice` | One of 9 built-in speakers (`ryan`, `vivian`, ...). The 1.7B also follows style instructions. |
+| `Qwen3-TTS-12Hz-1.7B-VoiceDesign` | A text description: "an old man with a deep, raspy, gravelly voice" |
+| `Qwen3-TTS-12Hz-1.7B-Base` | Cloned from a 3-10 s reference clip |
+
+```crystal
+require "shainet"
+
+# Built-in speaker
+tts = SHAInet::Qwen3TTS.load("~/models/Qwen3-TTS-12Hz-0.6B-CustomVoice")
+wav = tts.synthesize("Hello from Crystal.", "ryan", "english")
+SHAInet::WAV.write("hello.wav", wav, tts.sample_rate)
+
+# Voice from a description
+designer = SHAInet::Qwen3TTS.load("~/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign")
+wav = designer.synthesize("Turn back, traveler.", nil, "english",
+  instruct: "An old man in his eighties, deep raspy gravelly voice, slow and weary.")
+SHAInet::WAV.write("hermit.wav", wav, designer.sample_rate)
+```
+
+A designed voice is sampled afresh on every call, so the same description sounds
+a little different from line to line. For a character that must sound the same in
+every line, design the voice once, then clone that clip with the Base model and
+save the result:
+
+```crystal
+base = SHAInet::Qwen3TTS.load("~/models/Qwen3-TTS-12Hz-1.7B-Base")
+clip, rate = SHAInet::WAV.read("hermit.wav")
+clip = SHAInet::WAV.resample(clip, rate, base.sample_rate)
+
+# With the clip's transcript the clone is in-context (ICL): the talker continues from the
+# clip's own codes, which keeps accent and pacing. Without it, only the speaker embedding is used.
+voice = base.clone_voice(clip, "Turn back, traveler.")
+File.write("hermit.voice.json", voice.to_json)
+
+voice = SHAInet::Qwen3TTS::Voice.from_json(File.read("hermit.voice.json"))
+wav = base.synthesize_clone("The well ran dry three summers ago.", voice, "english")
+SHAInet::WAV.write("line1.wav", wav, base.sample_rate)
+```
+
+Every stage was checked against the official `qwen-tts` package in fp32: the
+vocoder matches within 3.5e-6 per sample, the speaker embedding to a relative
+1e-6, the speech-encoder codes exactly, and with the reference's codes fed back in
+the talker picks the same code for 99.8% of positions. Weights stay fp32 on the
+GPU by default (`talker_bits: 8` for Q8 halves the VRAM but costs about 6
+points of that agreement). The vocoder runs on the CPU.
+
+#### Speech over the OpenAI-compatible server
+
+`examples/openai_server.cr` serves `POST /v1/audio/speech` when given a Qwen3-TTS
+directory, either as its only model or beside a chat model:
+
+```sh
+crystal build --release -Denable_cuda examples/openai_server.cr -o openai_server
+./openai_server ~/models/Qwen3-TTS-12Hz-0.6B-CustomVoice 8080          # speech only
+SHAINET_TTS_MODEL=~/models/Qwen3-TTS-12Hz-0.6B-CustomVoice ./openai_server qwen3.8:27b
+
+curl localhost:8080/v1/audio/speech -d '{"input":"Hello there.","voice":"vivian"}' -o hello.wav
+curl localhost:8080/v1/audio/voices                                  # voices and languages
+```
+
+The request follows OpenAI's: `input`, `voice`, `response_format` (`wav`, the
+default here, or `pcm`: raw 16-bit little-endian at 24 kHz), and `instructions`.
+It adds `language` (`auto` by default). A VoiceDesign model takes the description
+in `instructions`, or in `voice` for clients that only expose that field:
+
+```sh
+curl localhost:8080/v1/audio/speech -o guard.wav \
+  -d '{"input":"Halt. Show me your papers.","instructions":"A tired old city guard with a hoarse, smoky voice"}'
+```
+
+A Base model speaks in voices saved with `POST /v1/audio/voices`. The request body
+holds a name, the clip as base64 WAV (any sample rate, up to 30 s), and its
+transcript. Leave the transcript out for an x-vector-only voice. Voices are stored
+as JSON under `~/.local/share/shainet/voices` (`SHAINET_TTS_VOICES` overrides) and
+survive restarts.
+
+```sh
+./openai_server ~/models/Qwen3-TTS-12Hz-1.7B-Base 8080
+printf '{"name":"hermit","text":"Turn back, traveler.","audio":"%s"}' "$(base64 -w0 hermit.wav)" > voice.json
+curl localhost:8080/v1/audio/voices --data-binary @voice.json
+curl localhost:8080/v1/audio/speech -d '{"input":"The well ran dry.","voice":"hermit"}' -o line1.wav
+```
+
+`SHAINET_TTS_BITS=8` loads the speech model's weights as Q8 (about a quarter of
+the fp32 VRAM).
 
 ### Iris Classification
 

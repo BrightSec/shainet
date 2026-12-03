@@ -4,6 +4,7 @@ require "./openai_responses"
 require "./qwen_thinking"
 require "./spec_accept"
 require "./openai_chat_stream"
+require "./openai_speech"
 require "http/server"
 require "json"
 require "random/secure"
@@ -1043,101 +1044,163 @@ end
     STDERR.puts "  openai_server ~/models/Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf 8080"
     STDERR.puts "  openai_server qwen3.8:27b"
     STDERR.puts "  openai_server ~/models/Qwen3-0.6B        # SafeTensors directory"
+    STDERR.puts "  openai_server ~/models/Qwen3-TTS-12Hz-0.6B-CustomVoice   # speech only"
+    STDERR.puts "  SHAINET_TTS_MODEL=<qwen3-tts dir> adds /v1/audio/speech beside a chat model"
     exit 1
   end
 
-  # --- Load model (same knobs as llama_chat.cr) ---
-  STDERR.puts "Loading model from #{model_dir}..."
-  t = Time.instant
-  quantize = SHAInet::CUDA.fully_available? && !ENV["SHAINET_FP32"]?
-  # Same load-time defaults as the agent: Q4 and MoE offload are what a large model needs to fit on one
-  # consumer GPU, so they are on unless opted out (SHAINET_Q8=1, SHAINET_MOE_OFFLOAD=0). SHAINET_Q4 is
-  # still accepted but is now the default.
-  ENV["SHAINET_MOE_OFFLOAD"] = "1" unless ENV.has_key?("SHAINET_MOE_OFFLOAD")
-  bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
-  mode = ENV["SHAINET_FP32"]? ? "fp32" : "Q#{bits}"
-  offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
-  # q4 KV cache, as in the agent: 4-bit rows with rotated keys, 144 bytes per head per position at
-  # head_dim 256 against fp8's 256, which is what lets the default context be 128K. SHAINET_KV_DTYPE=fp8
-  # or f16 opts out.
-  ENV["SHAINET_KV_DTYPE"] ||= "q4"
-  STDERR.puts "  Mode: #{mode}#{offload ? " (MoE offload)" : ""}"
-
-  # Decide the context BEFORE loading, and tell the loader.
+  # --- Speech model (POST /v1/audio/speech) ---
   #
-  # The loader sizes its KV reserve from SHAINET_MAX_CONTEXT at load time, so a context decided after
-  # the model is in memory is a context the loader never reserved for. The agent had exactly this bug:
-  # two independent defaults that happened to agree, and when they disagreed the symptom was an OOM
-  # part-way through a conversation rather than an error at startup. A server is worse off than the
-  # agent here, because it will accept whatever prompt a client sends.
-  #
-  # 131072 by default, with the q4 cache: on a 16 GB card the 27B still places all 64 layers, and a
-  # 127.8K-token prefill completed with 402 MB free. With SHAINET_KV_DTYPE=fp8 use 65536.
-  server_context = (ENV["SHAINET_SERVER_CONTEXT"]? || ENV["SHAINET_MAX_CONTEXT"]? || "131072").to_i
-  ENV["SHAINET_MAX_CONTEXT"] = server_context.to_s
-  STDERR.puts "  Context: #{server_context} tok (KV reserved for this at load)"
-
-  # MTP speculative decoding, as in the agent: the draft head comes from SHAINET_MTP, a matching
-  # mtp-*.gguf under ~/models, or the model file itself. Found BEFORE loading so the loader reserves
-  # VRAM for it (it drops the head rather than push trunk layers to the CPU). SHAINET_SPEC_K sets the
-  # draft tokens per step (default 3); 0 turns speculation off.
-  spec_k = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 3).clamp(0, 7)
-  if gguf_mode && spec_k > 0 && !ENV["SHAINET_MTP"]?
-    if sidecar = SHAInet::HFLoader.find_mtp_sidecar(model_dir)
-      ENV["SHAINET_MTP"] = sidecar
+  # Either the only model (a Qwen3-TTS directory given as the model) or an add-on beside a chat model
+  # (SHAINET_TTS_MODEL). Loaded BEFORE the chat model, because the chat loader sizes its layer split and
+  # KV reserve from the VRAM that is free when it runs. SHAINET_TTS_BITS picks the device weights: 32
+  # (default, fp32, ~1.8 GB for the 0.6B) or 8 (Q8, ~0.5 GB, 93% code agreement with the reference
+  # against 99.8%).
+  tts_only = Dir.exists?(model_dir) && SHAInet::Qwen3TTS.checkpoint?(model_dir)
+  tts : SHAInet::Qwen3TTS? = nil
+  tts_name = ""
+  if tts_dir = (tts_only ? model_dir : ENV["SHAINET_TTS_MODEL"]?.presence)
+    tts_dir = File.expand_path(tts_dir, home: true)
+    unless SHAInet::Qwen3TTS.checkpoint?(tts_dir)
+      STDERR.puts "SHAINET_TTS_MODEL=#{tts_dir} is not a Qwen3-TTS checkpoint (config.json model_type qwen3_tts)."
+      exit 1
     end
+    tts_bits = (ENV["SHAINET_TTS_BITS"]?.try(&.to_i?) || 32)
+    STDERR.puts "Loading speech model from #{tts_dir} (#{tts_bits == 32 ? "fp32" : "Q#{tts_bits}"})..."
+    t = Time.instant
+    tts_model = SHAInet::Qwen3TTS.load(tts_dir, talker_bits: tts_bits, predictor_bits: tts_bits)
+    tts_model.vocoder # load now, not on the first request
+    tts = tts_model
+    tts_name = File.basename(tts_dir.rstrip("/"))
+    voices = if tts_model.voice_design?
+               "described in 'instructions' (voice design)"
+             elsif tts_model.base?
+               "cloned from reference clips (POST /v1/audio/voices)"
+             else
+               tts_model.speakers.keys.sort.join(", ")
+             end
+    STDERR.puts "  #{tts_name}: voices #{voices} " \
+                "(#{(Time.instant - t).total_seconds.round(1)}s)"
+  end
+  tts_lock = Mutex.new
+
+  # Saved voices for a Base (voice cloning) model: one JSON file per voice (speaker embedding, plus the
+  # reference clip's codes and transcript for ICL), created with POST /v1/audio/voices and kept across
+  # restarts. SHAINET_TTS_VOICES sets the directory.
+  clone_voices = {} of String => SHAInet::Qwen3TTS::Voice
+  voices_dir = ENV["SHAINET_TTS_VOICES"]?.presence.try { |v| File.expand_path(v, home: true) } ||
+               File.join(ENV["XDG_DATA_HOME"]?.presence || File.join(Path.home.to_s, ".local", "share"), "shainet", "voices")
+  if (m = tts) && m.base?
+    Dir.mkdir_p(voices_dir)
+    Dir.glob(File.join(voices_dir, "*.json")).each do |f|
+      name = File.basename(f, ".json")
+      next unless OpenAISpeech::VOICE_NAME.matches?(name)
+      clone_voices[name] = SHAInet::Qwen3TTS::Voice.from_json(File.read(f))
+    rescue ex : JSON::ParseException | JSON::SerializableError
+      STDERR.puts "  skipping voice #{f}: #{ex.message}"
+    end
+    STDERR.puts "  voices dir #{voices_dir}: #{clone_voices.empty? ? "none yet" : clone_voices.keys.sort.join(", ")}"
   end
 
-  net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
-  if gguf_mode && spec_k > 0
-    mtp_src = ENV["SHAINET_MTP"]? || model_dir
-    if File.file?(mtp_src) && (head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, server_context))
-      net.mtp = head
-      STDERR.puts "  MTP draft head from #{File.basename(mtp_src)}, #{spec_k} draft tokens per step"
-    elsif SHAInet::HFLoader.mtp_declined?
-      STDERR.puts "  MTP draft head left out: no VRAM for it beside the full trunk"
-    end
-  end
-  # A GGUF carries its own tokenizer; there is no tokenizer.json beside it. Reading one unconditionally
-  # is what turned "this format is not supported here" into a missing-file error about the wrong file.
-  tokenizer =
-    if gguf_mode
-      SHAInet::GGUF.extract_tokenizer(model_dir)
-    else
-      path = ENV["SHAINET_TOKENIZER_PATH"]? || File.join(model_dir, "tokenizer.json")
-      unless File.exists?(path)
-        STDERR.puts "Error: tokenizer.json not found at #{path} (set SHAINET_TOKENIZER_PATH to override)."
-        exit 1
+  # --- Chat model (same knobs as llama_chat.cr) ---
+  llm_engine : OpenAIServer::Engine? = nil
+  model_name = tts_name
+  model_ids = [] of String
+  unless tts_only
+    STDERR.puts "Loading model from #{model_dir}..."
+    t = Time.instant
+    quantize = SHAInet::CUDA.fully_available? && !ENV["SHAINET_FP32"]?
+    # Same load-time defaults as the agent: Q4 and MoE offload are what a large model needs to fit on one
+    # consumer GPU, so they are on unless opted out (SHAINET_Q8=1, SHAINET_MOE_OFFLOAD=0). SHAINET_Q4 is
+    # still accepted but is now the default.
+    ENV["SHAINET_MOE_OFFLOAD"] = "1" unless ENV.has_key?("SHAINET_MOE_OFFLOAD")
+    bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
+    mode = ENV["SHAINET_FP32"]? ? "fp32" : "Q#{bits}"
+    offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
+    # q4 KV cache, as in the agent: 4-bit rows with rotated keys, 144 bytes per head per position at
+    # head_dim 256 against fp8's 256, which is what lets the default context be 128K. SHAINET_KV_DTYPE=fp8
+    # or f16 opts out.
+    ENV["SHAINET_KV_DTYPE"] ||= "q4"
+    STDERR.puts "  Mode: #{mode}#{offload ? " (MoE offload)" : ""}"
+
+    # Decide the context BEFORE loading, and tell the loader.
+    #
+    # The loader sizes its KV reserve from SHAINET_MAX_CONTEXT at load time, so a context decided after
+    # the model is in memory is a context the loader never reserved for. The agent had exactly this bug:
+    # two independent defaults that happened to agree, and when they disagreed the symptom was an OOM
+    # part-way through a conversation rather than an error at startup. A server is worse off than the
+    # agent here, because it will accept whatever prompt a client sends.
+    #
+    # 131072 by default, with the q4 cache: on a 16 GB card the 27B still places all 64 layers, and a
+    # 127.8K-token prefill completed with 402 MB free. With SHAINET_KV_DTYPE=fp8 use 65536.
+    server_context = (ENV["SHAINET_SERVER_CONTEXT"]? || ENV["SHAINET_MAX_CONTEXT"]? || "131072").to_i
+    ENV["SHAINET_MAX_CONTEXT"] = server_context.to_s
+    STDERR.puts "  Context: #{server_context} tok (KV reserved for this at load)"
+
+    # MTP speculative decoding, as in the agent: the draft head comes from SHAINET_MTP, a matching
+    # mtp-*.gguf under ~/models, or the model file itself. Found BEFORE loading so the loader reserves
+    # VRAM for it (it drops the head rather than push trunk layers to the CPU). SHAINET_SPEC_K sets the
+    # draft tokens per step (default 3); 0 turns speculation off.
+    spec_k = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 3).clamp(0, 7)
+    if gguf_mode && spec_k > 0 && !ENV["SHAINET_MTP"]?
+      if sidecar = SHAInet::HFLoader.find_mtp_sidecar(model_dir)
+        ENV["SHAINET_MTP"] = sidecar
       end
-      SHAInet::BPETokenizer.from_hf(path)
     end
-  STDERR.puts "Loaded in #{(Time.instant - t).total_seconds.round(1)}s (vocab #{tokenizer.vocab.size})"
 
-  # Size the MoE expert cache to leave room for the KV cache, as the agent does. Without this the cache
-  # defaults to 70% of free VRAM and competes with the context the loader just reserved for.
-  # SHAINET_EXPERT_CACHE_MB overrides (0 disables). Dense models have no experts, so nothing is reserved.
-  has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
-  if has_moe && offload && !ENV["SHAINET_EXPERT_CACHE_MB"]? && (info = SHAInet::CUDA.memory_info)
-    kv_reserve = server_context.to_u64 * 128_u64 * 1024_u64
-    reserve = 6_u64 * 1024 * 1024 * 1024 + kv_reserve
-    free = info[:free]
-    budget_mb = free > reserve ? ((free - reserve) // (1024_u64 * 1024_u64)) : 0_u64
-    ENV["SHAINET_EXPERT_CACHE_MB"] = budget_mb.to_s
-    STDERR.puts "  Expert cache budget: #{budget_mb} MB " \
-                "(free #{free // (1024*1024)} MB − 6GB − #{kv_reserve // (1024*1024)} MB for #{server_context} tok context)"
-  end
+    net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
+    if gguf_mode && spec_k > 0
+      mtp_src = ENV["SHAINET_MTP"]? || model_dir
+      if File.file?(mtp_src) && (head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, server_context))
+        net.mtp = head
+        STDERR.puts "  MTP draft head from #{File.basename(mtp_src)}, #{spec_k} draft tokens per step"
+      elsif SHAInet::HFLoader.mtp_declined?
+        STDERR.puts "  MTP draft head left out: no VRAM for it beside the full trunk"
+      end
+    end
+    # A GGUF carries its own tokenizer; there is no tokenizer.json beside it. Reading one unconditionally
+    # is what turned "this format is not supported here" into a missing-file error about the wrong file.
+    tokenizer =
+      if gguf_mode
+        SHAInet::GGUF.extract_tokenizer(model_dir)
+      else
+        path = ENV["SHAINET_TOKENIZER_PATH"]? || File.join(model_dir, "tokenizer.json")
+        unless File.exists?(path)
+          STDERR.puts "Error: tokenizer.json not found at #{path} (set SHAINET_TOKENIZER_PATH to override)."
+          exit 1
+        end
+        SHAInet::BPETokenizer.from_hf(path)
+      end
+    STDERR.puts "Loaded in #{(Time.instant - t).total_seconds.round(1)}s (vocab #{tokenizer.vocab.size})"
 
-  # Clients display and echo this, so drop the .gguf extension rather than advertising a filename.
-  model_name = ollama_name || File.basename(model_dir.rstrip("/")).sub(/\.gguf$/i, "")
-  # Every id /v1/models lists for this one model. A namespaced Ollama name is also listed without its
-  # namespace ("incu6us/qwen3.8-gsq:27b-iq3_s" and "qwen3.8-gsq:27b-iq3_s"), since clients are
-  # configured with either form.
-  model_ids = [model_name]
-  if (n = ollama_name) && n.includes?("/")
-    model_ids << n.split("/").last
+    # Size the MoE expert cache to leave room for the KV cache, as the agent does. Without this the cache
+    # defaults to 70% of free VRAM and competes with the context the loader just reserved for.
+    # SHAINET_EXPERT_CACHE_MB overrides (0 disables). Dense models have no experts, so nothing is reserved.
+    has_moe = net.hidden_layers.any? { |l| l.is_a?(SHAInet::LlamaBlock) && l.as(SHAInet::LlamaBlock).ffn.is_a?(SHAInet::MoEFF) }
+    if has_moe && offload && !ENV["SHAINET_EXPERT_CACHE_MB"]? && (info = SHAInet::CUDA.memory_info)
+      kv_reserve = server_context.to_u64 * 128_u64 * 1024_u64
+      reserve = 6_u64 * 1024 * 1024 * 1024 + kv_reserve
+      free = info[:free]
+      budget_mb = free > reserve ? ((free - reserve) // (1024_u64 * 1024_u64)) : 0_u64
+      ENV["SHAINET_EXPERT_CACHE_MB"] = budget_mb.to_s
+      STDERR.puts "  Expert cache budget: #{budget_mb} MB " \
+                  "(free #{free // (1024*1024)} MB − 6GB − #{kv_reserve // (1024*1024)} MB for #{server_context} tok context)"
+    end
+
+    # Clients display and echo this, so drop the .gguf extension rather than advertising a filename.
+    model_name = ollama_name || File.basename(model_dir.rstrip("/")).sub(/\.gguf$/i, "")
+    # Every id /v1/models lists for this one model. A namespaced Ollama name is also listed without its
+    # namespace ("incu6us/qwen3.8-gsq:27b-iq3_s" and "qwen3.8-gsq:27b-iq3_s"), since clients are
+    # configured with either form.
+    model_ids = [model_name]
+    if (n = ollama_name) && n.includes?("/")
+      model_ids << n.split("/").last
+    end
+    llm = OpenAIServer::Engine.new(net, tokenizer, model_name, server_context)
+    llm.spec_k = spec_k
+    llm_engine = llm
   end
-  engine = OpenAIServer::Engine.new(net, tokenizer, model_name, server_context)
-  engine.spec_k = spec_k
+  model_ids << tts_name if tts && !model_ids.includes?(tts_name)
 
   api_key = ENV["SHAINET_API_KEY"]?
   # Token limit for a request that sends none. Unset by default, as on OpenAI: generation may then use
@@ -1192,7 +1255,102 @@ end
           end
         end
         res.print models
+      when {"POST", "/audio/speech"}
+        unless speech = tts
+          res.status = HTTP::Status::NOT_FOUND
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("No speech model loaded. Start the server with a Qwen3-TTS model " \
+                                            "or set SHAINET_TTS_MODEL.", "not_found")
+          next
+        end
+        body = req.body.try(&.gets_to_end) || ""
+        sr = begin
+          names = speech.base? ? clone_voices.keys.sort : speech.speakers.keys.sort
+          OpenAISpeech.parse(body, names, speech.languages.keys.sort, speech.voice_design?, speech.base?)
+        rescue ex : OpenAISpeech::RequestError
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(ex.message.to_s)
+          next
+        end
+        OpenAIServer::Log.info do
+          "#{peer} speech voice=#{sr.voice.presence || "designed"} lang=#{sr.language} format=#{sr.format} chars=#{sr.input.size}" \
+          "#{sr.instructions ? (speech.instruct_supported? ? " instructions" : " instructions(ignored by #{speech.model_size})") : ""}"
+        end
+        # One request at a time: the talker and code predictor each hold one KV cache.
+        tg = Time.instant
+        wav = tts_lock.synchronize do
+          if speech.base?
+            speech.synthesize_clone(sr.input, clone_voices[sr.voice], sr.language)
+          else
+            speech.synthesize(sr.input, sr.voice.presence, sr.language, instruct: sr.instructions)
+          end
+        end
+        secs = (Time.instant - tg).total_seconds
+        audio = wav.size / speech.sample_rate
+        OpenAIServer::Log.info { "#{peer} speech #{audio.round(2)}s of audio in #{secs.round(2)}s" }
+        res.content_type = OpenAISpeech.content_type(sr.format)
+        bytes = sr.format == "pcm" ? OpenAISpeech.pcm16(wav) : SHAInet::WAV.encode(wav, speech.sample_rate)
+        res.content_length = bytes.size
+        res.write bytes
+      when {"GET", "/audio/voices"}
+        unless speech = tts
+          res.status = HTTP::Status::NOT_FOUND
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("No speech model loaded.", "not_found")
+          next
+        end
+        res.content_type = "application/json"
+        names = speech.base? ? clone_voices.keys.sort : speech.speakers.keys.sort
+        res.print OpenAISpeech.voices_json(tts_name, names, speech.languages.keys.sort)
+      when {"POST", "/audio/voices"}
+        # Clone a voice from a reference clip and save it under a name (Base models only).
+        unless (speech = tts) && speech.base?
+          res.status = HTTP::Status::NOT_FOUND
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("Saving voices needs a Qwen3-TTS Base (voice cloning) model.", "not_found")
+          next
+        end
+        body = req.body.try(&.gets_to_end) || ""
+        vc = begin
+          OpenAISpeech.parse_voice_create(body)
+        rescue ex : OpenAISpeech::RequestError
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(ex.message.to_s)
+          next
+        end
+        samples, rate = begin
+          SHAInet::WAV.read(IO::Memory.new(vc.audio))
+        rescue ex : ArgumentError | IO::Error
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("'audio' is not a readable WAV file: #{ex.message}")
+          next
+        end
+        seconds = samples.size / rate
+        if seconds > OpenAISpeech::MAX_REF_SECONDS || seconds < 1
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("The clip is #{seconds.round(1)} s; use 1 to #{OpenAISpeech::MAX_REF_SECONDS} s of clean speech (3-10 s works well).")
+          next
+        end
+        samples = SHAInet::WAV.resample(samples, rate, speech.sample_rate)
+        tg = Time.instant
+        voice = tts_lock.synchronize { speech.clone_voice(samples, vc.text) }
+        File.write(File.join(voices_dir, "#{vc.name}.json"), voice.to_json)
+        clone_voices[vc.name] = voice
+        mode = voice.icl? ? "icl" : "x-vector"
+        OpenAIServer::Log.info { "#{peer} voice #{vc.name} saved (#{mode}, #{seconds.round(1)}s clip) in #{(Time.instant - tg).total_seconds.round(2)}s" }
+        res.content_type = "application/json"
+        res.print({name: vc.name, mode: mode, seconds: seconds.round(2)}.to_json)
       when {"POST", "/chat/completions"}
+        unless engine = llm_engine
+          res.status = HTTP::Status::NOT_FOUND
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("No chat model loaded; this server serves speech only.", "not_found")
+          next
+        end
         body = req.body.try(&.gets_to_end) || ""
         request =
           begin
@@ -1294,6 +1452,12 @@ end
       when {"POST", "/responses"}
         # Responses API, translated onto the same generation path as chat completions (see
         # openai_responses.cr). Stateless: the client sends the whole conversation in `input`.
+        unless engine = llm_engine
+          res.status = HTTP::Status::NOT_FOUND
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json("No chat model loaded; this server serves speech only.", "not_found")
+          next
+        end
         body = req.body.try(&.gets_to_end) || ""
         rq = begin
           JSON.parse(body)
@@ -1427,8 +1591,12 @@ end
 
   address = server.bind_tcp(host, port)
   STDERR.puts "OpenAI-compatible API on http://#{address} (model: #{model_name})"
-  STDERR.puts "  POST /v1/chat/completions   POST /v1/responses   GET /v1/models   GET /health"
-  STDERR.puts "  tools: OpenAI function calling (tools / tool_choice / role:\"tool\")"
+  if llm_engine
+    STDERR.puts "  POST /v1/chat/completions   POST /v1/responses   GET /v1/models   GET /health"
+    STDERR.puts "  tools: OpenAI function calling (tools / tool_choice / role:\"tool\")"
+  end
+  STDERR.puts "  POST /v1/audio/speech   GET /v1/audio/voices   (speech: #{tts_name})" if tts
+  STDERR.puts "  POST /v1/audio/voices   {name, audio: base64 WAV, text}  (save a cloned voice)" if tts.try(&.base?)
   STDERR.puts "  auth: #{api_key ? "Bearer token required (SHAINET_API_KEY)" : "none (localhost only)"}"
   server.listen
 {% end %}
