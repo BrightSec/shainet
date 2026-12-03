@@ -116,6 +116,34 @@ describe OpenAISpeech do
     ex.message.to_s.should contain("describe the voice")
   end
 
+  it "routes Breeze requests: saved voices, descriptions and the default voice" do
+    models = [OpenAISpeech::ModelInfo.new("breeze-tts-2", "breeze", ["hermit"])]
+    OpenAISpeech.route(%({"input":"x"}), models).should eq(0)
+    both = [OpenAISpeech::ModelInfo.new("0.6b-customvoice", "custom_voice", ["ryan"]),
+            OpenAISpeech::ModelInfo.new("breeze-tts-2", "breeze", ["hermit"])]
+    OpenAISpeech.route(%({"input":"x"}), both).should eq(1)
+    OpenAISpeech.route(%({"input":"x","voice":"ryan"}), both).should eq(0)
+    OpenAISpeech.route(%({"input":"x","voice":"hermit","instructions":"angrily"}), both).should eq(1)
+    OpenAISpeech.route(%({"input":"x","instructions":"an old raspy man"}), both).should eq(1)
+  end
+
+  it "parses Breeze requests with optional voice, description, seed and guidance" do
+    r = OpenAISpeech.parse(%({"input":"(sigh) Hi.","seed":7}), ["hermit"], LANGUAGES, free: true)
+    r.voice.should eq("")
+    r.instructions.should be_nil
+    r.seed.should eq(7_u64)
+    r = OpenAISpeech.parse(%({"input":"x","voice":"an old raspy man","cfg_scale":3}), ["hermit"], LANGUAGES, free: true)
+    r.voice.should eq("")
+    r.instructions.should eq("an old raspy man")
+    r.cfg_scale.should eq(3.0)
+    r = OpenAISpeech.parse(%({"input":"x","voice":"Hermit","instructions":"angrily"}), ["hermit"], LANGUAGES, free: true)
+    r.voice.should eq("hermit")
+    r.instructions.should eq("angrily")
+    ex = expect_raises(OpenAISpeech::RequestError) { OpenAISpeech.parse(%({"input":"x","voice":"nobody"}), ["hermit"], LANGUAGES, free: true) }
+    ex.message.to_s.should contain("leave 'voice' out")
+    expect_raises(OpenAISpeech::RequestError, /cfg_scale/) { OpenAISpeech.parse(%({"input":"x","cfg_scale":0}), NO_SPEAKERS, LANGUAGES, free: true) }
+  end
+
   it "parses a voice design request with defaults" do
     OpenAISpeech.design_request?(%({"name":"a","description":"an old man"})).should be_true
     OpenAISpeech.design_request?(%({"name":"a","audio":"UklGRg==","description":"x"})).should be_false

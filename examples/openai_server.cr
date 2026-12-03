@@ -1065,21 +1065,26 @@ end
   # the VRAM that is free when it runs. SHAINET_TTS_BITS picks the device weights: 32 (default, fp32;
   # ~1.8 GB for a 0.6B, ~5.6 GB for a 1.7B) or 8 (Q8, about a quarter, 93% code agreement with the
   # reference against 99.8%).
+  speech_checkpoint = ->(d : String) { Dir.exists?(d) && (SHAInet::Qwen3TTS.checkpoint?(d) || SHAInet::BreezeTTS.checkpoint?(d)) }
   first_parts = model_dir.split(",").map { |d| File.expand_path(d.strip, home: true) }
-  tts_only = first_parts.all? { |d| Dir.exists?(d) && SHAInet::Qwen3TTS.checkpoint?(d) }
+  tts_only = first_parts.all? { |d| speech_checkpoint.call(d) }
   tts_dirs = tts_only ? first_parts : [] of String
   ENV["SHAINET_TTS_MODEL"]?.presence.try &.split(",").each { |d| tts_dirs << File.expand_path(d.strip, home: true) unless d.blank? }
-  speech_models = [] of SHAInet::Qwen3TTS
+  speech_models = [] of SHAInet::Qwen3TTS | SHAInet::BreezeTTS
   speech_names = [] of String
   tts_bits = (ENV["SHAINET_TTS_BITS"]?.try(&.to_i?) || 32)
   tts_dirs.each do |dir|
-    unless SHAInet::Qwen3TTS.checkpoint?(dir)
-      STDERR.puts "#{dir} is not a Qwen3-TTS checkpoint (config.json model_type qwen3_tts)."
+    unless speech_checkpoint.call(dir)
+      STDERR.puts "#{dir} is not a Qwen3-TTS or Breeze TTS checkpoint (config.json model_type qwen3_tts / breeze)."
       exit 1
     end
     STDERR.puts "Loading speech model from #{dir} (#{tts_bits == 32 ? "fp32" : "Q#{tts_bits}"})..."
     t = Time.instant
-    tts_model = SHAInet::Qwen3TTS.load(dir, talker_bits: tts_bits, predictor_bits: tts_bits)
+    tts_model = if SHAInet::BreezeTTS.checkpoint?(dir)
+                  SHAInet::BreezeTTS.load(dir, tts_bits).as(SHAInet::Qwen3TTS | SHAInet::BreezeTTS)
+                else
+                  SHAInet::Qwen3TTS.load(dir, talker_bits: tts_bits, predictor_bits: tts_bits).as(SHAInet::Qwen3TTS | SHAInet::BreezeTTS)
+                end
     # One vocoder for every model whose speech tokenizer is the same file content.
     if other = speech_models.find(&.same_speech_tokenizer?(tts_model))
       tts_model.vocoder = other.vocoder
@@ -1090,7 +1095,9 @@ end
     name = "#{name}-#{speech_names.size}" if speech_names.includes?(name)
     speech_models << tts_model
     speech_names << name
-    voices = if tts_model.voice_design?
+    voices = if tts_model.is_a?(SHAInet::BreezeTTS)
+               "default, described in 'instructions', or cloned (POST /v1/audio/voices); inline (sigh) (laugh) (cough)"
+             elsif tts_model.voice_design?
                "described in 'instructions' (voice design)"
              elsif tts_model.base?
                "cloned from reference clips (POST /v1/audio/voices)"
@@ -1102,17 +1109,19 @@ end
   # One request at a time across all speech models: they share the GPU, the vocoder, and each holds
   # one KV cache.
   tts_lock = Mutex.new
-  base_model = speech_models.find(&.base?)
-  designer = speech_models.find(&.voice_design?)
+  base_model = speech_models.find(&.base?).as?(SHAInet::Qwen3TTS)
+  designer = speech_models.find(&.voice_design?).as?(SHAInet::Qwen3TTS)
+  breeze = speech_models.find(&.is_a?(SHAInet::BreezeTTS)).as?(SHAInet::BreezeTTS)
 
-  # Saved voices for a Base (voice cloning) model: one JSON file per voice (speaker embedding, plus the
-  # reference clip's codes and transcript for ICL), created with POST /v1/audio/voices and kept across
-  # restarts. A designed voice also keeps the clip it was cloned from, as <name>.wav. SHAINET_TTS_VOICES
-  # sets the directory.
+  # Saved voices for a Base (voice cloning) model or Breeze: one JSON file per voice (the reference
+  # clip's codes and transcript, plus a speaker embedding when Qwen Base made it), created with
+  # POST /v1/audio/voices and kept across restarts. Breeze speaks any voice with codes and a transcript,
+  # so voices saved by Qwen Base serve it too. A designed voice also keeps the clip it was cloned from,
+  # as <name>.wav. SHAINET_TTS_VOICES sets the directory.
   clone_voices = {} of String => SHAInet::Qwen3TTS::Voice
   voices_dir = ENV["SHAINET_TTS_VOICES"]?.presence.try { |v| File.expand_path(v, home: true) } ||
                File.join(ENV["XDG_DATA_HOME"]?.presence || File.join(Path.home.to_s, ".local", "share"), "shainet", "voices")
-  if base_model
+  if base_model || breeze
     Dir.mkdir_p(voices_dir)
     Dir.glob(File.join(voices_dir, "*.json")).each do |f|
       name = File.basename(f, ".json")
@@ -1125,7 +1134,16 @@ end
   end
   speech_infos = -> do
     speech_models.map_with_index do |m, i|
-      voices = m.base? ? clone_voices.keys.sort : (m.voice_design? ? [] of String : m.speakers.keys.sort)
+      voices = case m
+               when SHAInet::BreezeTTS
+                 clone_voices.select { |_, v| v.icl? }.keys.sort
+               else
+                 if m.base?
+                   clone_voices.select { |_, v| v.speaker_embedding.size == m.hidden }.keys.sort
+                 else
+                   m.voice_design? ? [] of String : m.speakers.keys.sort
+                 end
+               end
       OpenAISpeech::ModelInfo.new(speech_names[i], m.model_type, voices)
     end
   end
@@ -1300,7 +1318,7 @@ end
           idx = OpenAISpeech.route(body, infos)
           picked = infos[idx]
           sr = OpenAISpeech.parse(body, picked.voices, speech_models[idx].languages.keys.sort,
-            picked.kind == "voice_design", picked.kind == "base")
+            picked.kind == "voice_design", picked.kind == "base", picked.kind == "breeze")
         rescue ex : OpenAISpeech::RequestError
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "application/json"
@@ -1315,10 +1333,21 @@ end
         end
         tg = Time.instant
         wav = tts_lock.synchronize do
-          if speech.base?
-            speech.synthesize_clone(sr.input, clone_voices[sr.voice], sr.language)
+          case speech
+          when SHAInet::BreezeTTS
+            v = sr.voice.presence.try { |n| clone_voices[n] }
+            sampling = SHAInet::BreezeTTS.default_sampling
+            sampling.seed = sr.seed
+            cfg = sr.cfg_scale || (sr.instructions ? 4.0 : 1.0)
+            speech.synthesize(sr.input, sr.instructions, v.try(&.ref_text), v.try(&.ref_codes), sampling, cfg)
           else
-            speech.synthesize(sr.input, sr.voice.presence, sr.language, instruct: sr.instructions)
+            if speech.base?
+              speech.synthesize_clone(sr.input, clone_voices[sr.voice], sr.language,
+                SHAInet::Qwen3TTS::Sampling.new(seed: sr.seed))
+            else
+              speech.synthesize(sr.input, sr.voice.presence, sr.language, SHAInet::Qwen3TTS::Sampling.new(seed: sr.seed),
+                instruct: sr.instructions)
+            end
           end
         end
         secs = (Time.instant - tg).total_seconds
@@ -1338,13 +1367,15 @@ end
         res.content_type = "application/json"
         res.print OpenAISpeech.voices_json(speech_infos.call, speech_languages)
       when {"POST", "/audio/voices"}
-        # Save a named voice on the Base model, cloned either from an uploaded clip
-        # ({name, audio, text}) or from a clip the VoiceDesign model speaks first
-        # ({name, description, text?, language?, seed?}).
-        unless base = base_model
+        # Save a named voice, cloned either from an uploaded clip ({name, audio, text}) or from a clip
+        # the designer speaks first ({name, description, text?, language?, seed?}). Qwen Base clones
+        # when loaded (its voices serve Breeze too); otherwise Breeze does. The designer is the
+        # VoiceDesign model, or Breeze from its instruction.
+        cloner = base_model || breeze
+        unless cloner
           res.status = HTTP::Status::NOT_FOUND
           res.content_type = "application/json"
-          res.print OpenAIServer.error_json("Saving voices needs a Qwen3-TTS Base (voice cloning) model.", "not_found")
+          res.print OpenAIServer.error_json("Saving voices needs a Qwen3-TTS Base model or Breeze TTS.", "not_found")
           next
         end
         body = req.body.try(&.gets_to_end) || ""
@@ -1353,11 +1384,12 @@ end
         ref_text = nil.as(String?)
         source = ""
         if OpenAISpeech.design_request?(body)
-          unless vd = designer
+          vd = designer || breeze
+          unless vd
             res.status = HTTP::Status::BAD_REQUEST
             res.content_type = "application/json"
             res.print OpenAIServer.error_json("Designing a voice from a description needs a VoiceDesign model " \
-                                              "loaded beside the Base model; send 'audio' to clone a clip instead.")
+                                              "or Breeze TTS; send 'audio' to clone a clip instead.")
             next
           end
           begin
@@ -1373,7 +1405,14 @@ end
           end
           name, ref_text, source = d.name, d.text, "designed"
           samples = tts_lock.synchronize do
-            vd.synthesize(d.text, nil, d.language, SHAInet::Qwen3TTS::Sampling.new(seed: d.seed), instruct: d.description)
+            case vd
+            when SHAInet::BreezeTTS
+              bs = SHAInet::BreezeTTS.default_sampling
+              bs.seed = d.seed
+              vd.synthesize(d.text, d.description, nil, nil, bs, 4.0)
+            else
+              vd.synthesize(d.text, nil, d.language, SHAInet::Qwen3TTS::Sampling.new(seed: d.seed), instruct: d.description)
+            end
           end
           if samples.size < vd.sample_rate
             res.status = HTTP::Status::INTERNAL_SERVER_ERROR
@@ -1408,14 +1447,21 @@ end
             next
           end
           name, ref_text, source = vc.name, vc.text, "uploaded"
-          samples = SHAInet::WAV.resample(clip, rate, base.sample_rate)
+          samples = SHAInet::WAV.resample(clip, rate, cloner.sample_rate)
         end
         tg = Time.instant
-        voice = tts_lock.synchronize { base.clone_voice(samples, ref_text) }
+        voice = begin
+          tts_lock.synchronize { cloner.clone_voice(samples, ref_text) }
+        rescue ex : ArgumentError
+          res.status = HTTP::Status::BAD_REQUEST
+          res.content_type = "application/json"
+          res.print OpenAIServer.error_json(ex.message.to_s)
+          next
+        end
         File.write(File.join(voices_dir, "#{name}.json"), voice.to_json)
         clone_voices[name] = voice
         mode = voice.icl? ? "icl" : "x-vector"
-        seconds = (samples.size / base.sample_rate).round(2)
+        seconds = (samples.size / cloner.sample_rate).round(2)
         OpenAIServer::Log.info { "#{peer} voice #{name} saved (#{source}, #{mode}, #{seconds}s clip) in #{(Time.instant - tg).total_seconds.round(2)}s" }
         res.content_type = "application/json"
         res.print({name: name, mode: mode, source: source, seconds: seconds,
@@ -1672,8 +1718,8 @@ end
     STDERR.puts "  tools: OpenAI function calling (tools / tool_choice / role:\"tool\")"
   end
   STDERR.puts "  POST /v1/audio/speech   GET /v1/audio/voices   (speech: #{speech_names.join(", ")})" unless speech_models.empty?
-  STDERR.puts "  POST /v1/audio/voices   {name, audio: base64 WAV, text}  (save a cloned voice)" if base_model
-  STDERR.puts "                          {name, description, text?}       (design it, then clone it)" if base_model && designer
+  STDERR.puts "  POST /v1/audio/voices   {name, audio: base64 WAV, text}  (save a cloned voice)" if base_model || breeze
+  STDERR.puts "                          {name, description, text?}       (design it, then clone it)" if (base_model && designer) || breeze
   STDERR.puts "  auth: #{api_key ? "Bearer token required (SHAINET_API_KEY)" : "none (localhost only)"}"
   server.listen
 {% end %}

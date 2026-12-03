@@ -411,6 +411,21 @@ module SHAInet
         (@owner[name]? || raise "Tensor '#{name}' not found in any shard").read_matrix_transposed(name)
       end
 
+      def read_rows(name : String, rows : Array(Int32)) : SimpleMatrix
+        (@owner[name]? || raise "Tensor '#{name}' not found in any shard").read_rows(name, rows)
+      end
+
+      # Shape and dtype of a tensor, from its owning shard's header.
+      def tensors : Hash(String, TensorInfo)
+        @tensor_infos ||= begin
+          h = Hash(String, TensorInfo).new
+          @owner.each { |name, f| (info = f.tensors[name]?) && (h[name] = info) }
+          h
+        end
+      end
+
+      @tensor_infos : Hash(String, TensorInfo)? = nil
+
       def close
         @shards.each_value(&.close)
       end
