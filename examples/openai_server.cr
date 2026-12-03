@@ -1039,39 +1039,57 @@ end
     gguf_mode = true
   end
 
-  unless model_dir && (Dir.exists?(model_dir) || File.file?(model_dir))
+  # A comma-separated list of Qwen3-TTS directories serves several speech models (no chat model).
+  several = model_dir.try &.split(",").map { |d| File.expand_path(d.strip, home: true) }
+  unless model_dir && (Dir.exists?(model_dir) || File.file?(model_dir) ||
+         (several && several.size > 1 && several.all? { |d| Dir.exists?(d) }))
     STDERR.puts "Usage: openai_server <model-dir | gguf-file | ollama-name> [port] [host]"
     STDERR.puts "  openai_server ~/models/Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf 8080"
     STDERR.puts "  openai_server qwen3.8:27b"
     STDERR.puts "  openai_server ~/models/Qwen3-0.6B        # SafeTensors directory"
     STDERR.puts "  openai_server ~/models/Qwen3-TTS-12Hz-0.6B-CustomVoice   # speech only"
-    STDERR.puts "  SHAINET_TTS_MODEL=<qwen3-tts dir> adds /v1/audio/speech beside a chat model"
+    STDERR.puts "  openai_server ~/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign,~/models/Qwen3-TTS-12Hz-1.7B-Base   # design + clone"
+    STDERR.puts "  SHAINET_TTS_MODEL=<qwen3-tts dir>[,<dir>...] adds /v1/audio/speech beside a chat model"
     exit 1
   end
 
-  # --- Speech model (POST /v1/audio/speech) ---
+  # --- Speech models (POST /v1/audio/speech) ---
   #
-  # Either the only model (a Qwen3-TTS directory given as the model) or an add-on beside a chat model
-  # (SHAINET_TTS_MODEL). Loaded BEFORE the chat model, because the chat loader sizes its layer split and
-  # KV reserve from the VRAM that is free when it runs. SHAINET_TTS_BITS picks the device weights: 32
-  # (default, fp32, ~1.8 GB for the 0.6B) or 8 (Q8, ~0.5 GB, 93% code agreement with the reference
-  # against 99.8%).
-  tts_only = Dir.exists?(model_dir) && SHAInet::Qwen3TTS.checkpoint?(model_dir)
-  tts : SHAInet::Qwen3TTS? = nil
-  tts_name = ""
-  if tts_dir = (tts_only ? model_dir : ENV["SHAINET_TTS_MODEL"]?.presence)
-    tts_dir = File.expand_path(tts_dir, home: true)
-    unless SHAInet::Qwen3TTS.checkpoint?(tts_dir)
-      STDERR.puts "SHAINET_TTS_MODEL=#{tts_dir} is not a Qwen3-TTS checkpoint (config.json model_type qwen3_tts)."
+  # Qwen3-TTS directories, given as the model (comma-separated for several: speech only) or beside a
+  # chat model in SHAINET_TTS_MODEL (also comma-separated). Several load side by side, typically a
+  # VoiceDesign model and a Base model: the designer turns a description into a voice and the Base
+  # model clones it, so a character keeps one voice across every line (POST /v1/audio/voices with a
+  # description). Each request is routed by OpenAISpeech.route.
+  #
+  # Loaded BEFORE the chat model, because the chat loader sizes its layer split and KV reserve from
+  # the VRAM that is free when it runs. SHAINET_TTS_BITS picks the device weights: 32 (default, fp32;
+  # ~1.8 GB for a 0.6B, ~5.6 GB for a 1.7B) or 8 (Q8, about a quarter, 93% code agreement with the
+  # reference against 99.8%).
+  first_parts = model_dir.split(",").map { |d| File.expand_path(d.strip, home: true) }
+  tts_only = first_parts.all? { |d| Dir.exists?(d) && SHAInet::Qwen3TTS.checkpoint?(d) }
+  tts_dirs = tts_only ? first_parts : [] of String
+  ENV["SHAINET_TTS_MODEL"]?.presence.try &.split(",").each { |d| tts_dirs << File.expand_path(d.strip, home: true) unless d.blank? }
+  speech_models = [] of SHAInet::Qwen3TTS
+  speech_names = [] of String
+  tts_bits = (ENV["SHAINET_TTS_BITS"]?.try(&.to_i?) || 32)
+  tts_dirs.each do |dir|
+    unless SHAInet::Qwen3TTS.checkpoint?(dir)
+      STDERR.puts "#{dir} is not a Qwen3-TTS checkpoint (config.json model_type qwen3_tts)."
       exit 1
     end
-    tts_bits = (ENV["SHAINET_TTS_BITS"]?.try(&.to_i?) || 32)
-    STDERR.puts "Loading speech model from #{tts_dir} (#{tts_bits == 32 ? "fp32" : "Q#{tts_bits}"})..."
+    STDERR.puts "Loading speech model from #{dir} (#{tts_bits == 32 ? "fp32" : "Q#{tts_bits}"})..."
     t = Time.instant
-    tts_model = SHAInet::Qwen3TTS.load(tts_dir, talker_bits: tts_bits, predictor_bits: tts_bits)
-    tts_model.vocoder # load now, not on the first request
-    tts = tts_model
-    tts_name = File.basename(tts_dir.rstrip("/"))
+    tts_model = SHAInet::Qwen3TTS.load(dir, talker_bits: tts_bits, predictor_bits: tts_bits)
+    # One vocoder for every model whose speech tokenizer is the same file content.
+    if other = speech_models.find(&.same_speech_tokenizer?(tts_model))
+      tts_model.vocoder = other.vocoder
+    else
+      tts_model.vocoder # load now, not on the first request
+    end
+    name = File.basename(dir.rstrip("/"))
+    name = "#{name}-#{speech_names.size}" if speech_names.includes?(name)
+    speech_models << tts_model
+    speech_names << name
     voices = if tts_model.voice_design?
                "described in 'instructions' (voice design)"
              elsif tts_model.base?
@@ -1079,18 +1097,22 @@ end
              else
                tts_model.speakers.keys.sort.join(", ")
              end
-    STDERR.puts "  #{tts_name}: voices #{voices} " \
-                "(#{(Time.instant - t).total_seconds.round(1)}s)"
+    STDERR.puts "  #{name} (#{tts_model.model_type}): voices #{voices} (#{(Time.instant - t).total_seconds.round(1)}s)"
   end
+  # One request at a time across all speech models: they share the GPU, the vocoder, and each holds
+  # one KV cache.
   tts_lock = Mutex.new
+  base_model = speech_models.find(&.base?)
+  designer = speech_models.find(&.voice_design?)
 
   # Saved voices for a Base (voice cloning) model: one JSON file per voice (speaker embedding, plus the
   # reference clip's codes and transcript for ICL), created with POST /v1/audio/voices and kept across
-  # restarts. SHAINET_TTS_VOICES sets the directory.
+  # restarts. A designed voice also keeps the clip it was cloned from, as <name>.wav. SHAINET_TTS_VOICES
+  # sets the directory.
   clone_voices = {} of String => SHAInet::Qwen3TTS::Voice
   voices_dir = ENV["SHAINET_TTS_VOICES"]?.presence.try { |v| File.expand_path(v, home: true) } ||
                File.join(ENV["XDG_DATA_HOME"]?.presence || File.join(Path.home.to_s, ".local", "share"), "shainet", "voices")
-  if (m = tts) && m.base?
+  if base_model
     Dir.mkdir_p(voices_dir)
     Dir.glob(File.join(voices_dir, "*.json")).each do |f|
       name = File.basename(f, ".json")
@@ -1101,10 +1123,17 @@ end
     end
     STDERR.puts "  voices dir #{voices_dir}: #{clone_voices.empty? ? "none yet" : clone_voices.keys.sort.join(", ")}"
   end
+  speech_infos = -> do
+    speech_models.map_with_index do |m, i|
+      voices = m.base? ? clone_voices.keys.sort : (m.voice_design? ? [] of String : m.speakers.keys.sort)
+      OpenAISpeech::ModelInfo.new(speech_names[i], m.model_type, voices)
+    end
+  end
+  speech_languages = speech_models.flat_map(&.languages.keys).uniq!.sort!
 
   # --- Chat model (same knobs as llama_chat.cr) ---
   llm_engine : OpenAIServer::Engine? = nil
-  model_name = tts_name
+  model_name = speech_names.first? || ""
   model_ids = [] of String
   unless tts_only
     STDERR.puts "Loading model from #{model_dir}..."
@@ -1200,7 +1229,7 @@ end
     llm.spec_k = spec_k
     llm_engine = llm
   end
-  model_ids << tts_name if tts && !model_ids.includes?(tts_name)
+  speech_names.each { |n| model_ids << n unless model_ids.includes?(n) }
 
   api_key = ENV["SHAINET_API_KEY"]?
   # Token limit for a request that sends none. Unset by default, as on OpenAI: generation may then use
@@ -1256,7 +1285,7 @@ end
         end
         res.print models
       when {"POST", "/audio/speech"}
-        unless speech = tts
+        if speech_models.empty?
           res.status = HTTP::Status::NOT_FOUND
           res.content_type = "application/json"
           res.print OpenAIServer.error_json("No speech model loaded. Start the server with a Qwen3-TTS model " \
@@ -1264,20 +1293,26 @@ end
           next
         end
         body = req.body.try(&.gets_to_end) || ""
-        sr = begin
-          names = speech.base? ? clone_voices.keys.sort : speech.speakers.keys.sort
-          OpenAISpeech.parse(body, names, speech.languages.keys.sort, speech.voice_design?, speech.base?)
+        infos = speech_infos.call
+        sr = nil.as(OpenAISpeech::Request?)
+        idx = 0
+        begin
+          idx = OpenAISpeech.route(body, infos)
+          picked = infos[idx]
+          sr = OpenAISpeech.parse(body, picked.voices, speech_models[idx].languages.keys.sort,
+            picked.kind == "voice_design", picked.kind == "base")
         rescue ex : OpenAISpeech::RequestError
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "application/json"
           res.print OpenAIServer.error_json(ex.message.to_s)
           next
         end
+        speech = speech_models[idx]
         OpenAIServer::Log.info do
-          "#{peer} speech voice=#{sr.voice.presence || "designed"} lang=#{sr.language} format=#{sr.format} chars=#{sr.input.size}" \
+          "#{peer} speech model=#{speech_names[idx]} voice=#{sr.voice.presence || "designed"} lang=#{sr.language} " \
+          "format=#{sr.format} chars=#{sr.input.size}" \
           "#{sr.instructions ? (speech.instruct_supported? ? " instructions" : " instructions(ignored by #{speech.model_size})") : ""}"
         end
-        # One request at a time: the talker and code predictor each hold one KV cache.
         tg = Time.instant
         wav = tts_lock.synchronize do
           if speech.base?
@@ -1294,56 +1329,97 @@ end
         res.content_length = bytes.size
         res.write bytes
       when {"GET", "/audio/voices"}
-        unless speech = tts
+        if speech_models.empty?
           res.status = HTTP::Status::NOT_FOUND
           res.content_type = "application/json"
           res.print OpenAIServer.error_json("No speech model loaded.", "not_found")
           next
         end
         res.content_type = "application/json"
-        names = speech.base? ? clone_voices.keys.sort : speech.speakers.keys.sort
-        res.print OpenAISpeech.voices_json(tts_name, names, speech.languages.keys.sort)
+        res.print OpenAISpeech.voices_json(speech_infos.call, speech_languages)
       when {"POST", "/audio/voices"}
-        # Clone a voice from a reference clip and save it under a name (Base models only).
-        unless (speech = tts) && speech.base?
+        # Save a named voice on the Base model, cloned either from an uploaded clip
+        # ({name, audio, text}) or from a clip the VoiceDesign model speaks first
+        # ({name, description, text?, language?, seed?}).
+        unless base = base_model
           res.status = HTTP::Status::NOT_FOUND
           res.content_type = "application/json"
           res.print OpenAIServer.error_json("Saving voices needs a Qwen3-TTS Base (voice cloning) model.", "not_found")
           next
         end
         body = req.body.try(&.gets_to_end) || ""
-        vc = begin
-          OpenAISpeech.parse_voice_create(body)
-        rescue ex : OpenAISpeech::RequestError
-          res.status = HTTP::Status::BAD_REQUEST
-          res.content_type = "application/json"
-          res.print OpenAIServer.error_json(ex.message.to_s)
-          next
+        name = ""
+        samples = [] of Float32
+        ref_text = nil.as(String?)
+        source = ""
+        if OpenAISpeech.design_request?(body)
+          unless vd = designer
+            res.status = HTTP::Status::BAD_REQUEST
+            res.content_type = "application/json"
+            res.print OpenAIServer.error_json("Designing a voice from a description needs a VoiceDesign model " \
+                                              "loaded beside the Base model; send 'audio' to clone a clip instead.")
+            next
+          end
+          begin
+            d = OpenAISpeech.parse_voice_design(body)
+            unless d.language == "auto" || vd.languages.has_key?(d.language)
+              raise OpenAISpeech::RequestError.new("Unknown language '#{d.language}'. Languages: auto, #{vd.languages.keys.sort.join(", ")}.")
+            end
+          rescue ex : OpenAISpeech::RequestError
+            res.status = HTTP::Status::BAD_REQUEST
+            res.content_type = "application/json"
+            res.print OpenAIServer.error_json(ex.message.to_s)
+            next
+          end
+          name, ref_text, source = d.name, d.text, "designed"
+          samples = tts_lock.synchronize do
+            vd.synthesize(d.text, nil, d.language, SHAInet::Qwen3TTS::Sampling.new(seed: d.seed), instruct: d.description)
+          end
+          if samples.size < vd.sample_rate
+            res.status = HTTP::Status::INTERNAL_SERVER_ERROR
+            res.content_type = "application/json"
+            res.print OpenAIServer.error_json("The designer produced #{(samples.size / vd.sample_rate).round(2)} s of audio; " \
+                                              "try another seed or a longer 'text'.", "server_error")
+            next
+          end
+          SHAInet::WAV.write(File.join(voices_dir, "#{name}.wav"), samples, vd.sample_rate)
+        else
+          vc = begin
+            OpenAISpeech.parse_voice_create(body)
+          rescue ex : OpenAISpeech::RequestError
+            res.status = HTTP::Status::BAD_REQUEST
+            res.content_type = "application/json"
+            res.print OpenAIServer.error_json(ex.message.to_s)
+            next
+          end
+          clip, rate = begin
+            SHAInet::WAV.read(IO::Memory.new(vc.audio))
+          rescue ex : ArgumentError | IO::Error
+            res.status = HTTP::Status::BAD_REQUEST
+            res.content_type = "application/json"
+            res.print OpenAIServer.error_json("'audio' is not a readable WAV file: #{ex.message}")
+            next
+          end
+          seconds = clip.size / rate
+          if seconds > OpenAISpeech::MAX_REF_SECONDS || seconds < 1
+            res.status = HTTP::Status::BAD_REQUEST
+            res.content_type = "application/json"
+            res.print OpenAIServer.error_json("The clip is #{seconds.round(1)} s; use 1 to #{OpenAISpeech::MAX_REF_SECONDS} s of clean speech (3-10 s works well).")
+            next
+          end
+          name, ref_text, source = vc.name, vc.text, "uploaded"
+          samples = SHAInet::WAV.resample(clip, rate, base.sample_rate)
         end
-        samples, rate = begin
-          SHAInet::WAV.read(IO::Memory.new(vc.audio))
-        rescue ex : ArgumentError | IO::Error
-          res.status = HTTP::Status::BAD_REQUEST
-          res.content_type = "application/json"
-          res.print OpenAIServer.error_json("'audio' is not a readable WAV file: #{ex.message}")
-          next
-        end
-        seconds = samples.size / rate
-        if seconds > OpenAISpeech::MAX_REF_SECONDS || seconds < 1
-          res.status = HTTP::Status::BAD_REQUEST
-          res.content_type = "application/json"
-          res.print OpenAIServer.error_json("The clip is #{seconds.round(1)} s; use 1 to #{OpenAISpeech::MAX_REF_SECONDS} s of clean speech (3-10 s works well).")
-          next
-        end
-        samples = SHAInet::WAV.resample(samples, rate, speech.sample_rate)
         tg = Time.instant
-        voice = tts_lock.synchronize { speech.clone_voice(samples, vc.text) }
-        File.write(File.join(voices_dir, "#{vc.name}.json"), voice.to_json)
-        clone_voices[vc.name] = voice
+        voice = tts_lock.synchronize { base.clone_voice(samples, ref_text) }
+        File.write(File.join(voices_dir, "#{name}.json"), voice.to_json)
+        clone_voices[name] = voice
         mode = voice.icl? ? "icl" : "x-vector"
-        OpenAIServer::Log.info { "#{peer} voice #{vc.name} saved (#{mode}, #{seconds.round(1)}s clip) in #{(Time.instant - tg).total_seconds.round(2)}s" }
+        seconds = (samples.size / base.sample_rate).round(2)
+        OpenAIServer::Log.info { "#{peer} voice #{name} saved (#{source}, #{mode}, #{seconds}s clip) in #{(Time.instant - tg).total_seconds.round(2)}s" }
         res.content_type = "application/json"
-        res.print({name: vc.name, mode: mode, seconds: seconds.round(2)}.to_json)
+        res.print({name: name, mode: mode, source: source, seconds: seconds,
+                   clip: source == "designed" ? File.join(voices_dir, "#{name}.wav") : nil}.to_json)
       when {"POST", "/chat/completions"}
         unless engine = llm_engine
           res.status = HTTP::Status::NOT_FOUND
@@ -1595,8 +1671,9 @@ end
     STDERR.puts "  POST /v1/chat/completions   POST /v1/responses   GET /v1/models   GET /health"
     STDERR.puts "  tools: OpenAI function calling (tools / tool_choice / role:\"tool\")"
   end
-  STDERR.puts "  POST /v1/audio/speech   GET /v1/audio/voices   (speech: #{tts_name})" if tts
-  STDERR.puts "  POST /v1/audio/voices   {name, audio: base64 WAV, text}  (save a cloned voice)" if tts.try(&.base?)
+  STDERR.puts "  POST /v1/audio/speech   GET /v1/audio/voices   (speech: #{speech_names.join(", ")})" unless speech_models.empty?
+  STDERR.puts "  POST /v1/audio/voices   {name, audio: base64 WAV, text}  (save a cloned voice)" if base_model
+  STDERR.puts "                          {name, description, text?}       (design it, then clone it)" if base_model && designer
   STDERR.puts "  auth: #{api_key ? "Bearer token required (SHAINET_API_KEY)" : "none (localhost only)"}"
   server.listen
 {% end %}

@@ -292,7 +292,32 @@ curl localhost:8080/v1/audio/voices --data-binary @voice.json
 curl localhost:8080/v1/audio/speech -d '{"input":"The well ran dry.","voice":"hermit"}' -o line1.wav
 ```
 
-`SHAINET_TTS_BITS=8` loads the speech model's weights as Q8 (about a quarter of
+Several speech models can be served together: list their directories,
+comma-separated, as the model (or in `SHAINET_TTS_MODEL`). VoiceDesign and Base
+together give the whole character workflow over HTTP. Describe a character once,
+the designer speaks a sample line, and the Base model clones that clip into a
+saved voice that sounds the same in every later line:
+
+```sh
+./openai_server ~/models/Qwen3-TTS-12Hz-1.7B-VoiceDesign,~/models/Qwen3-TTS-12Hz-1.7B-Base 8080
+
+# Design and save. `text` is the sample line (a neutral default is used if omitted), `seed` makes
+# the design repeatable, and the response names the designed clip, saved as <name>.wav.
+curl localhost:8080/v1/audio/voices -d '{"name":"hermit","seed":3,"language":"english",
+  "description":"An old man in his eighties, with a deep, raspy, gravelly voice, speaking slowly and wearily."}'
+
+curl localhost:8080/v1/audio/speech -d '{"input":"The well ran dry.","voice":"hermit"}' -o line1.wav
+```
+
+Each request goes to the model that can serve it. A `model` naming a loaded model
+or a kind (`base`, `voice_design`, `custom_voice`) picks that model. Otherwise a
+known `voice` goes to the model that has it, and a description goes to the
+designer. A one-word `voice` is always read as a name, so a typo gets an error
+listing the voices instead of being taken as a description. Models with the same
+speech tokenizer (every 12 Hz checkpoint) share one vocoder. Both 1.7B models
+together take about 11.5 GB of VRAM in fp32.
+
+`SHAINET_TTS_BITS=8` loads the speech models' weights as Q8 (about a quarter of
 the fp32 VRAM).
 
 ### Iris Classification
