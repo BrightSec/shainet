@@ -1063,6 +1063,10 @@ end
     gguf_mode = true
   elsif model_dir && File.file?(model_dir)
     gguf_mode = true
+  elsif model_dir && Dir.exists?(model_dir) && (gguf = SHAInet::HFLoader.gguf_in_dir(model_dir))
+    # A directory holding a GGUF (a split one included): serve its model file.
+    model_dir = gguf
+    gguf_mode = true
   end
 
   # A comma-separated list of Qwen3-TTS directories serves several speech models (no chat model).

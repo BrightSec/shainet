@@ -9,6 +9,25 @@ module SHAInet
       false
     end
 
+    # The model GGUF in a directory that holds one instead of a SafeTensors checkpoint: the single
+    # .gguf, or the first shard of a split one. MTP sidecars and vision projectors are skipped. Nil
+    # when the directory has a config.json, or no such file, or more than one model in it.
+    def self.gguf_in_dir(dir : String) : String?
+      return if ::File.exists?(::File.join(dir, "config.json"))
+      files = Dir.glob(::File.join(dir, "*.gguf")).reject do |f|
+        b = ::File.basename(f).downcase
+        b.starts_with?("mtp-") || b.includes?("mmproj")
+      end
+      models = files.compact_map do |f|
+        if m = f.match(/^(.*)-(\d{5})-of-(\d{5})\.gguf$/)
+          m[2] == "00001" ? f : nil
+        else
+          f
+        end
+      end
+      models.size == 1 ? models.first : nil
+    end
+
     # The shards of a split GGUF (`name-00001-of-00003.gguf`), in order; just `path` otherwise.
     def self.gguf_shards(path : String) : Array(String)
       if m = path.match(/^(.*)-(\d{5})-of-(\d{5})\.gguf$/)
