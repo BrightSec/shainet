@@ -66,6 +66,9 @@ module SHAInet
       end
 
       config_path = ::File.join(model_dir, "config.json")
+      if !::File.exists?(config_path) && (gguf = gguf_in_dir(model_dir))
+        return load(gguf, quantize, bits)
+      end
       raise "config.json not found in #{model_dir}" unless ::File.exists?(config_path)
 
       json = JSON.parse(::File.read(config_path))
@@ -226,6 +229,9 @@ module SHAInet
     def self.load_qwen35(model_dir : String, max_layers : Int32? = nil,
                          quantize : Bool = false, bits : Int32 = 4) : Network
       config_path = ::File.join(model_dir, "config.json")
+      if !::File.exists?(config_path) && (gguf = gguf_in_dir(model_dir))
+        return load(gguf, quantize, bits)
+      end
       raise "config.json not found in #{model_dir}" unless ::File.exists?(config_path)
       config = load_llama_config(config_path)
       types = config.layer_types || default_layer_types(config.num_hidden_layers)
@@ -1015,6 +1021,9 @@ module SHAInet
     # (~28 GB for a 7B), which lets large models load on modest-RAM machines.
     def self.load_llama(model_dir : String, quantize : Bool = false, bits : Int32 = 8) : Network
       config_path = ::File.join(model_dir, "config.json")
+      if !::File.exists?(config_path) && (gguf = gguf_in_dir(model_dir))
+        return load(gguf, quantize, bits)
+      end
       raise "config.json not found in #{model_dir}" unless ::File.exists?(config_path)
 
       do_quant = quantize && CUDA.fully_available?

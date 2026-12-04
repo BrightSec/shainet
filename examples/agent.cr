@@ -2660,6 +2660,10 @@ end
     end
   elsif model_dir && File.file?(model_dir)
     gguf_mode = true
+  elsif model_dir && Dir.exists?(model_dir) && (gguf = SHAInet::HFLoader.gguf_in_dir(model_dir))
+    # A directory holding a GGUF (a split one included): load its model file.
+    model_dir = gguf
+    gguf_mode = true
   end
 
   unless model_dir && (Dir.exists?(model_dir) || File.file?(model_dir.not_nil!))
