@@ -193,10 +193,16 @@ Everything except the routed experts goes to the GPU, about 2 GB. The experts
 (14.8 GB at IQ3_S) do not fit next to it on a 16 GB card. Instead, each layer gets
 a device cache over the mmap holding the same share of the free VRAM, about 190 of
 its 256 experts. A miss copies one expert (1-2 MB) and replaces the least recently
-used one. After warm-up about 95% of decode lookups hit, so decode runs at
-37-42 tok/s on an RTX 4090 Laptop, and a 1500-token prefill takes about 6.5 s.
-Prefill misses are staged for that one product rather than entering the cache, so a
-long prompt does not evict what decode needs.
+used one. After warm-up about 95% of decode lookups hit. Prefill misses are staged
+for that one product rather than entering the cache, so a long prompt does not evict
+what decode needs. For up to 8 tokens, the routed experts run as one GEMV launch per
+projection over every (token, expert) pair rather than three launches per expert.
+
+The file's MTP block drafts one token per step for speculative decoding, the agent's
+and server's default for this model (`SHAINET_SPEC_K` overrides; later drafts are
+kept far less often). Measured on an RTX 4090 Laptop at a 16K context over 256 tokens
+of a chat answer: 52 tok/s without MTP and 63 tok/s with it, 85% of drafts kept. A
+1500-token prefill takes about 6.5 s.
 
 The attention layers use QSA: past 2051 tokens, each token attends only to the
 top 512 blocks of 4 keys chosen by the indexer, plus its own unfinished block.
@@ -207,7 +213,7 @@ uses a `tool` role, and its `<think>`/`<tool_call>` are control tokens.
 Settings: `SHAINET_MAX_CONTEXT` (default 32768) sizes the KV reserve.
 `SHAINET_QWEN4_RESERVE_MB` and `SHAINET_QWEN4_EXPERT_CACHE_MB` override how VRAM is
 split between the reserve and the experts. `SHAINET_PREFILL_CHUNK` sets the prefill
-slice (default 1024). The MTP head and the vision tower are not loaded yet.
+slice (default 1024). The vision tower is not loaded.
 
 ### Load a HuggingFace Model (SafeTensors)
 

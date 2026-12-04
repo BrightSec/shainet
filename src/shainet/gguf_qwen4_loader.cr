@@ -84,7 +84,7 @@ module SHAInet
       end
 
       expert_tensors = [] of {MoEFF, Array(Qwen4Tensor)}
-      layers = Array(Qwen4Stack::Layer).new(n_layers) do |il|
+      build_layer = ->(il : Int32) do
         p = "blk.#{il}"
         mixer = if recurrent[il]
                   qwen4_gdn(tensors, p, d, eps, v_heads, k_heads, state, conv_k)
@@ -107,8 +107,18 @@ module SHAInet
             f32.call("#{p}.indexer.q_norm.weight"), f32.call("#{p}.indexer.k_norm.weight"),
             idx_heads, idx_dim, kpool, idx_top_k // kpool, rot, theta, eps)
         end
+        layer
+      end
+      layers = Array(Qwen4Stack::Layer).new(n_layers) do |il|
+        layer = build_layer.call(il)
         @@progress.try &.call(il + 1, n_layers)
         layer
+      end
+      # The MTP block (blk.<n_layers>), unless speculation is off. Its experts share the cache budget.
+      mtp_layer = nil
+      mp = "blk.#{n_layers}"
+      if nextn > 0 && ENV["SHAINET_SPEC_K"]? != "0" && tensors.has_key?("#{mp}.nextn.eh_proj.weight")
+        mtp_layer = build_layer.call(n_layers)
       end
       head = Qwen4Stack::HC.new(f32.call("output_hc_norm.weight"), dev.call("output_hc_down.weight"),
         dev.call("output_hc_up.weight"), lo, false)
@@ -119,7 +129,7 @@ module SHAInet
       # VRAM the experts must leave free: the KV cache of the attention layers at max_context plus a
       # fixed part for the prefill workspaces (activations at Network.prefill_rows, the MoE gather
       # buffers, the GEMM scratch). SHAINET_QWEN4_RESERVE_MB overrides.
-      n_attn = recurrent.first(n_layers).count(false)
+      n_attn = recurrent.first(n_layers).count(false) + (mtp_layer ? 1 : 0)
       kv = 2_i64 * n_kv * LlamaBlock.resolve_kv_dtype.row_bytes(head_dim).to_i64 * n_attn * max_context
       # The QSA pooled keys: one [dim] row per block of kpool tokens, in buffers that grow by doubling.
       kpool_max = ratios.max? || 0
@@ -127,7 +137,9 @@ module SHAInet
       reserve = if env = ENV["SHAINET_QWEN4_RESERVE_MB"]?
                   env.to_i64 * 1024 * 1024
                 else
-                  kv + 768_i64 * 1024 * 1024
+                  # The MTP head catches up over every prefill slice too, 256 rows at a time
+                  # (Qwen4MTP::CATCH_UP_ROWS), with its own [rows * hc, 2d] input and buffers.
+                  kv + (mtp_layer ? 896_i64 : 768_i64) * 1024 * 1024
                 end
       Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
 
@@ -140,6 +152,16 @@ module SHAInet
       Network.prefill_rows = chunk if Network.prefill_rows < chunk
 
       stack = Qwen4Stack.new(d, hc, eps, layers, head)
+      @@qwen4_mtp = nil
+      if ml = mtp_layer
+        stack.mtp_layer = ml
+        stack.mtp_head = Qwen4Stack::HC.new(f32.call("#{mp}.nextn.hc_head_norm.weight"),
+          dev.call("#{mp}.nextn.hc_head_down.weight"), dev.call("#{mp}.nextn.hc_head_up.weight"), lo, false)
+        stack.mtp_eh = dev.call("#{mp}.nextn.eh_proj.weight")
+        stack.mtp_enorm = f32.call("#{mp}.nextn.enorm.weight")
+        stack.mtp_hnorm = f32.call("#{mp}.nextn.hnorm.weight")
+        @@qwen4_mtp = Qwen4MTP.new(stack)
+      end
       net.hidden_layers << stack
       stack.attention_blocks.each { |b| net.transformer_layers << b }
       net.qwen4 = stack
@@ -346,6 +368,16 @@ module SHAInet
     end
 
     @@qwen4_caches = [] of GGUFExpertCache
+    @@qwen4_mtp : Qwen4MTP? = nil
+
+    # The MTP head load_gguf_qwen4 built from the file's NextN block, for load_gguf_mtp to hand out.
+    # Attaching it makes the stack keep its wide residual, which the head reads.
+    def self.qwen4_mtp_head : Qwen4MTP?
+      if head = @@qwen4_mtp
+        head.stack.keep_wide = true
+      end
+      @@qwen4_mtp
+    end
 
     # {hits, misses, streamed} over every Qwen4 expert cache, for profiling.
     def self.qwen4_expert_cache_stats : {UInt64, UInt64, UInt64}

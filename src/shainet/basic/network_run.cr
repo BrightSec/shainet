@@ -486,7 +486,8 @@ module SHAInet
         # The MTP head reads the trunk's final hidden rows (after output_norm, as llama.cpp's
         # h_nextn), paired with the tokens one position later.
         if head = @mtp
-          hid = matrix.as(SimpleMatrix)
+          # Qwen4's head reads the trunk's wide residual (all hc streams), not the head-mixed rows.
+          hid = @qwen4.try(&.last_wide) || matrix.as(SimpleMatrix)
           @last_hidden = hid
           if @mtp_auto && (emb = embedding_layer)
             tokens = (0...input.rows).map { |r| input[r, 0].to_i }

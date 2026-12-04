@@ -3872,7 +3872,9 @@ __device__ __forceinline__ float iq3_dot8(unsigned int g1, unsigned int g2, unsi
 __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
                                    const unsigned char* __restrict__ w,
                                    float* __restrict__ y,
-                                   int M, int N, int K) {
+                                   int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     // Codebook staged in SHARED memory, not read from constant memory.
     //
     // Constant memory serves a warp best when all 32 lanes read the same address; a codebook lookup
@@ -3891,14 +3893,16 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ3XXS_BLOCK_BYTES;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
 
     // Lane l handles group l of 32: sub-block ib32 = l/4, position within it lpos = l%4.
     const int ib32 = lane >> 2;
     const int lpos = lane & 3;
 
     for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = w + (long)n * row_bytes;
+        const unsigned char* wrow = wbase + (long)n * row_bytes;
         float acc = 0.0f;
         #pragma unroll 4
         for (int b = 0; b < nblocks; ++b) {
@@ -3924,7 +3928,9 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
 __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
                                  const unsigned char* __restrict__ w,
                                  float* __restrict__ y,
-                                 int M, int N, int K) {
+                                 int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     // 2 KB codebook staged in shared memory -- see gemv_iq3xxs_kernel for why constant memory is
     // the wrong home for a lookup whose index differs per lane.
     __shared__ unsigned int s_grid[512];
@@ -3938,13 +3944,15 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ3S_BLOCK_BYTES;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
 
     const int ib32 = lane >> 2;   // which 32-value sub-block
     const int lpos = lane & 3;    // group of 8 within it
 
     for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = w + (long)n * row_bytes;
+        const unsigned char* wrow = wbase + (long)n * row_bytes;
         float acc = 0.0f;
         #pragma unroll 4
         for (int b = 0; b < nblocks; ++b) {
@@ -3979,7 +3987,9 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
 __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
                                   const unsigned char* __restrict__ w,
                                   float* __restrict__ y,
-                                  int M, int N, int K) {
+                                  int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     const int lane = threadIdx.x & 31;
     const int wpb = blockDim.x >> 5;
     const int m = blockIdx.y;
@@ -3987,7 +3997,9 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ4XS_BLOCK_BYTES;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
 
     // 32 lanes x 4 bytes covers the whole 128-byte qs, each byte read exactly once.
     const int b0 = lane * 4;       // first qs byte this lane owns
@@ -3997,7 +4009,7 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
     const int vhi = vlo + 16;      // matching high-nibble value
 
     for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = w + (long)n * row_bytes;
+        const unsigned char* wrow = wbase + (long)n * row_bytes;
         float acc = 0.0f;
         #pragma unroll 4
         for (int b = 0; b < nblocks; ++b) {
@@ -4164,7 +4176,9 @@ __global__ void dequant_iq3s_rows_kernel(const unsigned char* __restrict__ w,
 __global__ void gemv_q4k_kernel(const float* __restrict__ x,
                                 const unsigned char* __restrict__ w,
                                 float* __restrict__ y,
-                                int M, int N, int K) {
+                                int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
@@ -4173,8 +4187,10 @@ __global__ void gemv_q4k_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_Q4K_BLOCK_BYTES;
-    const unsigned char* wrow = w + (long)n * row_bytes;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
+    const unsigned char* wrow = wbase + (long)n * row_bytes;
 
     const int b0 = lane * 4;          // first qs byte this lane owns
     const int j64 = b0 >> 5;          // 64-value sub-block
@@ -5900,6 +5916,62 @@ int kv_gather_rows(unsigned char* dst, const unsigned char* src, const int* idx,
                    int src_cap, int dst_cap, int row_bytes) {
     if (n_sel <= 0) return 1;
     kv_gather_rows_kernel<<<heads * n_sel, 128>>>(dst, src, idx, n_sel, heads, src_cap, dst_cap, row_bytes);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+} // extern "C"
+
+// ---- MoE over (token, expert) pairs, one launch per projection ----
+// A few tokens (decode, a speculative verify pass) route to up to tokens * top_k experts. Running
+// each as its own GEMV costs a launch per expert per projection; here row p of the grid computes
+// pair p, reading x row xmap[p] with expert weight wmap[p] (same type, N and K for every pair).
+extern "C" {
+
+int moe_gemv_pairs(int ggml_type, const float* x, const int* xmap, const unsigned char* const* wmap,
+                   float* y, int P, int N, int K) {
+    if (P <= 0) return 1;
+    if (K % GGUF_QK_K != 0) return 0;
+    switch (ggml_type) {
+    case 18: {
+        dim3 grid(iq_gemv_grid(N), P);
+        gemv_iq3xxs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    case 21: {
+        dim3 grid(iq_gemv_grid(N), P);
+        gemv_iq3s_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    case 23: {
+        dim3 grid(iq_gemv_grid(N), P);
+        gemv_iq4xs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    case 12: {
+        dim3 grid((N + 3) / 4, P);
+        gemv_q4k_kernel<<<grid, 128>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    default:
+        return 0;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// out[t, c] = sum over j < kk of wts[t * kk + j] * src[t * kk + j, c].
+__global__ void moe_pairs_combine_kernel(float* out, const float* src, const float* wts, int T, int kk, int d) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)T * d) return;
+    const int t = i / d, c = i % d;
+    float acc = 0.0f;
+    for (int j = 0; j < kk; ++j) acc += wts[t * kk + j] * src[(long)(t * kk + j) * d + c];
+    out[i] = acc;
+}
+
+int moe_pairs_combine(float* out, const float* src, const float* wts, int T, int kk, int d) {
+    const long n = (long)T * d;
+    if (n <= 0) return 1;
+    moe_pairs_combine_kernel<<<(unsigned)((n + 255) / 256), 256>>>(out, src, wts, T, kk, d);
     return cudaGetLastError() == cudaSuccess;
 }
 

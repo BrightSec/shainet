@@ -56,6 +56,8 @@ module SHAInet
       # The last (kernel - 1) * dilation rows of the conv input, oldest first.
       property hist : Array(Float32)
       property saved_hist : Array(Float32)? = nil
+      # During a verify pass: [history ; the pass's conv inputs], so commit can keep any prefix.
+      property verify_padded : Array(Float32)? = nil
 
       def initialize(@key, @value, @norm_key, @norm_query, @norm_conv, @conv, @kernel, @dilation,
                      @table, @table_type, @table_row_bytes, @head_dim, @heads_per_ngram, @ngram, @eos,
@@ -297,6 +299,20 @@ module SHAInet
     # Every token the stack has seen in this sequence, for the PLE n-gram window.
     getter history : Array(Int32) = [] of Int32
     @saved_history : Int32? = nil
+    # Position a pending verify pass started at (see commit_verify!).
+    @verify_start : Int32? = nil
+
+    # Keep the wide residual of the last pass in `last_wide` ([T, hc * d], host): the MTP head reads it.
+    property? keep_wide : Bool = false
+    getter last_wide : SimpleMatrix? = nil
+
+    # The MTP (NextN) block, when loaded: one attention layer read through eh_proj, then its own head
+    # mixer (llama.cpp qwen4exp graph_mtp).
+    property mtp_layer : Layer? = nil
+    property mtp_head : HC? = nil
+    property mtp_eh : QuantizedWeight? = nil
+    property mtp_enorm : Array(Float32)? = nil
+    property mtp_hnorm : Array(Float32)? = nil
 
     def initialize(@d : Int32, @hc : Int32, @eps : Float32, @layers : Array(Layer), @head : HC)
       super(@d, SHAInet.none)
@@ -399,6 +415,90 @@ module SHAInet
       @saved_history = nil
     end
 
+    # Keep the first `keep` rows of the pending verify pass (GatedDeltaNetBlock.verify): the token
+    # window, the PLE conv history, the QSA keys and the GDN states advance by `keep`; the attention
+    # KV caches are truncated by the Network.
+    def commit_verify!(keep : Int32) : Nil
+      start = @verify_start
+      return unless start
+      @verify_start = nil
+      w = @hc * @d
+      @history = @history[0, start + keep]
+      @layers.each do |l|
+        if (p = l.ple) && (pad = p.verify_padded)
+          rows = (p.kernel - 1) * p.dilation
+          p.hist.to_unsafe.copy_from(pad.to_unsafe + keep * w, rows * w)
+          p.verify_padded = nil
+        end
+        l.qsa.try(&.truncate!(start + keep))
+      end
+      gdn_blocks.each(&.commit_verify!(keep))
+    end
+
+    def mtp? : Bool
+      !@mtp_layer.nil?
+    end
+
+    def mtp_block : LlamaBlock
+      @mtp_layer.not_nil!.mixer.as(LlamaBlock)
+    end
+
+    def mtp_truncate!(positions : Int32)
+      mtp_block.truncate_cache!(positions)
+      @mtp_layer.not_nil!.qsa.try(&.truncate!(positions))
+    end
+
+    def mtp_clear!
+      mtp_block.clear_cache!
+      @mtp_layer.not_nil!.qsa.try(&.clear!)
+    end
+
+    # One MTP step over T rows: `emb` the embeddings of the tokens, `h` the wide residual [T, hc * d]
+    # that predicted them. Returns {head-mixed rows [T, d] for the LM head, the block's wide residual
+    # [T, hc * d], which is the h of a chained next step}. Appends to the block's KV cache.
+    def mtp_forward(emb : SimpleMatrix, h : SimpleMatrix) : {SimpleMatrix, SimpleMatrix}
+      l = @mtp_layer.not_nil!
+      t = emb.rows
+      w = @hc * @d
+      hn = stream_norm(h.data, t, @mtp_hnorm.not_nil!)
+      en = SimpleMatrix.new(t, @d)
+      g = @mtp_enorm.not_nil!
+      t.times do |r|
+        ss = 0.0_f64
+        @d.times { |i| v = emb.data[r * @d + i]; ss += v.to_f64 * v }
+        inv = (1.0 / Math.sqrt(ss / @d + @eps)).to_f32
+        @d.times { |i| en.data[r * @d + i] = emb.data[r * @d + i] * inv * g[i] }
+      end
+      # Per stream [enorm(e) | hnorm(h)_s], llama.cpp's ggml_concat along dim 0.
+      cat = Array(Float32).new(t * @hc * 2 * @d, 0.0_f32)
+      t.times do |r|
+        @hc.times do |s|
+          row = (r * @hc + s) * 2 * @d
+          (cat.to_unsafe + row).copy_from(en.data.to_unsafe + r * @d, @d)
+          (cat.to_unsafe + row + @d).copy_from(hn.data.to_unsafe + r * w + s * @d, @d)
+        end
+      end
+      cd = dbuf(:mtp_cat, t * @hc, 2 * @d)
+      upload(cd, cat.to_unsafe)
+      # [T * hc, d] is [T, hc * d] in memory.
+      res = dbuf(:mtp_res, t * @hc, @d)
+      @mtp_eh.not_nil!.gemv_into(cd, res)
+      wide = dbuf(:mtp_wide, t, w)
+      CUDA.memcpy(wide.device_ptr.not_nil!.as(Pointer(Void)), res.device_ptr.not_nil!.as(Pointer(Void)),
+        (t * w).to_u64 * 4, CUDA::MemcpyKind::DeviceToDevice)
+      wide.mark_device_dirty!
+
+      mixed, wts = hc_mix_device(l.attn_hc, wide, t)
+      blk = mixer_device(l, mixed)
+      combine_device(wide, blk, wts, t)
+      mixed, wts = hc_mix_device(l.ffn_hc, wide, t)
+      blk = moe_device(l, mixed)
+      combine_device(wide, blk, wts, t)
+      next_h = to_host(wide)
+      mixed, _ = hc_mix_device(@mtp_head.not_nil!, wide, t)
+      {to_host(mixed), next_h}
+    end
+
     def forward(x : SimpleMatrix) : SimpleMatrix
       raise "Qwen4Stack needs the token ids: call forward_tokens"
     end
@@ -466,6 +566,7 @@ module SHAInet
       w = @hc * @d
       start = @history.size
       @history.concat(tokens)
+      @verify_start = start if GatedDeltaNetBlock.verify?
 
       res = dbuf(:res, t, w)
       host = Array(Float32).new(t * w, 0.0_f32)
@@ -496,6 +597,7 @@ module SHAInet
         dev_tap("l_last-#{il}", res)
       end
 
+      @last_wide = to_host(res) if @keep_wide
       mixed, _ = hc_mix_device(@head, res, t)
       out_rows = to_host(mixed)
       tap("result_norm", out_rows.data)
@@ -606,7 +708,9 @@ module SHAInet
     private def moe_device(l : Layer, x : CudaMatrix) : CudaMatrix
       t = x.rows
       moe_out = Profile.measure("qwen4.moe_routed") do
-        if t == 1 && l.moe.device_row_capable?
+        if pairs = l.moe.forward_device_pairs(x)
+          pairs
+        elsif t == 1 && l.moe.device_row_capable?
           l.moe.forward_device_row(x)
         else
           l.moe.forward_device_batch(x) || begin
@@ -666,6 +770,11 @@ module SHAInet
         tap("l_last-#{il}", res)
       end
 
+      if @keep_wide
+        wide = SimpleMatrix.new(t, w)
+        wide.data.to_unsafe.copy_from(res.to_unsafe, t * w)
+        @last_wide = wide
+      end
       mixed, _ = hc_mix(@head, res, t)
       tap("result_norm", mixed.data)
       mixed
@@ -831,7 +940,111 @@ module SHAInet
           rp[r * w + c] += gated[r * w + c] + conv
         end
       end
-      p.hist.to_unsafe.copy_from(padded.to_unsafe + t * w, hist_rows * w)
+      if GatedDeltaNetBlock.verify?
+        p.verify_padded = padded
+      else
+        p.hist.to_unsafe.copy_from(padded.to_unsafe + t * w, hist_rows * w)
+      end
+    end
+  end
+
+  # Qwen4's MTP draft head, with MTPHead's interface for Network's speculative decoding. Its hidden
+  # state is the trunk's wide residual (hc streams), and a chained step reads the block's own wide
+  # residual rather than its head-mixed output. Token x_p at position p pairs with the residual at
+  # p - 1, as for Qwen3.5 (MTPHead#catch_up).
+  class Qwen4MTP
+    CATCH_UP_ROWS = 256
+
+    getter stack : Qwen4Stack
+    getter pending_h : SimpleMatrix
+
+    def initialize(@stack : Qwen4Stack)
+      @pending_h = SimpleMatrix.new(1, @stack.hc * @stack.d)
+    end
+
+    def width : Int32
+      @stack.hc * @stack.d
+    end
+
+    def cached_length : Int32
+      @stack.mtp_block.cached_length
+    end
+
+    def clear_cache!
+      @stack.mtp_clear!
+      @pending_h = SimpleMatrix.new(1, width)
+    end
+
+    def truncate!(positions : Int32, pending : SimpleMatrix)
+      @stack.mtp_truncate!(positions)
+      @pending_h = pending
+    end
+
+    def pending_h=(h : SimpleMatrix)
+      @pending_h = h
+    end
+
+    def catch_up(tokens : Array(Int32), hidden : SimpleMatrix, embed : EmbeddingLayer) : Nil
+      n = tokens.size
+      return if n == 0
+      raise ArgumentError.new("catch_up: #{n} tokens but #{hidden.rows} hidden rows") unless hidden.rows == n
+      w = width
+      h = SimpleMatrix.new(n, w)
+      h.data.to_unsafe.copy_from(@pending_h.data.to_unsafe, w)
+      (h.data.to_unsafe + w).copy_from(hidden.data.to_unsafe, (n - 1).to_i64 * w) if n > 1
+      # In slices of CATCH_UP_ROWS, so a prefill slice does not size the head's buffers (its input is
+      # [rows * hc, 2d]) and the VRAM it needs stays small and fixed.
+      Profile.measure("mtp.catch_up") do
+        emb = embed.embed_cpu(tokens)
+        off = 0
+        while off < n
+          m = Math.min(CATCH_UP_ROWS, n - off)
+          e = SimpleMatrix.new(m, @stack.d)
+          e.data.to_unsafe.copy_from(emb.data.to_unsafe + off.to_i64 * @stack.d, m.to_i64 * @stack.d)
+          part = SimpleMatrix.new(m, w)
+          part.data.to_unsafe.copy_from(h.data.to_unsafe + off.to_i64 * w, m.to_i64 * w)
+          @stack.mtp_forward(e, part)
+          off += m
+        end
+      end
+      last = SimpleMatrix.new(1, w)
+      last.data.to_unsafe.copy_from(hidden.data.to_unsafe + (n - 1).to_i64 * w, w)
+      @pending_h = last
+    end
+
+    # {rows for the LM head, h of the next chained step}.
+    def draft_step(tokens : Array(Int32), h : SimpleMatrix, embed : EmbeddingLayer) : {SimpleMatrix, SimpleMatrix}
+      Profile.measure("mtp.draft") { @stack.mtp_forward(embed.embed_cpu(tokens), h) }
+    end
+
+    class Snapshot
+      getter kv : LlamaBlock::KVSnapshot
+      getter pending_h : SimpleMatrix
+      getter qsa : {Array(Float32), Int32, Array(Float32)}?
+
+      def initialize(@kv, @pending_h, @qsa)
+      end
+
+      def bytes : Int64
+        @kv.bytes + @pending_h.data.size.to_i64 * 4 + (@qsa.try { |q| (q[0].size + q[2].size).to_i64 * 4 } || 0_i64)
+      end
+    end
+
+    def snapshot : Snapshot
+      q = @stack.mtp_layer.not_nil!.qsa.try { |x| {x.raw.dup, x.n_pooled, x.pooled_host} }
+      Snapshot.new(@stack.mtp_block.snapshot_kv, @pending_h.clone, q)
+    end
+
+    def can_restore?(snap : Snapshot) : Bool
+      @stack.mtp_block.can_restore_kv?(snap.kv)
+    end
+
+    def restore!(snap : Snapshot) : Nil
+      @stack.mtp_block.restore_kv!(snap.kv)
+      if (q = @stack.mtp_layer.not_nil!.qsa) && (sq = snap.qsa)
+        q.restore!(sq[0], sq[1], sq[2])
+      end
+      @pending_h = snap.pending_h.clone
     end
   end
 end

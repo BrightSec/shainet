@@ -1224,6 +1224,8 @@ end
     net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
     # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
     QwenThinking.qwen4 = !net.qwen4.nil?
+    # Qwen4's head keeps one draft well and later ones poorly; see AgentDemo::QWEN4_SPEC_K.
+    spec_k = 1 if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
     if gguf_mode && spec_k > 0
       mtp_src = ENV["SHAINET_MTP"]? || model_dir
       if File.file?(mtp_src) && (head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, server_context))

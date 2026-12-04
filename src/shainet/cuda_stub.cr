@@ -291,7 +291,11 @@ module SHAInet
       false
     end
 
-    {% for name in %w[qwen4_hc_norm qwen4_hc_lo qwen4_hc_mixed qwen4_hc_combine qwen4_shared_gate_add qwen4_qsa_scores kv_gather_rows] %}
+    def moe_pairs_available? : Bool
+      false
+    end
+
+    {% for name in %w[qwen4_hc_norm qwen4_hc_lo qwen4_hc_mixed qwen4_hc_combine qwen4_shared_gate_add qwen4_qsa_scores kv_gather_rows moe_gemv_pairs moe_pairs_combine] %}
       def {{ name.id }}(*args) : Bool
         false
       end

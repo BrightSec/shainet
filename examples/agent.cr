@@ -1167,6 +1167,14 @@ module AgentDemo
     @@spec_k
   end
 
+  def self.spec_k=(k : Int32)
+    @@spec_k = k
+  end
+
+  # Qwen4's MTP head drafts one token well (about 73% kept) and later ones poorly (38%, then 12%),
+  # and its verify pass routes to new experts per extra row, so one draft per step is the fastest.
+  QWEN4_SPEC_K = 1
+
   # An MTP sidecar for `model` (a GGUF without its own MTP block): a `mtp-*.gguf` under ~/models
   # whose architecture, width and depth match the model's, e.g. unsloth's
   # MTP/mtp-Qwen3.8-27B-Q4_0.gguf saved to ~/models/<any>/. Nil when there is none.
@@ -2721,6 +2729,7 @@ end
   net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
   # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
   QwenThinking.qwen4 = !net.qwen4.nil?
+  AgentDemo.spec_k = AgentDemo::QWEN4_SPEC_K if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
   net.use_kv_cache = true
   if gguf_mode
     STDERR.print "Extracting tokenizer from GGUF... ".colorize(:dark_gray)

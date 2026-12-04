@@ -2468,6 +2468,36 @@ module SHAInet
         @@qwen4_qsa && @@kv_gather)
     end
 
+    alias MoePairsProc = Proc(Int32, Pointer(Float32), Pointer(Int32), Pointer(Pointer(UInt8)), Pointer(Float32), Int32, Int32, Int32, Int32)
+    alias MoeCombineProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+    @@moe_pairs_checked = false
+    @@moe_pairs : MoePairsProc?
+    @@moe_combine : MoeCombineProc?
+
+    # False when the loaded .so predates moe_gemv_pairs / moe_pairs_combine.
+    def moe_pairs_available? : Bool
+      return false unless fully_available?
+      unless @@moe_pairs_checked
+        @@moe_pairs_checked = true
+        @@moe_pairs = load_kernel_proc("moe_gemv_pairs", MoePairsProc)
+        @@moe_combine = load_kernel_proc("moe_pairs_combine", MoeCombineProc)
+      end
+      !!(@@moe_pairs && @@moe_combine)
+    end
+
+    # y[p] = x[xmap[p]] * W_p for P (token, expert) pairs, W_p at wmap[p] (one GGUF type, [K -> N]).
+    # False for a type without a pair kernel.
+    def moe_gemv_pairs(ggml_type : Int32, x : Pointer(Float32), xmap : Pointer(Int32), wmap : Pointer(Pointer(UInt8)),
+                       y : Pointer(Float32), pairs : Int32, n : Int32, k : Int32) : Bool
+      (fn = @@moe_pairs) ? fn.call(ggml_type, x, xmap, wmap, y, pairs, n, k) != 0 : false
+    end
+
+    # out[t] = sum over j < kk of wts[t * kk + j] * src[t * kk + j], rows of d.
+    def moe_pairs_combine(dst : Pointer(Float32), src : Pointer(Float32), wts : Pointer(Float32),
+                          t : Int32, kk : Int32, d : Int32) : Bool
+      (fn = @@moe_combine) ? fn.call(dst, src, wts, t, kk, d) != 0 : false
+    end
+
     # QSA block scores: out[j] = scale * sum over heads of relu(q[h] . pk[j]).
     def qwen4_qsa_scores(pk : Pointer(Float32), q : Pointer(Float32), dst : Pointer(Float32),
                          n_pool : Int32, heads : Int32, dim : Int32, scale : Float32) : Bool

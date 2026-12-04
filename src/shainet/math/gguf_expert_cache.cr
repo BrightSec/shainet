@@ -111,7 +111,14 @@ module SHAInet
     getter rows : Int32
     getter cols : Int32
 
+    getter cache : GGUFExpertCache
+
     def initialize(@cache : GGUFExpertCache, @expert : Int32, @part : Int32, @rows : Int32, @cols : Int32)
+    end
+
+    # The device view now, loading the expert into the cache on a miss.
+    def resolve : GGUFMatrix
+      @cache.view(@expert, @part)
     end
 
     def device_bytes : UInt64

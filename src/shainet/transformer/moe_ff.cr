@@ -248,6 +248,125 @@ module SHAInet
       !!(first && first.device_resident_capable?)
     end
 
+    @@pairs : Bool = ENV.fetch("SHAINET_MOE_PAIRS", "1") != "0"
+    PAIR_TYPES = {GGUF::GGMLType::IQ3_XXS, GGUF::GGMLType::IQ3_S, GGUF::GGMLType::IQ4_XS, GGUF::GGMLType::Q4_K}
+    @pair_meta = Pointer(UInt8).null
+    @pair_meta_bytes = 0_u64
+    @pair_bufs = {} of Symbol => CudaMatrix
+
+    private def pair_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
+      if m = @pair_bufs[role]?
+        return m if m.rows == rows && m.cols == cols
+        m.free!
+      end
+      @pair_bufs[role] = CudaMatrix.new(rows, cols)
+    end
+
+    # The expert weight as a device GGUFMatrix (loading a cached expert on a miss), or nil when the
+    # weight is not one the pair kernels read.
+    private def pair_weight(w : SimpleMatrix | CudaMatrix | QuantizedWeight) : GGUFMatrix?
+      case w
+      when GGUFMatrix       then w
+      when GGUFCachedMatrix then w.resolve
+      end
+    end
+
+    # A few tokens (1-8) through the routed experts in five launches whatever the routing: gate and
+    # up over every (token, expert) pair at once, the SwiGLU, down, and the weighted sum per token.
+    # The per-expert paths launch three GEMVs per pair, and at 8 experts per token across 40 layers
+    # the launches, not the weight reads, set the time. Nil when it does not apply (types without a
+    # pair kernel, a cache too small to hold the whole routing at once); the caller falls back.
+    def forward_device_pairs(x : CudaMatrix) : CudaMatrix?
+      t = x.rows
+      return unless @@pairs && t <= GGUFMatrix::MULTIROW_MAX_ROWS
+      return unless CUDA.moe_pairs_available? && @router.is_a?(CudaMatrix)
+      logits = Profile.measure("ffn.router") { device_router_logits(x) }
+      kk = @top_k
+      np = t * kk
+      gating = Profile.measure("ffn.topk") { Array.new(t) { |r| top_k_gating(logits, r) } }
+      distinct = gating.flat_map(&.map(&.[0])).uniq!.size
+      ws = Array(GGUFMatrix).new(3 * np)
+      Profile.measure("ffn.pair_resolve") do
+        3.times do |part|
+          gating.each do |sel|
+            sel.each do |(e, _)|
+              ex = @experts[e]
+              w = part == 0 ? ex.gate_proj : (part == 1 ? ex.up_proj : ex.down_proj)
+              if w.is_a?(GGUFCachedMatrix) && w.cache.n_slots < distinct
+                return
+              end
+              g = pair_weight(w) || return
+              ws << g
+            end
+          end
+        end
+      end
+      # One pass over the experts loads every miss before any pointer is taken; a second pass reads
+      # the (now resident, and most recently used) views, so no slot taken here can be evicted.
+      ws.clear
+      3.times do |part|
+        gating.each do |sel|
+          sel.each do |(e, _)|
+            ex = @experts[e]
+            ws << pair_weight(part == 0 ? ex.gate_proj : (part == 1 ? ex.up_proj : ex.down_proj)).not_nil!
+          end
+        end
+      end
+      types = {ws[0].ggml_type, ws[np].ggml_type, ws[2 * np].ggml_type}
+      return unless {types[0], types[1], types[2]}.all? { |ty| PAIR_TYPES.includes?(ty) }
+      return unless (0...np).all? { |i| ws[i].ggml_type == types[0] && ws[np + i].ggml_type == types[1] && ws[2 * np + i].ggml_type == types[2] }
+      ff = ws[0].cols
+
+      # One upload: xmap[P] | identity[P] | weights[P] (4 bytes each), then 3 * P pointers.
+      ints = 3 * np * 4
+      ptr_off = (ints + 7) & ~7
+      bytes = (ptr_off + 3 * np * 8).to_u64
+      host = Bytes.new(bytes)
+      hp = host.to_unsafe
+      i = 0
+      gating.each_with_index do |sel, r|
+        sel.each do |(_, wgt)|
+          (hp + i * 4).as(Pointer(Int32)).value = r
+          (hp + (np + i) * 4).as(Pointer(Int32)).value = i
+          (hp + (2 * np + i) * 4).as(Pointer(Float32)).value = wgt.to_f32
+          i += 1
+        end
+      end
+      (3 * np).times { |j| (hp + ptr_off + j * 8).as(Pointer(Pointer(UInt8))).value = ws[j].dev_ptr }
+      if bytes > @pair_meta_bytes
+        CUDA.free(@pair_meta.as(Pointer(Void))) unless @pair_meta.null?
+        pm = Pointer(Void).null
+        CUDA.malloc(pointerof(pm), bytes)
+        @pair_meta = pm.as(Pointer(UInt8))
+        @pair_meta_bytes = bytes
+      end
+      CUDA.memcpy(@pair_meta.as(Pointer(Void)), hp.as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice)
+      xmap = @pair_meta.as(Pointer(Int32))
+      ident = xmap + np
+      wts = (@pair_meta + 2 * np * 4).as(Pointer(Float32))
+      wmap = (@pair_meta + ptr_off).as(Pointer(Pointer(UInt8)))
+
+      x.sync_to_device!("moe_pairs_in") unless x.device_dirty?
+      g = pair_buf(:g, np, ff)
+      u = pair_buf(:u, np, ff)
+      h = pair_buf(:h, np, ff)
+      dn = pair_buf(:d, np, @d_model)
+      res = pair_buf(:out, t, @d_model)
+      ok = Profile.measure("ffn.pair_gemv") do
+        CUDA.moe_gemv_pairs(types[0].value.to_i32, x.device_ptr.not_nil!, xmap, wmap, g.device_ptr.not_nil!, np, ff, @d_model) &&
+          CUDA.moe_gemv_pairs(types[1].value.to_i32, x.device_ptr.not_nil!, xmap, wmap + np, u.device_ptr.not_nil!, np, ff, @d_model) &&
+          begin
+            CUDA.swiglu_forward(h.device_ptr.not_nil!, g.device_ptr.not_nil!, u.device_ptr.not_nil!, np * ff)
+            true
+          end &&
+          CUDA.moe_gemv_pairs(types[2].value.to_i32, h.device_ptr.not_nil!, ident, wmap + 2 * np, dn.device_ptr.not_nil!, np, @d_model, ff) &&
+          CUDA.moe_pairs_combine(res.device_ptr.not_nil!, dn.device_ptr.not_nil!, wts, t, kk, @d_model)
+      end
+      return unless ok
+      res.mark_device_dirty!
+      res
+    end
+
     # Device row in, device row out, with NO readback. This is the variant the block
     # chain uses: the FFN result feeds the block's residual add on the device, so the
     # single readback that forward_device_decode still pays disappears entirely.
