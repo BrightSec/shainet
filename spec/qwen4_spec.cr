@@ -198,6 +198,7 @@ end
 
 describe "CPU reference dequant" do
   it "reads Q8_0 and IQ4_NL blocks" do
+    pending! "no CPU kernels" unless SHAInet::CPUKernels.available?
     q8 = Bytes.new(34)
     q8[0] = 0x00_u8
     q8[1] = 0x3c_u8 # fp16 1.0

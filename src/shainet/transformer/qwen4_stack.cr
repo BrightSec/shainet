@@ -352,7 +352,7 @@ module SHAInet
       return false unless n && n <= @history.size
       gdn_blocks.each(&.restore_saved_state!)
       @history = @history[0, n]
-      @layers.each { |l| l.qsa.try(&.truncate!(n)) }
+      @layers.each(&.qsa.try(&.truncate!(n)))
       @layers.each { |l| l.ple.try { |p| (h = p.saved_hist) && (p.hist = h.dup) } }
       true
     end
@@ -360,7 +360,7 @@ module SHAInet
     def drop_saved_state!
       gdn_blocks.each(&.drop_saved_state!)
       @saved_history = nil
-      @layers.each { |l| l.ple.try(&.saved_hist=(nil)) }
+      @layers.each(&.ple.try(&.saved_hist=(nil)))
     end
 
     # The stack's sequence state outside the attention KV caches (which Network#snapshot_cache copies
@@ -381,7 +381,7 @@ module SHAInet
     end
 
     def snapshot : Snapshot
-      Snapshot.new(gdn_blocks.map(&.snapshot_state), @layers.map { |l| l.ple.try(&.hist.dup) },
+      Snapshot.new(gdn_blocks.map(&.snapshot_state), @layers.map(&.ple.try(&.hist.dup)),
         @layers.map { |l| l.qsa.try { |q| {q.raw.dup, q.n_pooled, q.pooled_host} } }, @history.dup)
     end
 
