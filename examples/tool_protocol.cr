@@ -48,6 +48,49 @@ module ToolProtocol
     end
   end
 
+  # Qwen4's tool block, exactly as its chat template renders it: one JSON object per function inside
+  # <tools>, serialized the way the template's tojson does (", " and ": " separators, keys in order).
+  def self.render_tools_qwen4(tools : Array(FunctionDef)) : String
+    String.build do |s|
+      s << "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+      s << "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+      tools.each do |t|
+        s << %({"type": "function", "function": {"name": ) << t.name.to_json
+        s << %(, "description": ) << t.description.to_json
+        if params = t.parameters
+          s << %(, "parameters": )
+          py_json(params, s)
+        end
+        s << "}}\n"
+      end
+      s << "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+      s << "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+      s << "</parameter>\n</function>\n</tool_call>"
+    end
+  end
+
+  # JSON with Python json.dumps' default separators, which is what Jinja's tojson writes.
+  def self.py_json(v : JSON::Any, io : IO) : Nil
+    if h = v.as_h?
+      io << '{'
+      h.each_with_index do |(k, x), i|
+        io << ", " if i > 0
+        io << k.to_json << ": "
+        py_json(x, io)
+      end
+      io << '}'
+    elsif a = v.as_a?
+      io << '['
+      a.each_with_index do |x, i|
+        io << ", " if i > 0
+        py_json(x, io)
+      end
+      io << ']'
+    else
+      io << v.to_json
+    end
+  end
+
   # Walk a JSON Schema's properties. Tolerates a missing or malformed schema by yielding nothing, since
   # a client is free to declare a function that takes no arguments.
   private def self.each_param(t : FunctionDef, &)

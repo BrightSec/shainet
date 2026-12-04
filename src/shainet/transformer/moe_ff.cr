@@ -62,18 +62,24 @@ module SHAInet
     # selected weights so they sum to 1 — matching the Qwen3-MoE router.
     private def top_k_gating(logits : SimpleMatrix, t : Int32) : Array(Tuple(Int32, Float64))
       ne = @num_experts
+      row = logits.data.to_unsafe + t * logits.cols
       maxl = -Float64::INFINITY
-      ne.times { |e| v = logits[t, e].to_f64; maxl = v if v > maxl }
+      ne.times { |e| v = row[e].to_f64; maxl = v if v > maxl }
       sum = 0.0
-      probs = Array(Float64).new(ne) do |e|
-        p = Math.exp(logits[t, e].to_f64 - maxl)
-        sum += p
-        p
-      end
-      probs.map! { |p| p / sum }
+      ne.times { |e| sum += Math.exp(row[e].to_f64 - maxl) }
 
-      idxs = (0...ne).to_a.sort_by! { |e| -probs[e] }[0, @top_k]
-      sel = idxs.map { |e| {e, probs[e]} }
+      # Softmax is monotonic, so the top k by probability are the top k logits: select them with k
+      # passes over the row instead of sorting all experts (a sort per token per layer was 18 us, over a
+      # second of a 1500-token prefill on a 40-layer model). Ties go to the lower index.
+      taken = StaticArray(Bool, 1024).new(false)
+      raise ArgumentError.new("top_k_gating supports up to 1024 experts") if ne > 1024
+      sel = Array(Tuple(Int32, Float64)).new(@top_k)
+      @top_k.times do
+        best = -1
+        ne.times { |e| best = e if !taken[e] && (best < 0 || row[e] > row[best]) }
+        taken[best] = true
+        sel << {best, Math.exp(row[best].to_f64 - maxl) / sum}
+      end
       if norm_topk_prob?
         wsum = sel.sum { |pair| pair[1] }
         wsum = 1.0 if wsum == 0.0
@@ -513,13 +519,22 @@ module SHAInet
     # call, which on a 48-layer model is churn in the same VRAM the expert cache is
     # sized against.
     private def device_router_logits(m : CudaMatrix) : SimpleMatrix
-      prod = m * @router.as(CudaMatrix)
-      begin
-        prod.to_simple
-      ensure
-        prod.free!
+      r = @router.as(CudaMatrix)
+      # One product buffer per layer, reallocated only when the row count changes: decode reuses it
+      # every token instead of a cudaMalloc/cudaFree pair per layer per token.
+      prod = @router_out
+      unless prod && prod.rows == m.rows
+        prod.try(&.free!)
+        prod = @router_out = CudaMatrix.new(m.rows, r.cols)
       end
+      prod.gemm!(m, r)
+      prod.sync_from_device!("moe_router")
+      res = SimpleMatrix.new(m.rows, r.cols)
+      res.data.to_unsafe.copy_from(prod.raw_data.to_unsafe, m.rows * r.cols)
+      res
     end
+
+    @router_out : CudaMatrix? = nil
 
     # Shared, shape-keyed workspaces. The number of distinct shapes MUST be bounded:
     # keying by an exact per-call size is what leaked. Expert routing hands out slice

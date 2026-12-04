@@ -214,6 +214,10 @@ module OpenAIServer
       end
     end
 
+    private def markup(text : String) : Array(Int32)
+      QwenThinking.qwen4? ? @tok.encode_template(text) : @tok.encode(text)
+    end
+
     private def sp(name : String) : Int32?
       @tok.vocab[name]?
     end
@@ -243,21 +247,34 @@ module OpenAIServer
                                 forced_tool : String?,
                                 mode : QwenThinking::Mode) : Array(Tuple(String, String, String))
       result = [] of Tuple(String, String, String)
-      tool_block = tools.empty? ? "" : ToolProtocol.render_tools(tools)
+      tool_block = if tools.empty?
+                     ""
+                   elsif QwenThinking.qwen4?
+                     ToolProtocol.render_tools_qwen4(tools)
+                   else
+                     ToolProtocol.render_tools(tools)
+                   end
       tool_block += ToolProtocol.render_forced_choice(forced_tool) if forced_tool && !tools.empty?
 
-      # One system message: effort line, tool declarations, then the client's own system text.
+      # One system message: effort line, tool declarations, then the client's own system text. Qwen4's
+      # template keeps the client's system messages as their own turns, in place, after its own.
       client_system = messages.select { |m| m.role == "system" }.map { |m| m.content || "" }
-      system = [tool_block, client_system.join("\n\n")].reject(&.empty?).join("\n\n")
-      system = QwenThinking.with_instruction(system, mode)
-      result << {"system", "", system} unless system.empty?
+      own = QwenThinking.qwen4? ? [tool_block] : [tool_block, client_system.join("\n\n")]
+      system = QwenThinking.with_instruction(own.reject(&.empty?).join("\n\n"), mode)
+      unless system.empty?
+        # Qwen4: this message is the template's own text, so its <tool_call> markup is encoded as the
+        # control token (the head is encoded as markup, the body as plain text).
+        result << (QwenThinking.qwen4? ? {"system", system, ""} : {"system", "", system})
+      end
 
       messages.each do |m|
         case m.role
         when "system"
+          result << {"system", "", m.content || ""} if QwenThinking.qwen4?
           next
         when "tool"
-          result << {"user", "", "<tool_response>\n#{m.content || ""}\n</tool_response>"}
+          role, content = QwenThinking.tool_turn(m.content || "")
+          result << {role, "", content}
         when "assistant"
           body = m.content || ""
           if calls = m.tool_calls
@@ -266,8 +283,10 @@ module OpenAIServer
               body += render_call_xml(c)
             end
           end
-          if mode.enabled
-            result << {"assistant", "<think>\n", "#{m.reasoning_text}\n</think>\n\n#{body}"}
+          if mode.enabled || QwenThinking.qwen4?
+            # Qwen4 renders the (possibly empty) thought on every past turn, thinking on or off.
+            head, rest = QwenThinking.assistant_body(m.reasoning_text, body)
+            result << {"assistant", head, rest}
           else
             result << {"assistant", "", body}
           end
@@ -316,8 +335,10 @@ module OpenAIServer
           ids << im_start
           ids.concat(@tok.encode(role))
           ids.concat(@nl)
-          ids.concat(@tok.encode(head)) unless head.empty?
-          ids.concat(@tok.encode(content))
+          # Qwen4's <think> and <tool_call> are control tokens: the template's own markup, and the
+          # model's replayed turns, must encode them as such (client content never does).
+          ids.concat(markup(head)) unless head.empty?
+          ids.concat(role == "assistant" ? markup(content) : @tok.encode(content))
           ids << im_end
           ids.concat(@nl)
         end
@@ -325,7 +346,7 @@ module OpenAIServer
         ids.concat(@tok.encode("assistant"))
         ids.concat(@nl)
         # The template's generation prompt: open the thought, or close an empty one to skip it.
-        ids.concat(@tok.encode(mode.enabled ? "<think>\n" : QwenThinking::OFF_PRIMER))
+        ids.concat(markup(QwenThinking.primer(mode)))
       elsif bos && start_hdr && end_hdr && eot
         ids << bos
         rendered.each do |role, head, content|
@@ -376,6 +397,7 @@ module OpenAIServer
                  forced_tool : String? = nil, &block : String ->) : Generation
       @mutex.synchronize do
         prompt_ids = build_prompt(messages, tools, forced_tool, mode)
+        Log.debug { "prompt #{prompt_ids.size} tok: #{@tok.decode(prompt_ids).inspect} #{prompt_ids}" }
         # Refuse a prompt that cannot fit rather than dying on it.
         #
         # The agent controls its own prompt and compacts when it grows; a server is handed whatever a
@@ -426,7 +448,7 @@ module OpenAIServer
         dec = Time.instant
         generated = [] of Int32
         # The generation prompt already opened the thought, so the text starts inside it.
-        text = mode.enabled && @im_start ? "<think>\n" : ""
+        text = mode.enabled && @im_start ? QwenThinking.primer(mode) : ""
         emitted = 0
         finish = "length"
 
@@ -684,7 +706,11 @@ module OpenAIServer
   end
 
   def describe(s : Sampling, mode : QwenThinking::Mode) : String
-    effort = !mode.enabled ? "none" : (mode.instruction == QwenThinking::LOW ? "low" : (mode.instruction ? "xhigh" : "medium"))
+    effort = if QwenThinking.qwen4?
+               QwenThinking.qwen4_effort(mode)
+             else
+               !mode.enabled ? "none" : (mode.instruction == QwenThinking::LOW ? "low" : (mode.instruction ? "xhigh" : "medium"))
+             end
     "temp=#{s.temperature.round(2)} top_p=#{s.top_p} top_k=#{s.top_k}" \
     "#{s.presence != 0 ? " presence=#{s.presence}" : ""}#{s.frequency != 0 ? " frequency=#{s.frequency}" : ""} " \
     "effort=#{effort}"
@@ -1196,6 +1222,8 @@ end
     end
 
     net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
+    # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
+    QwenThinking.qwen4 = !net.qwen4.nil?
     if gguf_mode && spec_k > 0
       mtp_src = ENV["SHAINET_MTP"]? || model_dir
       if File.file?(mtp_src) && (head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, server_context))

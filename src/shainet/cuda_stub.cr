@@ -287,6 +287,16 @@ module SHAInet
       false
     end
 
+    def qwen4_kernels_available? : Bool
+      false
+    end
+
+    {% for name in %w[qwen4_hc_norm qwen4_hc_lo qwen4_hc_mixed qwen4_hc_combine qwen4_shared_gate_add qwen4_qsa_scores kv_gather_rows] %}
+      def {{ name.id }}(*args) : Bool
+        false
+      end
+    {% end %}
+
     def gated_delta_rule(*args)
       raise "CUDA disabled"
     end

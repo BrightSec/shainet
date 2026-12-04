@@ -654,6 +654,33 @@ static void dequant_iq4xs_row_f32(const uint8_t *w, float *out, int K) {
     }
 }
 
+// IQ4_NL: 18-byte block of 32 values, an fp16 scale and 16 bytes of 4-bit table indices laid out
+// like one IQ4_XS sub-block (low nibbles 0..15, high nibbles 16..31).
+static void dequant_iq4nl_row_f32(const uint8_t *w, float *out, int K) {
+    const int nb = K / 32;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t *blk = w + (long long)i * 18;
+        const float d = f16_to_f32(*(const uint16_t *)blk);
+        const uint8_t *qs = blk + 2;
+        float *y = out + (long long)i * 32;
+        for (int j = 0; j < 16; ++j) {
+            y[j + 0]  = d * (float)kvalues_iq4nl_ref[qs[j] & 0xf];
+            y[j + 16] = d * (float)kvalues_iq4nl_ref[qs[j] >> 4];
+        }
+    }
+}
+
+// Q8_0: 34-byte block of 32 values, an fp16 scale and 32 int8.
+static void dequant_q8_0_row_f32(const uint8_t *w, float *out, int K) {
+    const int nb = K / 32;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t *blk = w + (long long)i * 34;
+        const float d = f16_to_f32(*(const uint16_t *)blk);
+        const int8_t *qs = (const int8_t *)(blk + 2);
+        for (int j = 0; j < 32; ++j) out[i * 32 + j] = d * (float)qs[j];
+    }
+}
+
 // IQ3_XXS: 98-byte block. d, then qs[64] grid indices followed by scales_and_signs[32] read as
 // eight uint32. Each uint32 carries a 4-bit scale in its top bits and four 7-bit sign selectors.
 static void dequant_iq3xxs_row_f32(const uint8_t *w, float *out, int K) {
@@ -916,6 +943,8 @@ static void dequant_iq1s_row_f32(const uint8_t *w, float *out, int K) {
  * Crystal side; kept here so the parallel GEMV below does not need the caller to pass it. */
 static int block_shape(int t, int *bs, int *vals) {
     switch (t) {
+    case  8: *bs =  34; *vals =  32; return 1; /* Q8_0     */
+    case 20: *bs =  18; *vals =  32; return 1; /* IQ4_NL   */
     case 10: *bs =  84; *vals = 256; return 1; /* Q2_K     */
     case 12: *bs = 144; *vals = 256; return 1; /* Q4_K     */
     case 13: *bs = 176; *vals = 256; return 1; /* Q5_K     */
@@ -982,6 +1011,8 @@ int gemv_any_host(int ggml_type, const uint8_t *w, const float *x, float *y,
 
 int dequant_any_row(int t, const uint8_t *w, float *out, int K) {
     switch (t) {
+    case  8: dequant_q8_0_row_f32(w, out, K); return 1;   // Q8_0
+    case 20: dequant_iq4nl_row_f32(w, out, K); return 1;  // IQ4_NL
     case 10: dequant_q2k_row_f32(w, out, K); return 1;    // Q2_K
     case 12: dequant_q4k_row_f32(w, out, K); return 1;    // Q4_K
     case 13: dequant_q5k_row_f32(w, out, K); return 1;    // Q5_K

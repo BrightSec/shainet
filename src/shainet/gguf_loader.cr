@@ -64,6 +64,10 @@ module SHAInet
       return if @@mtp_declined
       gf = GGUF::File.open(path)
       arch = gf.meta_string("general.architecture") || raise "GGUF missing general.architecture"
+      if arch == "qwen4exp"
+        Log.info { "gguf: the qwen4exp MTP head is not supported yet; decoding without speculation" }
+        return
+      end
       raise "unsupported GGUF architecture for MTP: #{arch} (expected qwen35)" unless arch == "qwen35"
       n_layers = (gf.meta_u32("#{arch}.block_count") || raise "missing block_count").to_i32
       nextn = (gf.meta_u32("#{arch}.nextn_predict_layers") || 0).to_i32

@@ -35,13 +35,19 @@ module SHAInet
       @@enabled = value
     end
 
+    # SHAINET_PROFILE_SYNC=1 synchronizes the device around every phase, so asynchronous kernel time
+    # is charged to the phase that launched it rather than to whichever later phase first waits.
+    @@sync : Bool = ENV.fetch("SHAINET_PROFILE_SYNC", "0") == "1"
+
     # Time a phase. Returns the block's value either way.
     def self.measure(phase : String, &)
       return yield unless enabled?
+      CUDA.device_synchronize if @@sync
       t0 = Time.monotonic
       begin
         yield
       ensure
+        CUDA.device_synchronize if @@sync
         record(phase, (Time.monotonic - t0).total_nanoseconds.to_i64)
       end
     end

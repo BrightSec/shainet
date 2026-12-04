@@ -59,6 +59,7 @@ module SHAInet
         # Peek at the magic bytes to confirm it's GGUF
         magic = ::File.open(model_dir, "r") { |f| buf = Bytes.new(4); f.read_fully(buf); IO::ByteFormat::LittleEndian.decode(UInt32, buf) }
         if magic == GGUF::MAGIC
+          return load_gguf_qwen4(model_dir) if gguf_qwen4?(model_dir)
           return load_gguf(model_dir)
         end
         raise "#{model_dir} is a file but not a GGUF (magic: #{magic.to_s(16)})"

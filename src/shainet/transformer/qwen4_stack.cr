@@ -1,0 +1,837 @@
+require "./quantized_projection"
+
+module SHAInet
+  # The decoder trunk of Qwen4-35B-A3B (GGUF architecture `qwen4exp`), ported from llama.cpp's
+  # src/models/qwen4exp.cpp.
+  #
+  # What sets it apart from the Qwen3.5 hybrid stack:
+  #
+  #   * Hyper-connections: the residual is `hc` (4) parallel copies of the hidden state instead of
+  #     one, and every block reads a gated mean of them (`hc_mix`) and writes back to each stream
+  #     with its own weight (`hc_combine`). There are no layer norms; the mixers carry the norm, and
+  #     the last one is the output norm.
+  #   * MoE FFN (256 experts, top 8, softmax gating) plus a shared expert with a sigmoid gate.
+  #   * Gated DeltaNet with a SIGMOID output gate (Qwen3.5 uses SiLU).
+  #   * PLE on one layer: an n-gram hash embedding gated into the streams, with a dilated causal conv.
+  #   * QSA on the attention layers: an indexer picks the top 512 blocks of 4 keys. With 2048 or fewer
+  #     tokens every block is kept, so attention here is dense; longer contexts are not supported yet.
+  #
+  # Input is the token embedding rows [T, d] plus the token ids (PLE hashes them); output is the head
+  # mixer's [T, d], which goes straight to the LM head.
+  class Qwen4Stack < MatrixLayer
+    include QuantizedProjection
+
+    # One hyper-connection mixer: grouped RMSNorm over each stream, a low-rank gate, a gated mean.
+    class HC
+      getter norm : Array(Float32)  # [hc * d], already 1 + w
+      getter down : QuantizedWeight # [hc * d] -> lo (+ hc inject rows)
+      getter up : QuantizedWeight   # lo -> [hc * d]
+      getter lo : Int32
+      getter? inject : Bool
+
+      def initialize(@norm, @down, @up, @lo, @inject)
+      end
+    end
+
+    # The PLE n-gram embedding and its gated injection (build_inp_ple / build_ple).
+    class PLE
+      getter key : QuantizedWeight   # emb [n_heads * head_dim] -> [hc * d]
+      getter value : QuantizedWeight # emb -> [d]
+      getter norm_key : Array(Float32)
+      getter norm_query : Array(Float32)
+      getter norm_conv : Array(Float32)
+      getter conv : Array(Float32) # [hc * d, kernel], w[c * kernel + k]
+      getter kernel : Int32
+      getter dilation : Int32
+      getter table : Pointer(UInt8)
+      getter table_type : GGUF::GGMLType
+      getter table_row_bytes : Int64
+      getter head_dim : Int32
+      getter heads_per_ngram : Int32
+      getter ngram : Int32
+      getter eos : Int32
+      getter multipliers : Array(UInt64)
+      getter offsets : Array(UInt64)
+      getter vocab_sizes : Array(UInt64)
+      # The last (kernel - 1) * dilation rows of the conv input, oldest first.
+      property hist : Array(Float32)
+      property saved_hist : Array(Float32)? = nil
+
+      def initialize(@key, @value, @norm_key, @norm_query, @norm_conv, @conv, @kernel, @dilation,
+                     @table, @table_type, @table_row_bytes, @head_dim, @heads_per_ngram, @ngram, @eos,
+                     @multipliers, @offsets, @vocab_sizes, width : Int32)
+        @hist = Array(Float32).new((@kernel - 1) * @dilation * width, 0.0_f32)
+      end
+
+      def n_heads : Int32
+        (@ngram - 1) * @heads_per_ngram
+      end
+
+      def reset!
+        @hist.fill(0.0_f32)
+      end
+    end
+
+    # The QSA indexer of one attention layer (build_qsa_sel). Keys are pooled over blocks of `kpool`
+    # tokens; a token attends to the cells of the `blocks` best-scoring visible blocks plus its own
+    # incomplete block. Until a token sees more than `blocks` complete blocks that is every earlier
+    # cell, so the layer only goes sparse past blocks * kpool + kpool - 1 tokens.
+    class QSA
+      getter q_proj : QuantizedWeight # [d, heads * dim]
+      getter k_proj : QuantizedWeight # [d, dim]
+      getter q_norm : Array(Float32)
+      getter k_norm : Array(Float32)
+      getter heads : Int32
+      getter dim : Int32
+      getter kpool : Int32
+      getter blocks : Int32
+      getter rot : Int32
+      getter theta : Float64
+      getter eps : Float32
+      # Raw (un-normed, un-rotated) indexer keys of every cached position, [positions * dim].
+      getter raw = [] of Float32
+      getter n_pooled = 0
+      @pooled : CudaMatrix? = nil
+      @scores : CudaMatrix? = nil
+      @qdev : CudaMatrix? = nil
+
+      def initialize(@q_proj, @k_proj, @q_norm, @k_norm, @heads, @dim, @kpool, @blocks, @rot, @theta, @eps)
+      end
+
+      def positions : Int32
+        @raw.size // @dim
+      end
+
+      # Whether the token at position p attends to a selection rather than to every earlier cell.
+      def sparse?(p : Int32) : Bool
+        QSA.sparse_at?(p, @kpool, @blocks)
+      end
+
+      # A token at p sees (p + 1) // kpool complete blocks; past `blocks` of them it selects.
+      def self.sparse_at?(p : Int32, kpool : Int32, blocks : Int32) : Bool
+        (p + 1) // kpool > blocks
+      end
+
+      def truncate!(n : Int32)
+        @raw = @raw[0, n * @dim] if n * @dim < @raw.size
+        @n_pooled = Math.min(@n_pooled, n // @kpool)
+      end
+
+      def clear!
+        @raw.clear
+        @n_pooled = 0
+      end
+
+      # The pooled keys in host memory, for a snapshot.
+      def pooled_host : Array(Float32)
+        n = @n_pooled * @dim
+        out_keys = Array(Float32).new(n, 0.0_f32)
+        if (b = @pooled) && n > 0
+          CUDA.memcpy(out_keys.to_unsafe.as(Pointer(Void)), b.device_ptr.not_nil!.as(Pointer(Void)), n.to_u64 * 4,
+            CUDA::MemcpyKind::DeviceToHost)
+        end
+        out_keys
+      end
+
+      def restore!(raw : Array(Float32), n_pooled : Int32, pooled : Array(Float32))
+        @raw = raw.dup
+        @n_pooled = 0
+        return if n_pooled == 0
+        b = pooled_buf(n_pooled)
+        (b.raw_data.to_unsafe).copy_from(pooled.to_unsafe, n_pooled * @dim)
+        CUDA.memcpy(b.device_ptr.not_nil!.as(Pointer(Void)), pooled.to_unsafe.as(Pointer(Void)),
+          n_pooled.to_u64 * @dim * 4, CUDA::MemcpyKind::HostToDevice)
+        @n_pooled = n_pooled
+      end
+
+      # Append the raw keys [T, dim] of the next positions and pool every block they complete: mean,
+      # RMSNorm, then RoPE at the block's first position (the reference pools before norm and rotation).
+      def append!(k_raw : SimpleMatrix)
+        @raw.concat(k_raw.data)
+        done = positions // @kpool
+        return if done <= @n_pooled
+        pooled = pooled_buf(done)
+        row = Array(Float32).new(@dim, 0.0_f32)
+        (@n_pooled...done).each do |j|
+          row.fill(0.0_f32)
+          @kpool.times do |m|
+            base = (j * @kpool + m) * @dim
+            @dim.times { |i| row[i] += @raw[base + i] }
+          end
+          @dim.times { |i| row[i] /= @kpool }
+          norm_rope!(row, 0, @k_norm, j * @kpool)
+          (pooled.raw_data.to_unsafe + j * @dim).copy_from(row.to_unsafe, @dim)
+        end
+        bytes = (done - @n_pooled).to_u64 * @dim * 4
+        CUDA.memcpy((pooled.device_ptr.not_nil! + @n_pooled * @dim).as(Pointer(Void)),
+          (pooled.raw_data.to_unsafe + @n_pooled * @dim).as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice)
+        @n_pooled = done
+      end
+
+      # RMSNorm with `gamma`, then NeoX RoPE over the first `rot` dims, of v[off, dim] in place.
+      def norm_rope!(v : Array(Float32), off : Int32, gamma : Array(Float32), pos : Int32)
+        ss = 0.0_f64
+        @dim.times { |i| ss += v[off + i].to_f64 * v[off + i] }
+        inv = 1.0 / Math.sqrt(ss / @dim + @eps)
+        @dim.times { |i| v[off + i] = (v[off + i] * inv * gamma[i]).to_f32 }
+        half = @rot // 2
+        half.times do |i|
+          ang = pos * (@theta ** (-2.0 * i / @rot))
+          c = Math.cos(ang)
+          s = Math.sin(ang)
+          x0 = v[off + i].to_f64
+          x1 = v[off + i + half].to_f64
+          v[off + i] = (x0 * c - x1 * s).to_f32
+          v[off + i + half] = (x1 * c + x0 * s).to_f32
+        end
+      end
+
+      # The cells the token at `p` attends to, given its indexer query row q [heads * dim] (normed and
+      # rotated here, in place).
+      def select(q : Array(Float32), p : Int32) : Array(Int32)
+        @heads.times { |h| norm_rope!(q, h * @dim, @q_norm, p) }
+        nv = Math.min((p + 1) // @kpool, @n_pooled)
+        qd = (@qdev ||= CudaMatrix.new(1, @heads * @dim))
+        qd.raw_data.to_unsafe.copy_from(q.to_unsafe, @heads * @dim)
+        qd.mark_host_modified!
+        qd.sync_to_device!("qsa_q")
+        sc = @scores
+        unless sc && sc.cols >= nv
+          sc.try(&.free!)
+          sc = @scores = CudaMatrix.new(1, Math.max(nv, 1024) * 2)
+        end
+        CUDA.qwen4_qsa_scores(@pooled.not_nil!.device_ptr.not_nil!, qd.device_ptr.not_nil!, sc.device_ptr.not_nil!,
+          nv, @heads, @dim, (1.0 / Math.sqrt(@dim)).to_f32) || raise "qwen4_qsa_scores failed"
+        scores = Array(Float32).new(nv, 0.0_f32)
+        CUDA.memcpy(scores.to_unsafe.as(Pointer(Void)), sc.device_ptr.not_nil!.as(Pointer(Void)), nv.to_u64 * 4,
+          CUDA::MemcpyKind::DeviceToHost)
+        picked = Qwen4Stack.top_indices(scores, @blocks)
+        cells = Array(Int32).new(picked.size * @kpool + @kpool)
+        picked.each { |j| @kpool.times { |m| cells << j * @kpool + m } }
+        ((p + 1) % @kpool).times { |k| cells << p - k }
+        cells
+      end
+
+      private def pooled_buf(n : Int32) : CudaMatrix
+        b = @pooled
+        return b if b && b.rows >= n
+        grown = CudaMatrix.new(Math.max(n * 2, 1024), @dim)
+        if b
+          CUDA.memcpy(grown.device_ptr.not_nil!.as(Pointer(Void)), b.device_ptr.not_nil!.as(Pointer(Void)),
+            @n_pooled.to_u64 * @dim * 4, CUDA::MemcpyKind::DeviceToDevice)
+          (grown.raw_data.to_unsafe).copy_from(b.raw_data.to_unsafe, @n_pooled * @dim)
+          b.free!
+        end
+        @pooled = grown
+      end
+    end
+
+    # Indices of the k largest values (ties to the lower index), unordered. Quickselect on the value,
+    # then one pass: everything above the k-th value, and enough of the ties at it.
+    def self.top_indices(v : Array(Float32), k : Int32) : Array(Int32)
+      n = v.size
+      return Array(Int32).new(n) { |i| i } if n <= k
+      buf = v.dup
+      lo = 0
+      hi = n - 1
+      target = n - k # buf[target] is the k-th largest once partitioned ascending
+      while lo < hi
+        pivot = buf[(lo + hi) // 2]
+        i = lo
+        j = hi
+        while i <= j
+          while buf[i] < pivot
+            i += 1
+          end
+          while buf[j] > pivot
+            j -= 1
+          end
+          if i <= j
+            buf.swap(i, j)
+            i += 1
+            j -= 1
+          end
+        end
+        if target <= j
+          hi = j
+        elsif target >= i
+          lo = i
+        else
+          break
+        end
+      end
+      kth = buf[target]
+      above = v.count { |x| x > kth }
+      ties = k - above
+      out_idx = Array(Int32).new(k)
+      v.each_with_index do |x, i|
+        if x > kth
+          out_idx << i
+        elsif x == kth && ties > 0
+          out_idx << i
+          ties -= 1
+        end
+      end
+      out_idx
+    end
+
+    class Layer
+      getter attn_hc : HC
+      getter ffn_hc : HC
+      getter mixer : GatedDeltaNetBlock | LlamaBlock
+      getter moe : MoEFF
+      getter shared : SwiGLUFF
+      getter shared_gate : Array(Float32) # [d]
+      property ple : PLE?
+      property qsa : QSA?
+
+      def initialize(@attn_hc, @ffn_hc, @mixer, @moe, @shared, @shared_gate)
+      end
+    end
+
+    getter d : Int32
+    getter hc : Int32
+    getter eps : Float32
+    getter layers : Array(Layer)
+    getter head : HC
+    # Every token the stack has seen in this sequence, for the PLE n-gram window.
+    getter history : Array(Int32) = [] of Int32
+    @saved_history : Int32? = nil
+
+    def initialize(@d : Int32, @hc : Int32, @eps : Float32, @layers : Array(Layer), @head : HC)
+      super(@d, SHAInet.none)
+    end
+
+    # Debug hook: called with (llama.cpp tensor name, values) at the points llama.cpp's eval callback
+    # names, so a run can be compared tensor by tensor against llama-eval-callback dumps.
+    class_property tap : Proc(String, Array(Float32), Nil)? = nil
+
+    private def tap(name : String, values : Array(Float32))
+      Qwen4Stack.tap.try &.call(name, values)
+    end
+
+    def gdn_blocks : Array(GatedDeltaNetBlock)
+      @layers.compact_map { |l| l.mixer.as?(GatedDeltaNetBlock) }
+    end
+
+    def attention_blocks : Array(LlamaBlock)
+      @layers.compact_map { |l| l.mixer.as?(LlamaBlock) }
+    end
+
+    def clear_cache!
+      @history.clear
+      @saved_history = nil
+      @layers.each do |l|
+        case m = l.mixer
+        when GatedDeltaNetBlock then m.clear_cache!
+        when LlamaBlock         then m.clear_cache!
+        end
+        l.qsa.try(&.clear!)
+        if p = l.ple
+          p.reset!
+          p.saved_hist = nil
+        end
+      end
+    end
+
+    # Positions the stack has consumed.
+    def cached_length : Int32
+      @history.size
+    end
+
+    # Save / restore the non-KV state (GDN recurrences, PLE conv history and token window). The
+    # attention KV caches are truncated by the Network like any other LlamaBlock.
+    def save_state!
+      gdn_blocks.each(&.save_state!)
+      @saved_history = @history.size
+      @layers.each { |l| l.ple.try { |p| p.saved_hist = p.hist.dup } }
+    end
+
+    def restore_saved_state! : Bool
+      n = @saved_history
+      return false unless n && n <= @history.size
+      gdn_blocks.each(&.restore_saved_state!)
+      @history = @history[0, n]
+      @layers.each { |l| l.qsa.try(&.truncate!(n)) }
+      @layers.each { |l| l.ple.try { |p| (h = p.saved_hist) && (p.hist = h.dup) } }
+      true
+    end
+
+    def drop_saved_state!
+      gdn_blocks.each(&.drop_saved_state!)
+      @saved_history = nil
+      @layers.each { |l| l.ple.try(&.saved_hist=(nil)) }
+    end
+
+    # The stack's sequence state outside the attention KV caches (which Network#snapshot_cache copies
+    # itself), in host memory.
+    class Snapshot
+      getter gdn : Array(GatedDeltaNetBlock::StateSnapshot)
+      getter ple : Array(Array(Float32)?)
+      getter qsa : Array({Array(Float32), Int32, Array(Float32)}?)
+      getter history : Array(Int32)
+
+      def initialize(@gdn, @ple, @qsa, @history)
+      end
+
+      def bytes : Int64
+        gdn.sum(&.bytes) + ple.sum { |p| (p.try(&.size) || 0).to_i64 * 4 } +
+          qsa.sum { |q| q ? (q[0].size + q[2].size).to_i64 * 4 : 0_i64 } + history.size.to_i64 * 4
+      end
+    end
+
+    def snapshot : Snapshot
+      Snapshot.new(gdn_blocks.map(&.snapshot_state), @layers.map { |l| l.ple.try(&.hist.dup) },
+        @layers.map { |l| l.qsa.try { |q| {q.raw.dup, q.n_pooled, q.pooled_host} } }, @history.dup)
+    end
+
+    def restore!(snap : Snapshot) : Nil
+      gdn_blocks.each_with_index { |g, i| g.restore_state!(snap.gdn[i]) }
+      @layers.each_with_index do |l, i|
+        if (p = l.ple) && (h = snap.ple[i])
+          p.hist = h.dup
+        end
+        if (q = l.qsa) && (s = snap.qsa[i])
+          q.restore!(s[0], s[1], s[2])
+        end
+      end
+      @history = snap.history.dup
+      @saved_history = nil
+    end
+
+    def forward(x : SimpleMatrix) : SimpleMatrix
+      raise "Qwen4Stack needs the token ids: call forward_tokens"
+    end
+
+    # Embedding rows [T, d] for `tokens` in, head-mixed hidden rows [T, d] out.
+    def forward_tokens(emb : SimpleMatrix, tokens : Array(Int32)) : SimpleMatrix
+      t = emb.rows
+      raise ArgumentError.new("#{tokens.size} tokens for #{t} embedding rows") unless tokens.size == t
+      return forward_device(emb, tokens) if device_capable?
+      forward_host(emb, tokens)
+    end
+
+    @@device : Bool = ENV.fetch("SHAINET_QWEN4_DEVICE", "1") != "0"
+
+    # The device path keeps the wide residual on the card for the whole stack. SHAINET_QWEN4_DEVICE=0
+    # forces the host path, which is the reference the device path is checked against.
+    def device_capable? : Bool
+      @@device && CUDA.fully_available? && CUDA.qwen4_kernels_available?
+    end
+
+    @dbufs = {} of Symbol => CudaMatrix
+
+    private def dbuf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
+      if m = @dbufs[role]?
+        return m if m.rows == rows && m.cols == cols
+        m.free!
+      end
+      @dbufs[role] = CudaMatrix.new(rows, cols)
+    end
+
+    @dev_consts = {} of UInt64 => CudaMatrix
+
+    # A host constant vector on the device, uploaded once (keyed by the array's identity).
+    private def dconst(v : Array(Float32)) : Pointer(Float32)
+      m = @dev_consts[v.object_id] ||= begin
+        c = CudaMatrix.new(1, v.size)
+        c.raw_data.to_unsafe.copy_from(v.to_unsafe, v.size)
+        c.mark_host_modified!
+        c.sync_to_device!("qwen4_const")
+        c
+      end
+      m.device_ptr.not_nil!
+    end
+
+    private def to_host(m : CudaMatrix) : SimpleMatrix
+      m.sync_from_device!("qwen4_out") if m.device_dirty?
+      r = SimpleMatrix.new(m.rows, m.cols)
+      r.data.to_unsafe.copy_from(m.raw_data.to_unsafe, m.rows * m.cols)
+      r
+    end
+
+    private def upload(dst : CudaMatrix, src : Pointer(Float32))
+      dst.raw_data.to_unsafe.copy_from(src, dst.rows * dst.cols)
+      dst.mark_host_modified!
+      dst.sync_to_device!("qwen4_in")
+    end
+
+    private def dev_tap(name : String, m : CudaMatrix)
+      return unless Qwen4Stack.tap
+      tap(name, to_host(m).data)
+    end
+
+    private def forward_device(emb : SimpleMatrix, tokens : Array(Int32)) : SimpleMatrix
+      t = emb.rows
+      w = @hc * @d
+      start = @history.size
+      @history.concat(tokens)
+
+      res = dbuf(:res, t, w)
+      host = Array(Float32).new(t * w, 0.0_f32)
+      t.times do |r|
+        @hc.times { |s| (host.to_unsafe + r * w + s * @d).copy_from(emb.data.to_unsafe + r * @d, @d) }
+      end
+      upload(res, host.to_unsafe)
+
+      @layers.each_with_index do |l, il|
+        if p = l.ple
+          Profile.measure("qwen4.ple") do
+            res.sync_from_device!("qwen4_ple") if res.device_dirty?
+            ple_forward(p, res.raw_data, t, start)
+            res.mark_host_modified!
+            res.sync_to_device!("qwen4_ple")
+          end
+          dev_tap("ple_out-#{il}", res)
+        end
+        mixed, wts = Profile.measure("qwen4.hc_mix") { hc_mix_device(l.attn_hc, res, t) }
+        blk = Profile.measure(l.mixer.is_a?(GatedDeltaNetBlock) ? "qwen4.gdn" : "qwen4.attn") { mixer_device(l, mixed) }
+        dev_tap(l.mixer.is_a?(GatedDeltaNetBlock) ? "linear_attn_out-#{il}" : "attn_output-#{il}", blk)
+        Profile.measure("qwen4.hc_combine") { combine_device(res, blk, wts, t) }
+        mixed, wts = Profile.measure("qwen4.hc_mix") { hc_mix_device(l.ffn_hc, res, t) }
+        dev_tap("hc_mixed-#{il}", mixed)
+        blk = moe_device(l, mixed)
+        dev_tap("ffn_out-#{il}", blk)
+        Profile.measure("qwen4.hc_combine") { combine_device(res, blk, wts, t) }
+        dev_tap("l_last-#{il}", res)
+      end
+
+      mixed, _ = hc_mix_device(@head, res, t)
+      out_rows = to_host(mixed)
+      tap("result_norm", out_rows.data)
+      out_rows
+    end
+
+    # build_hc_mix on the device: {mixed [T, d], 2 * sigmoid(inject) [T, hc]}.
+    private def hc_mix_device(m : HC, res : CudaMatrix, t : Int32) : {CudaMatrix, CudaMatrix}
+      w = @hc * @d
+      xn = dbuf(:xn, t, w)
+      CUDA.qwen4_hc_norm(res.device_ptr.not_nil!, dconst(m.norm), xn.device_ptr.not_nil!, t * @hc, @d, @hc, @eps) ||
+        raise "qwen4_hc_norm failed"
+      xn.mark_device_dirty!
+      li = dbuf(:li, t, m.down.cols)
+      m.down.gemv_into(xn, li)
+      lo = dbuf(:lo, t, m.lo)
+      wts = dbuf(:wts, t, @hc)
+      CUDA.qwen4_hc_lo(li.device_ptr.not_nil!, lo.device_ptr.not_nil!, wts.device_ptr.not_nil!, t, m.lo, @hc,
+        m.down.cols, 1.0_f32 / @hc, m.inject?) || raise "qwen4_hc_lo failed"
+      lo.mark_device_dirty!
+      wts.mark_device_dirty!
+      gate = dbuf(:gate, t, w)
+      m.up.gemv_into(lo, gate)
+      mixed = dbuf(:mixed, t, @d)
+      CUDA.qwen4_hc_mixed(xn.device_ptr.not_nil!, gate.device_ptr.not_nil!, mixed.device_ptr.not_nil!, t, @hc, @d) ||
+        raise "qwen4_hc_mixed failed"
+      mixed.mark_device_dirty!
+      {mixed, wts}
+    end
+
+    private def combine_device(res : CudaMatrix, blk : CudaMatrix, wts : CudaMatrix, t : Int32)
+      CUDA.qwen4_hc_combine(res.device_ptr.not_nil!, blk.device_ptr.not_nil!, wts.device_ptr.not_nil!, t, @hc, @d) ||
+        raise "qwen4_hc_combine failed"
+      res.mark_device_dirty!
+    end
+
+    # The token mixer with a device input. Falls back to the host path, through a copy, when a block
+    # declines its device path.
+    private def mixer_device(l : Layer, x : CudaMatrix) : CudaMatrix
+      mixer = l.mixer
+      case mixer
+      when GatedDeltaNetBlock
+        if r = mixer.mix_device(x)
+          return r
+        end
+        host_out = mixer.mix(to_host(x))
+      else
+        mixer = mixer.as(LlamaBlock)
+        dst = dbuf(:attn_out, x.rows, @d)
+        if qsa = l.qsa
+          return dst if attend_qsa(mixer, qsa, x, dst)
+        elsif mixer.attend_cached_device(x, dst)
+          return dst
+        end
+        host_out = mixer.attend_cached(to_host(x))
+      end
+      dst = dbuf(:mixer_host, x.rows, @d)
+      upload(dst, host_out.data.to_unsafe)
+      dst
+    end
+
+    # Attention with the QSA selection: rows still in the dense range in one call, the rest one row at
+    # a time over their selected cells. False when the device path declines (nothing consumed).
+    private def attend_qsa(block : LlamaBlock, qsa : QSA, x : CudaMatrix, dst : CudaMatrix) : Bool
+      t = x.rows
+      start = block.cached_length
+      raise "QSA indexer out of step: #{qsa.positions} keys for #{start} cached positions" unless qsa.positions == start
+      kr = dbuf(:qsa_k, t, qsa.dim)
+      qsa.k_proj.gemv_into(x, kr)
+      split = 0
+      while split < t && !qsa.sparse?(start + split)
+        split += 1
+      end
+      qsa.append!(to_host(kr))
+      return block.attend_cached_device(x, dst) if split == t
+      if split > 0
+        xs = dbuf(:qsa_xs, split, @d)
+        ds = dbuf(:qsa_ds, split, @d)
+        copy_rows(xs, 0, x, 0, split)
+        raise "QSA: dense attention declined" unless block.attend_cached_device(xs, ds)
+        copy_rows(dst, 0, ds, 0, split)
+      end
+      qd = dbuf(:qsa_q, t, qsa.heads * qsa.dim)
+      qsa.q_proj.gemv_into(x, qd)
+      q_all = to_host(qd)
+      xr = dbuf(:qsa_xr, 1, @d)
+      dr = dbuf(:qsa_dr, 1, @d)
+      w = qsa.heads * qsa.dim
+      (split...t).each do |r|
+        q = Array(Float32).new(w) { |i| q_all.data[r * w + i] }
+        cells = qsa.select(q, start + r)
+        copy_rows(xr, 0, x, r, 1)
+        raise "QSA: sparse attention declined" unless block.attend_cached_device_selected(xr, dr, cells)
+        copy_rows(dst, r, dr, 0, 1)
+      end
+      dst.mark_device_dirty!
+      true
+    end
+
+    private def copy_rows(dst : CudaMatrix, dst_row : Int32, src : CudaMatrix, src_row : Int32, n : Int32)
+      cols = src.cols
+      CUDA.memcpy((dst.device_ptr.not_nil! + dst_row * cols).as(Pointer(Void)),
+        (src.device_ptr.not_nil! + src_row * cols).as(Pointer(Void)), n.to_u64 * cols * 4, CUDA::MemcpyKind::DeviceToDevice)
+      dst.mark_device_dirty!
+    end
+
+    # Routed experts plus the sigmoid-gated shared expert, on the device.
+    private def moe_device(l : Layer, x : CudaMatrix) : CudaMatrix
+      t = x.rows
+      moe_out = Profile.measure("qwen4.moe_routed") do
+        if t == 1 && l.moe.device_row_capable?
+          l.moe.forward_device_row(x)
+        else
+          l.moe.forward_device_batch(x) || begin
+            d = dbuf(:moe_host, t, @d)
+            upload(d, l.moe.forward(to_host(x)).data.to_unsafe)
+            d
+          end
+        end
+      end
+      Profile.measure("qwen4.moe_shared") do
+        sh = dbuf(:shared, t, @d)
+        if t == 1
+          l.shared.forward_device(x, sh)
+        else
+          l.shared.forward_device_batch(x, sh)
+        end
+        CUDA.qwen4_shared_gate_add(moe_out.device_ptr.not_nil!, sh.device_ptr.not_nil!, x.device_ptr.not_nil!,
+          dconst(l.shared_gate), t, @d) || raise "qwen4_shared_gate_add failed"
+      end
+      moe_out.mark_device_dirty!
+      moe_out
+    end
+
+    private def forward_host(emb : SimpleMatrix, tokens : Array(Int32)) : SimpleMatrix
+      t = emb.rows
+      w = @hc * @d
+      start = @history.size
+      @history.concat(tokens)
+
+      # The wide residual starts as hc copies of the embedding.
+      res = Array(Float32).new(t * w, 0.0_f32)
+      t.times do |r|
+        src = emb.data.to_unsafe + r * @d
+        @hc.times { |s| (res.to_unsafe + r * w + s * @d).copy_from(src, @d) }
+      end
+
+      @layers.each_with_index do |l, il|
+        if p = l.ple
+          Profile.measure("qwen4.ple") { ple_forward(p, res, t, start) }
+          tap("ple_out-#{il}", res)
+        end
+        mixed, inject = Profile.measure("qwen4.hc_mix") { hc_mix(l.attn_hc, res, t) }
+        tap("hc_mixed_attn-#{il}", mixed.data)
+        blk = case m = l.mixer
+              when GatedDeltaNetBlock then Profile.measure("qwen4.gdn") { m.mix(mixed) }
+              else
+                l.qsa.try { |q| q.append!(gpu_matmul(mixed, q.k_proj)) }
+                Profile.measure("qwen4.attn") { m.as(LlamaBlock).attend_cached(mixed) }
+              end
+        tap(l.mixer.is_a?(GatedDeltaNetBlock) ? "linear_attn_out-#{il}" : "attn_output-#{il}", blk.data)
+        Profile.measure("qwen4.hc_combine") { hc_combine(res, blk, inject.not_nil!, t) }
+        mixed, inject = Profile.measure("qwen4.hc_mix") { hc_mix(l.ffn_hc, res, t) }
+        tap("hc_mixed-#{il}", mixed.data)
+        blk = Profile.measure("qwen4.moe") { moe_forward(l, mixed) }
+        tap("ffn_out-#{il}", blk.data)
+        Profile.measure("qwen4.hc_combine") { hc_combine(res, blk, inject.not_nil!, t) }
+        tap("l_last-#{il}", res)
+      end
+
+      mixed, _ = hc_mix(@head, res, t)
+      tap("result_norm", mixed.data)
+      mixed
+    end
+
+    # Grouped RMSNorm of each stream times the [hc * d] gamma, into a [T, hc * d] matrix.
+    private def stream_norm(res : Array(Float32), t : Int32, gamma : Array(Float32)) : SimpleMatrix
+      w = @hc * @d
+      xn = SimpleMatrix.new(t, w)
+      src = res.to_unsafe
+      dst = xn.data.to_unsafe
+      g = gamma.to_unsafe
+      (t * @hc).times do |rs|
+        base = rs * @d
+        s = rs % @hc
+        ss = 0.0_f64
+        @d.times { |i| v = src[base + i]; ss += v.to_f64 * v }
+        inv = (1.0 / Math.sqrt(ss / @d + @eps)).to_f32
+        gb = s * @d
+        @d.times { |i| dst[base + i] = src[base + i] * inv * g[gb + i] }
+      end
+      xn
+    end
+
+    private def sigmoid(x : Float32) : Float32
+      (1.0 / (1.0 + Math.exp(-x.to_f64))).to_f32
+    end
+
+    # build_hc_mix: {mixed [T, d], inject [T * hc] or nil}.
+    private def hc_mix(m : HC, res : Array(Float32), t : Int32) : {SimpleMatrix, Array(Float32)?}
+      w = @hc * @d
+      xn = stream_norm(res, t, m.norm)
+      li = gpu_matmul(xn, m.down) # [T, lo (+ hc)]
+      lc = li.cols
+      scale = 1.0_f32 / @hc
+      lo = SimpleMatrix.new(t, m.lo)
+      inject = m.inject? ? Array(Float32).new(t * @hc, 0.0_f32) : nil
+      t.times do |r|
+        m.lo.times do |j|
+          v = li.data[r * lc + j] * scale
+          lo.data[r * m.lo + j] = v * sigmoid(v)
+        end
+        if inj = inject
+          @hc.times { |s| inj[r * @hc + s] = li.data[r * lc + m.lo + s] * scale }
+        end
+      end
+      gate = gpu_matmul(lo, m.up) # [T, hc * d]
+      mixed = SimpleMatrix.new(t, @d)
+      xd = xn.data.to_unsafe
+      gd = gate.data.to_unsafe
+      md = mixed.data.to_unsafe
+      t.times do |r|
+        @d.times do |i|
+          acc = 0.0_f32
+          @hc.times do |s|
+            k = r * w + s * @d + i
+            acc += xd[k] * sigmoid(gd[k])
+          end
+          md[r * @d + i] = acc * scale
+        end
+      end
+      {mixed, inject}
+    end
+
+    # build_hc_combine: every stream adds the block output scaled by 2 * sigmoid(inject).
+    private def hc_combine(res : Array(Float32), blk : SimpleMatrix, inject : Array(Float32), t : Int32)
+      w = @hc * @d
+      rp = res.to_unsafe
+      op = blk.data.to_unsafe
+      t.times do |r|
+        @hc.times do |s|
+          wt = 2.0_f32 * sigmoid(inject[r * @hc + s])
+          base = r * w + s * @d
+          @d.times { |i| rp[base + i] += op[r * @d + i] * wt }
+        end
+      end
+    end
+
+    private def moe_forward(l : Layer, x : SimpleMatrix) : SimpleMatrix
+      blk = l.moe.forward(x)
+      sh = l.shared.forward(x)
+      g = l.shared_gate
+      x.rows.times do |r|
+        dot = 0.0_f64
+        @d.times { |i| dot += x.data[r * @d + i].to_f64 * g[i] }
+        gate = (1.0 / (1.0 + Math.exp(-dot))).to_f32
+        @d.times { |i| blk.data[r * @d + i] += sh.data[r * @d + i] * gate }
+      end
+      blk
+    end
+
+    # The PLE table rows for the token at `pos`: n-gram hashes of it and its predecessors.
+    private def ple_rows(p : PLE, pos : Int32) : Array(Int64)
+      ctx = Array(Int64).new(p.ngram, p.eos.to_i64)
+      ctx[0] = @history[pos].to_i64
+      cut = false
+      (1...p.ngram).each do |s|
+        tok = pos - s >= 0 ? @history[pos - s] : -1
+        cut ||= tok < 0 || tok == p.eos
+        ctx[s] = cut ? p.eos.to_i64 : tok.to_i64
+      end
+      rows = Array(Int64).new(p.n_heads, 0_i64)
+      (2..p.ngram).each do |n|
+        mixed = ctx[0].to_u64! &* p.multipliers[0]
+        (1...n).each { |j| mixed ^= ctx[j].to_u64! &* p.multipliers[j] }
+        base = (n - 2) * p.heads_per_ngram
+        p.heads_per_ngram.times do |g|
+          h = base + g
+          rows[h] = (mixed % p.vocab_sizes[h] + p.offsets[h]).to_i64
+        end
+      end
+      rows
+    end
+
+    private def ple_forward(p : PLE, res : Array(Float32), t : Int32, start : Int32)
+      w = @hc * @d
+      hd = p.head_dim
+      emb_w = p.n_heads * hd
+      emb = SimpleMatrix.new(t, emb_w)
+      buf = Pointer(Float32).malloc(hd)
+      t.times do |r|
+        rows = ple_rows(p, start + r)
+        rows.each_with_index do |row, h|
+          src = p.table + row * p.table_row_bytes
+          raise "PLE: no dequant for #{p.table_type}" unless CPUKernels.dequant_row(p.table_type.value.to_i32, src, buf, hd)
+          (emb.data.to_unsafe + r * emb_w + h * hd).copy_from(buf, hd)
+        end
+      end
+
+      key = gpu_matmul(emb, p.key)     # [T, hc * d]
+      value = gpu_matmul(emb, p.value) # [T, d]
+      kn = stream_norm(key.data, t, p.norm_key)
+      qn = stream_norm(res, t, p.norm_query)
+      inv_sqrt = 1.0 / Math.sqrt(@d.to_f64)
+
+      gated = Array(Float32).new(t * w, 0.0_f32)
+      t.times do |r|
+        @hc.times do |s|
+          base = r * w + s * @d
+          dot = 0.0_f64
+          @d.times { |i| dot += kn.data[base + i].to_f64 * qn.data[base + i] }
+          sc = dot * inv_sqrt
+          mag = Math.sqrt(Math.max(sc.abs, 1e-6))
+          sg = sc > 0 ? 1.0 : (sc < 0 ? -1.0 : 0.0)
+          gate = (1.0 / (1.0 + Math.exp(-sg * mag))).to_f32
+          @d.times { |i| gated[base + i] = value.data[r * @d + i] * gate }
+        end
+      end
+
+      normalized = stream_norm(gated, t, p.norm_conv)
+      # Depthwise causal conv over [history ; normalized], dilated by the n-gram size.
+      hist_rows = (p.kernel - 1) * p.dilation
+      padded = Array(Float32).new((hist_rows + t) * w, 0.0_f32)
+      padded.to_unsafe.copy_from(p.hist.to_unsafe, hist_rows * w)
+      (padded.to_unsafe + hist_rows * w).copy_from(normalized.data.to_unsafe, t * w)
+      cw = p.conv
+      rp = res.to_unsafe
+      t.times do |r|
+        w.times do |c|
+          acc = 0.0_f32
+          p.kernel.times { |k| acc += cw[c * p.kernel + k] * padded[(r + k * p.dilation) * w + c] }
+          conv = acc * sigmoid(acc)
+          rp[r * w + c] += gated[r * w + c] + conv
+        end
+      end
+      p.hist.to_unsafe.copy_from(padded.to_unsafe + t * w, hist_rows * w)
+    end
+  end
+end

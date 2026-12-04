@@ -1658,7 +1658,16 @@ module AgentDemo
       body = "#{@system_block}\n\n<WORKSPACE>\nAll relative paths resolve " \
              "against #{AgentDemo.workspace}\nThis is a #{AgentDemo.host_os} host. You are already in that " \
              "directory — do not cd to it, and never search the filesystem for it.\n</WORKSPACE>"
-      render_message("system", QwenThinking.with_instruction(body, THINKING))
+      return render_message("system", QwenThinking.with_instruction(body, THINKING)) unless QwenThinking.qwen4?
+      # Qwen4's template: its own system turn (effort line and tools, encoded as markup so <tool_call>
+      # is the control token), then the agent's instructions as a second system turn.
+      own = QwenThinking.with_instruction(AgentDemo.qwen4_tools_block(@tools), THINKING)
+      ids = [@im_start]
+      ids.concat(@tokenizer.encode("system\n"))
+      ids.concat(@tokenizer.encode_template(own))
+      ids << @im_end
+      ids.concat(@nl)
+      ids.concat(render_message("system", body))
     end
 
     # Tokens every prompt carries regardless of the conversation: the system message (with the tool
@@ -1683,7 +1692,7 @@ module AgentDemo
       ids = system_ids
       @messages.each do |m|
         if m.role == "tool"
-          ids.concat(render_message("user", "<tool_response>\n#{m.content}\n</tool_response>"))
+          ids.concat(render_message(*QwenThinking.tool_turn(m.content)))
         elsif body = m.ids
           ids.concat(render_assistant(body))
         else
@@ -1730,7 +1739,7 @@ module AgentDemo
     # Tokens one message contributes to the prompt.
     private def message_tokens(m : Message) : Int32
       if m.role == "tool"
-        render_message("user", "<tool_response>\n#{m.content}\n</tool_response>").size
+        render_message(*QwenThinking.tool_turn(m.content)).size
       else
         render_message(m.role, m.content).size
       end
@@ -1755,7 +1764,8 @@ module AgentDemo
     # the summary starts.
     private def no_think_primer : Array(Int32)
       ids = [@im_start]
-      ids.concat(@tokenizer.encode("assistant\n<think>\n\n</think>\n\n"))
+      ids.concat(@tokenizer.encode("assistant\n"))
+      ids.concat(QwenThinking.qwen4? ? @tokenizer.encode_template(QwenThinking.off_primer) : @tokenizer.encode(QwenThinking.off_primer))
       ids
     end
 
@@ -2470,6 +2480,43 @@ module AgentDemo
   end
 
   # System prompt describing the tools in the Qwen3-Coder XML format.
+  # The Qwen3.5/3.8 XML tool list and calling instructions.
+  def self.render_tools_xml(tools : Array(Tool), s : IO) : Nil
+    s << "# Tools\n\nYou have access to the following functions:\n\n<tools>"
+    tools.each do |t|
+      s << "\n<function>\n<name>" << t.name << "</name>"
+      s << "\n<description>" << t.description << "</description>\n<parameters>"
+      t.params.each do |p|
+        s << "\n<parameter>\n<name>" << p.name << "</name>\n<type>" << p.type
+        s << "</type>\n<description>" << p.description << "</description>\n</parameter>"
+      end
+      s << "\n</parameters>\n</function>"
+    end
+    s << "\n</tools>"
+    s << "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    s << "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n"
+    s << "</parameter>\n</function>\n</tool_call>\n\n"
+    s << "<IMPORTANT>\n- Function calls MUST be wrapped in <tool_call></tool_call> with an inner"
+    s << " <function=...></function> block.\n- Provide any reasoning BEFORE the call, never after.\n"
+    s << "- If no function is needed, just answer normally.\n</IMPORTANT>\n\n"
+  end
+
+  # Qwen4's own tool block (its chat template's wording, one JSON schema per function), as a
+  # ToolProtocol rendering of the agent's tools.
+  def self.qwen4_tools_block(tools : Array(Tool)) : String
+    defs = tools.map do |t|
+      props = {} of String => JSON::Any
+      t.params.each do |p|
+        props[p.name] = JSON::Any.new({"type" => JSON::Any.new(p.type), "description" => JSON::Any.new(p.description)})
+      end
+      required = t.params.select(&.required).map { |p| JSON::Any.new(p.name) }
+      schema = JSON::Any.new({"type" => JSON::Any.new("object"), "properties" => JSON::Any.new(props),
+                              "required" => JSON::Any.new(required)})
+      ToolProtocol::FunctionDef.new(t.name, t.description, schema)
+    end
+    ToolProtocol.render_tools_qwen4(defs)
+  end
+
   def self.render_tools_block(tools : Array(Tool)) : String
     names = tools.map(&.name).to_set
     String.build do |s|
@@ -2479,23 +2526,9 @@ module AgentDemo
       s << "machine unless a tool sends it. You help with software engineering (reading, writing, "
       s << "debugging and explaining code, running commands) and with general questions and research. "
       s << "You act through the tools below. Today's date is " << Time.local.to_s("%Y-%m-%d") << ".\n\n"
-      s << "# Tools\n\nYou have access to the following functions:\n\n<tools>"
-      tools.each do |t|
-        s << "\n<function>\n<name>" << t.name << "</name>"
-        s << "\n<description>" << t.description << "</description>\n<parameters>"
-        t.params.each do |p|
-          s << "\n<parameter>\n<name>" << p.name << "</name>\n<type>" << p.type
-          s << "</type>\n<description>" << p.description << "</description>\n</parameter>"
-        end
-        s << "\n</parameters>\n</function>"
-      end
-      s << "\n</tools>"
-      s << "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-      s << "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n"
-      s << "</parameter>\n</function>\n</tool_call>\n\n"
-      s << "<IMPORTANT>\n- Function calls MUST be wrapped in <tool_call></tool_call> with an inner"
-      s << " <function=...></function> block.\n- Provide any reasoning BEFORE the call, never after.\n"
-      s << "- If no function is needed, just answer normally.\n</IMPORTANT>\n\n"
+      # Qwen4 is given its tools in its own template's format, in the first system message
+      # (qwen4_tools_block); this block then carries only the instructions.
+      render_tools_xml(tools, s) unless QwenThinking.qwen4?
       # Locating before reading is the difference between three targeted reads and paging a whole
       # file. Asked what to improve in a 1389-line file, the model read the head and then every
       # remaining range in sequence -- five calls, about 24K tokens -- when glob plus search would
@@ -2686,6 +2719,8 @@ end
   bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
   offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
   net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
+  # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
+  QwenThinking.qwen4 = !net.qwen4.nil?
   net.use_kv_cache = true
   if gguf_mode
     STDERR.print "Extracting tokenizer from GGUF... ".colorize(:dark_gray)

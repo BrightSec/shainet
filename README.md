@@ -11,9 +11,10 @@ SHAInet (Super Human Artificial Intelligence Network) is a neural network librar
 - Various training algorithms (SGD, Adam, iRprop+, etc.)
 - Streaming data support for large datasets
 - HuggingFace model import via SafeTensors (no Python required)
-- LLM inference: LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, and Qwen3.5
+- LLM inference: LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5 and Qwen4-35B-A3B
   (Qwen3.5's Gated DeltaNet hybrid stack runs on the GPU; a 27B k-quant GGUF fits
-  a 16 GB card with the trunk placed automatically -- see below)
+  a 16 GB card with the trunk placed automatically; Qwen4's 15 GB of experts run
+  from a per-layer device cache -- see below)
 - Direct GGUF loading (Ollama blobs or `.gguf` files) with weights dequantized
   inside the GEMV/GEMM kernels, and automatic layer placement -- no environment
   variables required. Q4_K/Q6_K plus the i-quants IQ4_XS, IQ3_S and IQ3_XXS run on
@@ -177,6 +178,36 @@ scheduler hook and uses its 32-row threshold; override with
 For full fp32 determinism SHAInet sets `CUBLAS_PEDANTIC_MATH` on its cuBLAS
 handles, so TF32 tensor cores are not used for SGEMM and `NVIDIA_TF32_OVERRIDE=0`
 is not required. Set `SHAINET_CUBLAS_TF32=1` to allow TF32 back.
+
+### Qwen4-35B-A3B (GGUF `qwen4exp`)
+
+The same `HFLoader.load` call takes Qwen4-35B-A3B GGUFs, split files included (pass
+the first shard). Verified against llama.cpp on unsloth's `UD-IQ3_S` build: the same
+greedy tokens, and llama.cpp's own chat template reproduced token for token.
+
+```crystal
+net = SHAInet::HFLoader.load("~/models/qwen4/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf")
+```
+
+Everything except the routed experts goes to the GPU, about 2 GB. The experts
+(14.8 GB at IQ3_S) do not fit next to it on a 16 GB card. Instead, each layer gets
+a device cache over the mmap holding the same share of the free VRAM, about 190 of
+its 256 experts. A miss copies one expert (1-2 MB) and replaces the least recently
+used one. After warm-up about 95% of decode lookups hit, so decode runs at
+37-42 tok/s on an RTX 4090 Laptop, and a 1500-token prefill takes about 6.5 s.
+Prefill misses are staged for that one product rather than entering the cache, so a
+long prompt does not evict what decode needs.
+
+The attention layers use QSA: past 2051 tokens, each token attends only to the
+top 512 blocks of 4 keys chosen by the indexer, plus its own unfinished block.
+Shorter contexts are dense, which is exact. The agent and the OpenAI server switch
+to Qwen4's chat template on their own. That template states the reasoning effort,
+uses a `tool` role, and its `<think>`/`<tool_call>` are control tokens.
+
+Settings: `SHAINET_MAX_CONTEXT` (default 32768) sizes the KV reserve.
+`SHAINET_QWEN4_RESERVE_MB` and `SHAINET_QWEN4_EXPERT_CACHE_MB` override how VRAM is
+split between the reserve and the experts. `SHAINET_PREFILL_CHUNK` sets the prefill
+slice (default 1024). The MTP head and the vision tower are not loaded yet.
 
 ### Load a HuggingFace Model (SafeTensors)
 

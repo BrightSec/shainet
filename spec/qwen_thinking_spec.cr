@@ -33,3 +33,23 @@ describe QwenThinking do
     QwenThinking.with_instruction("tools", QwenThinking.mode("medium")).should eq("tools")
   end
 end
+
+describe "QwenThinking for Qwen4" do
+  it "states the effort itself and uses the Qwen4 primers and tool turn" do
+    QwenThinking.qwen4 = true
+    begin
+      QwenThinking.with_instruction("", QwenThinking.mode(nil)).should eq("Reasoning effort is set to high.")
+      QwenThinking.with_instruction("T", QwenThinking.mode("xhigh")).should eq("Reasoning effort is set to xhigh.\n\nT")
+      QwenThinking.qwen4_effort(QwenThinking.mode("medium")).should eq("high")
+      QwenThinking.qwen4_effort(QwenThinking.mode("minimal")).should eq("low")
+      QwenThinking.qwen4_effort(QwenThinking.mode("none")).should eq("off")
+      QwenThinking.primer(QwenThinking.mode(nil)).should eq("<think>")
+      QwenThinking.primer(QwenThinking.mode("none")).should eq("<think></think>")
+      QwenThinking.assistant_body(" why \n", " ok ").should eq({"<think>", "why</think>ok"})
+      QwenThinking.tool_turn("{}").should eq({"tool", "{}\n"})
+    ensure
+      QwenThinking.qwen4 = false
+    end
+    QwenThinking.tool_turn("{}").should eq({"user", "<tool_response>\n{}\n</tool_response>"})
+  end
+end

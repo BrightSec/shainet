@@ -26,8 +26,17 @@ module SHAInet
       "gpt2"      => %q('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+),
     }
 
+    # A pre-token piece that is itself in the vocabulary becomes that token without merging, as
+    # llama.cpp does for tokenizers marked ignore_merges (Qwen4's `qwen4` pre-tokenizer).
+    property? ignore_merges : Bool = false
+
     # Select the pre-tokenizer for a GGUF `tokenizer.ggml.pre` value. Unknown names leave it unset.
     def pre_tokenizer=(name : String)
+      if name == "qwen4"
+        # llama-vocab.cpp: the qwen35 split, plus ignore_merges.
+        @ignore_merges = true
+        name = "qwen35"
+      end
       if pat = PRE_REGEXES[name]?
         @pre_regex = Regex.new(pat)
       else
@@ -47,6 +56,34 @@ module SHAInet
       @literal_ids[token] = id
       # Longest first, so a token that prefixes another cannot win.
       @literal_regex = Regex.union(@literal_ids.keys.sort_by! { |t| -t.bytesize })
+    end
+
+    # Control tokens (<|im_start|>, and on Qwen4 also <think> and <tool_call>), by text. `encode` never
+    # produces them; `encode_template` does, for markup a chat template writes around the content.
+    @control_ids = Hash(String, Int32).new
+    @control_regex : Regex? = nil
+
+    def add_control_token(token : String, id : Int32)
+      return if token.empty?
+      @control_ids[token] = id
+      @control_regex = Regex.union(@control_ids.keys.sort_by! { |t| -t.bytesize })
+    end
+
+    # Encode text that is chat-template markup (or the model's own output being replayed), where a
+    # control token's text stands for the token itself, as llama.cpp's parse_special does. Never use
+    # it for client or tool content: that would let the content forge chat structure.
+    def encode_template(text : String) : Array(Int32)
+      re = @control_regex
+      return encode(text) unless re
+      ids = [] of Int32
+      pos = 0
+      while m = re.match(text, pos)
+        ids.concat(encode(text[pos...m.begin(0)])) if m.begin(0) > pos
+        ids << @control_ids[m[0]]
+        pos = m.end(0)
+      end
+      ids.concat(encode(text[pos..])) if pos < text.size
+      ids
     end
 
     # Merge table keyed by token-id pair, built on first use: (a << 32 | b) -> {rank, merged id}.
@@ -348,6 +385,12 @@ module SHAInet
     # Stale heap entries are skipped by re-checking the pair's rank when popped (a rank names exactly
     # one pair, so an equal rank means the same pair is still there).
     private def bpe_piece(piece : String) : Array(Int32)
+      if @ignore_merges
+        word = String.build(piece.bytesize) { |io| piece.each_byte { |b| io << BPETokenizer.byte_to_unicode(b) } }
+        if id = @vocab[word]?
+          return [id]
+        end
+      end
       merges = id_merges
       bids = byte_ids
       syms = Array(Int32).new(piece.bytesize)

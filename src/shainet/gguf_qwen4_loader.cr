@@ -1,0 +1,355 @@
+require "./gguf"
+
+module SHAInet
+  module HFLoader
+    # True when `path` is a GGUF of the Qwen4 MoE architecture (`qwen4exp`).
+    def self.gguf_qwen4?(path : String) : Bool
+      GGUF::File.open(path).meta_string("general.architecture") == "qwen4exp"
+    rescue
+      false
+    end
+
+    # The shards of a split GGUF (`name-00001-of-00003.gguf`), in order; just `path` otherwise.
+    def self.gguf_shards(path : String) : Array(String)
+      if m = path.match(/^(.*)-(\d{5})-of-(\d{5})\.gguf$/)
+        n = m[3].to_i
+        return (1..n).map { |i| "#{m[1]}-#{i.to_s.rjust(5, '0')}-of-#{m[3]}.gguf" }
+      end
+      [path]
+    end
+
+    # A tensor in one of the shards.
+    private record Qwen4Tensor, file : GGUF::File, info : GGUF::TensorInfo
+
+    # Load Qwen4-35B-A3B (GGUF `qwen4exp`) as a Network: embedding, a Qwen4Stack, and the LM head.
+    #
+    # Everything but the routed experts goes to the device. The experts (15 GB at IQ3_S) get what
+    # VRAM is left after the reserve, as a per-layer cache over the mmap (qwen4_place_experts).
+    def self.load_gguf_qwen4(path : String) : Network
+      files = gguf_shards(path).map { |p| GGUF::File.open(p) }
+      gf = files.first
+      tensors = {} of String => Qwen4Tensor
+      files.each { |f| f.tensors.each { |name, info| tensors[name] = Qwen4Tensor.new(f, info) } }
+      a = "qwen4exp"
+      raise "not a qwen4exp GGUF: #{gf.meta_string("general.architecture")}" unless gf.meta_string("general.architecture") == a
+      u32 = ->(k : String) { gf.meta_u32("#{a}.#{k}") || raise "GGUF missing #{a}.#{k}" }
+      arr = ->(k : String) { gf.metadata["#{a}.#{k}"]?.try(&.as(Array(GGUF::MetaValue))) || raise "GGUF missing #{a}.#{k}" }
+
+      d = u32.call("embedding_length").to_i32
+      n_all = u32.call("block_count").to_i32
+      nextn = (gf.meta_u32("#{a}.nextn_predict_layers") || 0).to_i32
+      n_layers = n_all - nextn
+      n_heads = u32.call("attention.head_count").to_i32
+      n_kv = u32.call("attention.head_count_kv").to_i32
+      head_dim = u32.call("attention.key_length").to_i32
+      eps = (gf.meta_f32("#{a}.attention.layer_norm_rms_epsilon") || 1e-6_f32)
+      theta = (gf.meta_f32("#{a}.rope.freq_base") || 1e7_f32).to_f64
+      rot = u32.call("rope.dimension_count").to_i32
+      n_exp = u32.call("expert_count").to_i32
+      top_k = u32.call("expert_used_count").to_i32
+      ff_exp = u32.call("expert_feed_forward_length").to_i32
+      ff_sh = u32.call("expert_shared_feed_forward_length").to_i32
+      conv_k = u32.call("ssm.conv_kernel").to_i32
+      state = u32.call("ssm.state_size").to_i32
+      k_heads = u32.call("ssm.group_count").to_i32
+      v_heads = u32.call("ssm.time_step_rank").to_i32
+      hc = u32.call("hyper_connection.count").to_i32
+      lo = u32.call("hyper_connection.low_rank").to_i32
+      recurrent = arr.call("attention.recurrent_layers").map(&.as(Bool))
+      ple_layers = (gf.metadata["#{a}.ple.layers"]?.try(&.as(Array(GGUF::MetaValue))) || [] of GGUF::MetaValue).map { |v| v.as(Int32 | UInt32 | Int64 | UInt64).to_i32 }
+      ratios = (gf.metadata["#{a}.attention.compress_ratios"]?.try(&.as(Array(GGUF::MetaValue))) || [] of GGUF::MetaValue)
+        .map { |v| v.as(Int32 | UInt32 | Int64 | UInt64).to_i32 }
+      idx_heads = (gf.meta_u32("#{a}.attention.indexer.head_count") || 0).to_i32
+      idx_dim = (gf.meta_u32("#{a}.attention.indexer.key_length") || 0).to_i32
+      idx_top_k = (gf.meta_u32("#{a}.attention.indexer.top_k") || 0).to_i32
+      max_context = (ENV["SHAINET_MAX_CONTEXT"]? || "32768").to_i
+      Log.info { "gguf: qwen4exp #{n_layers} layers, d=#{d}, #{n_exp} experts top #{top_k}, hc=#{hc}, ctx #{max_context}" }
+
+      t = ->(name : String) { tensors[name]? || raise "GGUF missing tensor #{name}" }
+      dev = ->(name : String) { qwen4_dev_weight(t.call(name)) }
+      f32 = ->(name : String) { x = t.call(name); read_gguf_f32_tensor(x.file, x.info) }
+
+      net = Network.new
+      net.add_layer(:input, 1)
+      net.add_layer(:embedding, d, vocab_size: 1)
+      emb_layer = net.hidden_layers.find(&.is_a?(EmbeddingLayer)).as(EmbeddingLayer)
+      emb = t.call("token_embd.weight")
+      vocab = emb.info.shape[1].to_i32
+      emb_layer.row_embedding = {emb.file.tensor_ptr(emb.info).not_nil!, emb.info.type, vocab, d}
+      emb_layer.embeddings = SimpleMatrix.new(1, d)
+
+      hc_mixer = ->(prefix : String, inject : Bool) do
+        down = inject ? dev.call("#{prefix}_down_inject.weight") : dev.call("#{prefix}_down.weight")
+        Qwen4Stack::HC.new(f32.call("#{prefix}_norm.weight"), down, dev.call("#{prefix}_up.weight"), lo, inject)
+      end
+
+      expert_tensors = [] of {MoEFF, Array(Qwen4Tensor)}
+      layers = Array(Qwen4Stack::Layer).new(n_layers) do |il|
+        p = "blk.#{il}"
+        mixer = if recurrent[il]
+                  qwen4_gdn(tensors, p, d, eps, v_heads, k_heads, state, conv_k)
+                else
+                  qwen4_attn(tensors, p, d, eps, n_heads, n_kv, head_dim, theta, rot, max_context)
+                end
+        moe = MoEFF.new(d, ff_exp, n_exp, top_k, true)
+        moe.router = read_gguf_f32_matrix(t.call("#{p}.ffn_gate_inp.weight").file, t.call("#{p}.ffn_gate_inp.weight").info, d, n_exp).to_cuda
+        expert_tensors << {moe, %w[gate up down].map { |w| t.call("#{p}.ffn_#{w}_exps.weight") }}
+        shared = SwiGLUFF.new(d, ff_sh, allocate: false)
+        shared.gate_proj = dev.call("#{p}.ffn_gate_shexp.weight")
+        shared.up_proj = dev.call("#{p}.ffn_up_shexp.weight")
+        shared.down_proj = dev.call("#{p}.ffn_down_shexp.weight")
+        layer = Qwen4Stack::Layer.new(hc_mixer.call("#{p}.hc_attn", true), hc_mixer.call("#{p}.hc_ffn", true),
+          mixer, moe, shared, f32.call("#{p}.ffn_gate_inp_shexp.weight"))
+        layer.ple = qwen4_ple(gf, tensors, p, d, hc) if ple_layers.includes?(il)
+        # SHAINET_QWEN4_QSA=0 attends densely at every length, for A/B runs.
+        if (kpool = ratios[il]? || 0) > 0 && tensors.has_key?("#{p}.indexer.k_proj.weight") && ENV["SHAINET_QWEN4_QSA"]? != "0"
+          layer.qsa = Qwen4Stack::QSA.new(dev.call("#{p}.indexer.q_proj.weight"), dev.call("#{p}.indexer.k_proj.weight"),
+            f32.call("#{p}.indexer.q_norm.weight"), f32.call("#{p}.indexer.k_norm.weight"),
+            idx_heads, idx_dim, kpool, idx_top_k // kpool, rot, theta, eps)
+        end
+        @@progress.try &.call(il + 1, n_layers)
+        layer
+      end
+      head = Qwen4Stack::HC.new(f32.call("output_hc_norm.weight"), dev.call("output_hc_down.weight"),
+        dev.call("output_hc_up.weight"), lo, false)
+
+      lm = t.call("output.weight")
+      lm_head = qwen4_dev_weight(lm)
+
+      # VRAM the experts must leave free: the KV cache of the attention layers at max_context plus a
+      # fixed part for the prefill workspaces (activations at Network.prefill_rows, the MoE gather
+      # buffers, the GEMM scratch). SHAINET_QWEN4_RESERVE_MB overrides.
+      n_attn = recurrent.first(n_layers).count(false)
+      kv = 2_i64 * n_kv * LlamaBlock.resolve_kv_dtype.row_bytes(head_dim).to_i64 * n_attn * max_context
+      # The QSA pooled keys: one [dim] row per block of kpool tokens, in buffers that grow by doubling.
+      kpool_max = ratios.max? || 0
+      kv += kpool_max > 0 ? 2_i64 * n_attn * (max_context // kpool_max) * idx_dim * 4 : 0_i64
+      reserve = if env = ENV["SHAINET_QWEN4_RESERVE_MB"]?
+                  env.to_i64 * 1024 * 1024
+                else
+                  kv + 768_i64 * 1024 * 1024
+                end
+      Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
+
+      qwen4_place_experts(expert_tensors, n_exp, reserve)
+
+      # Prefill slices: each one costs a copy of every uncached expert it routes to, whatever its
+      # length, so long slices amortize the copies (and give the expert GEMMs more rows).
+      # SHAINET_PREFILL_CHUNK overrides.
+      chunk = ENV["SHAINET_PREFILL_CHUNK"]?.try(&.to_i?) || 1024
+      Network.prefill_rows = chunk if Network.prefill_rows < chunk
+
+      stack = Qwen4Stack.new(d, hc, eps, layers, head)
+      net.hidden_layers << stack
+      stack.attention_blocks.each { |b| net.transformer_layers << b }
+      net.qwen4 = stack
+      net.add_layer(:output, vocab, activation_function: SHAInet.identity)
+      net.fully_connect
+      net.output_layers.first.biases = SimpleMatrix.new(1, vocab)
+      net.lm_head_q = lm_head
+      net.quantize_weights = true
+      GC.collect
+      Log.info { "gguf: loaded qwen4exp from #{path}" }
+      net
+    end
+
+    # A device weight for a non-expert tensor (or `rows` output rows of it from `row0`).
+    private def self.qwen4_dev_weight(x : Qwen4Tensor, row0 : Int32 = 0, rows : Int32? = nil) : QuantizedWeight
+      info = x.info
+      k = info.shape[0].to_i32
+      n_all = info.shape.size > 1 ? info.shape[1].to_i32 : 1
+      n = rows || n_all
+      bs, vs = GGUF::BLOCK_SIZE[info.type]
+      row_bytes = ((k + vs - 1) // vs).to_u64 * bs
+      ptr = (x.file.tensor_ptr(info) || raise "#{info.name} is not mmap-backed") + row0.to_u64 * row_bytes
+      bytes = n.to_u64 * row_bytes
+      if GGUFMatrix.device_type_supported?(info.type)
+        GGUFMatrix.new(k, n, info.type, ptr, bytes)
+      elsif info.type.q8_0?
+        qwen4_q8_0(k, n, ptr)
+      else
+        # F32 / F16 / BF16 control tensors stay full precision; anything else is dequantized.
+        m = SimpleMatrix.new(k, n)
+        buf = Pointer(Float32).malloc(k)
+        n.times do |c|
+          row = ptr + c.to_u64 * row_bytes
+          case info.type
+          when .f32?  then buf.copy_from(row.as(Pointer(Float32)), k)
+          when .bf16? then k.times { |i| bits = (row + i * 2).as(Pointer(UInt16)).value.to_u32 << 16; buf[i] = pointerof(bits).as(Pointer(Float32)).value }
+          when .f16?  then k.times { |i| buf[i] = half_to_f32((row + i * 2).as(Pointer(UInt16)).value) }
+          else
+            raise "#{info.name}: no dequant for #{info.type}" unless CPUKernels.dequant_row(info.type.value.to_i32, row, buf, k)
+          end
+          k.times { |i| m.data[i * n + c] = buf[i] }
+        end
+        DenseCudaWeight.from_simple(m)
+      end
+    end
+
+    # GGUF Q8_0 rows (fp16 scale + 32 int8 per block) are exactly QuantizedCudaMatrix's layout with an
+    # fp32 scale, so the conversion is lossless.
+    private def self.qwen4_q8_0(k : Int32, n : Int32, ptr : Pointer(UInt8)) : QuantizedCudaMatrix
+      qm = QuantizedCudaMatrix.new(k, n)
+      blocks = qm.blocks
+      raise "Q8_0 row of #{k} values is not whole blocks" unless k % 32 == 0
+      q = Array(Int8).new(n * k, 0_i8)
+      s = Array(Float32).new(n * blocks, 0.0_f32)
+      row_bytes = (k // 32) * 34
+      n.times do |c|
+        row = ptr + c.to_i64 * row_bytes
+        blocks.times do |b|
+          blk = row + b * 34
+          s[c * blocks + b] = half_to_f32(blk.as(Pointer(UInt16)).value)
+          32.times { |j| q[c * k + b * 32 + j] = (blk + 2 + j).value.to_i8! }
+        end
+      end
+      qm.upload(q, s)
+    end
+
+    private def self.qwen4_gdn(tensors : Hash(String, Qwen4Tensor), p : String, d : Int32, eps : Float32,
+                               v_heads : Int32, k_heads : Int32, state : Int32, conv_k : Int32) : GatedDeltaNetBlock
+      block = GatedDeltaNetBlock.new(d, 1, v_heads, k_heads, state, state, conv_k, eps.to_f64, allocate: false)
+      block.k_head_tiled = true
+      block.sigmoid_out_gate = true
+      k_dim = k_heads * state
+      v_dim = v_heads * state
+      qkvz = tensors["#{p}.attn_qkv_gate.weight"]
+      block.w_q = qwen4_dev_weight(qkvz, 0, k_dim)
+      block.w_k = qwen4_dev_weight(qkvz, k_dim, k_dim)
+      block.w_v = qwen4_dev_weight(qkvz, 2 * k_dim, v_dim)
+      block.w_gate = qwen4_dev_weight(qkvz, 2 * k_dim + v_dim, v_dim)
+      block.w_o = qwen4_dev_weight(tensors["#{p}.ssm_out.weight"])
+
+      # [d, beta (v_heads) | alpha (v_heads)]
+      ba = tensors["#{p}.ssm_beta_alpha.weight"]
+      vals = read_gguf_f32_tensor(ba.file, ba.info)
+      beta = SimpleMatrix.new(d, v_heads)
+      alpha = SimpleMatrix.new(d, v_heads)
+      v_heads.times do |h|
+        d.times do |i|
+          beta.data[i * v_heads + h] = vals[h * d + i]
+          alpha.data[i * v_heads + h] = vals[(v_heads + h) * d + i]
+        end
+      end
+      block.w_beta = beta.to_cuda
+      block.w_alpha = alpha.to_cuda
+
+      a_t = tensors["#{p}.ssm_a"]
+      dt_t = tensors["#{p}.ssm_dt.bias"]
+      ssm_a = read_gguf_f32_tensor(a_t.file, a_t.info)
+      dt = read_gguf_f32_tensor(dt_t.file, dt_t.info)
+      v_heads.times do |h|
+        raise "gguf: #{p}.ssm_a[#{h}] is #{ssm_a[h]}, expected negative" unless ssm_a[h] < 0
+        block.a_log[h] = Math.log(-ssm_a[h].to_f64) # see load_gguf_linear_attn_layer
+        block.dt_bias[h] = dt[h].to_f64
+      end
+
+      cv = tensors["#{p}.ssm_conv1d.weight"]
+      conv = read_gguf_f32_tensor(cv.file, cv.info)
+      cq = SimpleMatrix.new(k_dim, conv_k)
+      ck = SimpleMatrix.new(k_dim, conv_k)
+      cvv = SimpleMatrix.new(v_dim, conv_k)
+      k_dim.times { |i| conv_k.times { |j| cq[i, j] = conv[i * conv_k + j]; ck[i, j] = conv[(k_dim + i) * conv_k + j] } }
+      v_dim.times { |i| conv_k.times { |j| cvv[i, j] = conv[(2 * k_dim + i) * conv_k + j] } }
+      reverse_taps!(cq, block.conv_q.weight)
+      reverse_taps!(ck, block.conv_k.weight)
+      reverse_taps!(cvv, block.conv_v.weight)
+
+      nm = tensors["#{p}.ssm_norm.weight"]
+      block.out_norm.gamma = read_gguf_f32_matrix(nm.file, nm.info, 1, state)
+      block.out_norm.to_gpu!
+      block
+    end
+
+    private def self.qwen4_attn(tensors : Hash(String, Qwen4Tensor), p : String, d : Int32, eps : Float32,
+                                n_heads : Int32, n_kv : Int32, head_dim : Int32, theta : Float64,
+                                rot : Int32, max_context : Int32) : LlamaBlock
+      block = LlamaBlock.new(d, n_heads, 1, eps.to_f64, theta, n_kv, head_dim, allocate: false)
+      block.rotary_dim = rot if rot < head_dim
+      q = tensors["#{p}.attn_q.weight"]
+      wq, wg = split_gguf_q_gate(q.file, q.info, n_heads, head_dim, true)
+      block.w_q = wq
+      block.w_gate_attn = wg
+      block.w_k = qwen4_dev_weight(tensors["#{p}.attn_k.weight"])
+      block.w_v = qwen4_dev_weight(tensors["#{p}.attn_v.weight"])
+      block.w_o = qwen4_dev_weight(tensors["#{p}.attn_output.weight"])
+      qn = tensors["#{p}.attn_q_norm.weight"]
+      kn = tensors["#{p}.attn_k_norm.weight"]
+      block.q_norm = read_gguf_f32_tensor(qn.file, qn.info)
+      block.k_norm = read_gguf_f32_tensor(kn.file, kn.info)
+      block.kv_max_context = max_context
+      block
+    end
+
+    private def self.qwen4_ple(gf : GGUF::File, tensors : Hash(String, Qwen4Tensor), p : String,
+                               d : Int32, hc : Int32) : Qwen4Stack::PLE
+      a = "qwen4exp"
+      table = tensors["per_layer_token_embd.weight"]
+      raise "PLE table scale (FP8) is not supported" if tensors.has_key?("per_layer_token_embd.scale")
+      head_dim = table.info.shape[0].to_i32
+      bs, vs = GGUF::BLOCK_SIZE[table.info.type]
+      row_bytes = ((head_dim + vs - 1) // vs).to_i64 * bs
+      u64s = ->(k : String) { gf.metadata["#{a}.ple.#{k}"].as(Array(GGUF::MetaValue)).map { |v| v.as(UInt64 | UInt32 | Int32 | Int64).to_u64 } }
+      f32 = ->(name : String) { x = tensors[name]; read_gguf_f32_tensor(x.file, x.info) }
+      conv = f32.call("#{p}.ple_conv1d.weight")
+      ngram = gf.meta_u32("#{a}.ple.ngram_size").not_nil!.to_i32
+      kernel = gf.meta_u32("#{a}.ple.conv_kernel").not_nil!.to_i32
+      Qwen4Stack::PLE.new(
+        qwen4_dev_weight(tensors["#{p}.ple_key.weight"]), qwen4_dev_weight(tensors["#{p}.ple_value.weight"]),
+        f32.call("#{p}.ple_norm_key.weight"), f32.call("#{p}.ple_norm_query.weight"), f32.call("#{p}.ple_norm_conv.weight"),
+        conv, kernel, ngram,
+        table.file.tensor_ptr(table.info).not_nil!, table.info.type, row_bytes, head_dim,
+        gf.meta_u32("#{a}.ple.heads_per_ngram").not_nil!.to_i32, ngram,
+        gf.meta_u32("#{a}.ple.eos_token_id").not_nil!.to_i32,
+        u64s.call("layer_multipliers"), u64s.call("head_offsets"), u64s.call("head_vocab_sizes"), hc * d)
+    end
+
+    # Give every layer a device cache of its routed experts, all of the same share of the free VRAM:
+    # all 256 when they fit, otherwise the least recently used expert is replaced on a miss and read
+    # from the mmap (GGUFExpertCache). `reserve` is VRAM kept free for the KV cache and workspaces;
+    # SHAINET_QWEN4_EXPERT_CACHE_MB caps the experts' share.
+    private def self.qwen4_place_experts(layers : Array({MoEFF, Array(Qwen4Tensor)}), n_exp : Int32, reserve : Int64)
+      return if layers.empty?
+      free = CUDA.fully_available? ? (CUDA.memory_info.try(&.[:free]).try(&.to_i64) || 0_i64) : 0_i64
+      budget = free - reserve
+      if cap = ENV["SHAINET_QWEN4_EXPERT_CACHE_MB"]?.try(&.to_i64?)
+        budget = Math.min(budget, cap * 1024 * 1024)
+      end
+      total = layers.sum { |(_, ts)| ts.sum(&.info.byte_size).to_i64 }
+      frac = budget <= 0 ? 0.0 : Math.min(1.0, budget.to_f64 / total)
+      min_slots = 16
+      cached = 0_i64
+      layers.each do |(moe, ts)|
+        slots = (frac * n_exp).floor.to_i.clamp(min_slots, n_exp)
+        parts = ts.map do |x|
+          GGUFExpertCache::Part.new(x.info.shape[0].to_i32, x.info.shape[1].to_i32, x.info.type,
+            x.file.tensor_ptr(x.info).not_nil!, x.info.byte_size // n_exp.to_u64)
+        end
+        cache = GGUFExpertCache.new(parts, n_exp, slots)
+        cached += cache.device_bytes.to_i64
+        n_exp.times do |e|
+          ex = moe.experts[e]
+          w = Array(QuantizedWeight).new(3) do |i|
+            # A full cache never misses, so its experts take the plain views and skip the lookup.
+            cache.full? ? cache.view(e, i) : GGUFCachedMatrix.new(cache, e, i, parts[i].rows, parts[i].cols)
+          end
+          ex.gate_proj = w[0]
+          ex.up_proj = w[1]
+          ex.down_proj = w[2]
+        end
+        @@qwen4_caches << cache
+      end
+      Log.info do
+        "gguf: qwen4exp experts: #{cached // (1024 * 1024)} of #{total // (1024 * 1024)} MB cached on the device " \
+        "(#{(100.0 * cached / total).round(1)}%, #{(frac * n_exp).floor.to_i.clamp(min_slots, n_exp)} of #{n_exp} per layer)"
+      end
+    end
+
+    @@qwen4_caches = [] of GGUFExpertCache
+
+    # {hits, misses, streamed} over every Qwen4 expert cache, for profiling.
+    def self.qwen4_expert_cache_stats : {UInt64, UInt64, UInt64}
+      {@@qwen4_caches.sum(&.hits), @@qwen4_caches.sum(&.misses), @@qwen4_caches.sum(&.streamed)}
+    end
+  end
+end
