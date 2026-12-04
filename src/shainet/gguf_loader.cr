@@ -60,10 +60,16 @@ module SHAInet
     #
     # Returns nil when the file has no MTP block. The head's weights go to the device individually
     # (about 270 MB for the 27B), so call this after the trunk is placed.
-    def self.load_gguf_mtp(path : String, max_context : Int32? = nil) : MTPHead?
+    def self.load_gguf_mtp(path : String, max_context : Int32? = nil) : (MTPHead | Qwen4MTP)?
       return if @@mtp_declined
       gf = GGUF::File.open(path)
       arch = gf.meta_string("general.architecture") || raise "GGUF missing general.architecture"
+      if arch == "qwen4exp"
+        # Built by load_gguf_qwen4 with the trunk, from the same file.
+        head = qwen4_mtp_head
+        Log.info { head ? "gguf: qwen4exp MTP head blk.#{gf.meta_u32("#{arch}.block_count").try(&.- 1)} attached" : "gguf: no qwen4exp MTP head loaded" }
+        return head
+      end
       raise "unsupported GGUF architecture for MTP: #{arch} (expected qwen35)" unless arch == "qwen35"
       n_layers = (gf.meta_u32("#{arch}.block_count") || raise "missing block_count").to_i32
       nextn = (gf.meta_u32("#{arch}.nextn_predict_layers") || 0).to_i32

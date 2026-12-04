@@ -369,6 +369,76 @@ module SHAInet
       Profile.measure("block.residual") { h + ff_out }
     end
 
+    # The attention sub-block alone: an already-normed input in, the attention output (after the
+    # gate and w_o) out, with the KV cache advanced. For a caller that owns the residual and the
+    # FFN itself (Qwen4's hyper-connections).
+    def attend_cached(normed : SimpleMatrix) : SimpleMatrix
+      attention_cached_cpu(normed)
+    end
+
+    # The same on the device, for any row count: `x` normed input, `dst` [rows, d_model] receives
+    # the output. False (nothing written) when the device path does not apply.
+    def attend_cached_device(x : CudaMatrix, dst : CudaMatrix) : Bool
+      if x.rows == 1 && attend_device_capable?
+        attention_cached_device(x, dst)
+        return true
+      end
+      attention_prefill_device_into(x, dst)
+    end
+
+    # One decode row that attends only to the cache cells in `sel` (Qwen4's QSA selection), which
+    # must include the new token's own cell, `cached_length` before the call. The rows are gathered
+    # into a compact cache and the ordinary single-query kernel runs over it.
+    def attend_cached_device_selected(x : CudaMatrix, dst : CudaMatrix, sel : Array(Int32)) : Bool
+      return false unless x.rows == 1 && attend_device_capable? && CUDA.qwen4_kernels_available?
+      attention_cached_device(x, dst, sel)
+      true
+    end
+
+    @@sel_k = Pointer(UInt8).null
+    @@sel_v = Pointer(UInt8).null
+    @@sel_bytes = 0_u64
+    @@sel_idx = Pointer(Int32).null
+    @@sel_idx_cap = 0
+
+    private def attend_selected(q : Pointer(Float32), sel : Array(Int32), scale : Float32)
+      n = sel.size
+      rb = kv_row_bytes
+      bytes = @num_kv_heads.to_u64 * n.to_u64 * rb
+      if bytes > @@sel_bytes
+        CUDA.free(@@sel_k.as(Pointer(Void))) unless @@sel_k.null?
+        CUDA.free(@@sel_v.as(Pointer(Void))) unless @@sel_v.null?
+        kp = Pointer(Void).null
+        vp = Pointer(Void).null
+        CUDA.malloc(pointerof(kp), bytes)
+        CUDA.malloc(pointerof(vp), bytes)
+        @@sel_k = kp.as(Pointer(UInt8))
+        @@sel_v = vp.as(Pointer(UInt8))
+        @@sel_bytes = bytes
+      end
+      if n > @@sel_idx_cap
+        CUDA.free(@@sel_idx.as(Pointer(Void))) unless @@sel_idx.null?
+        ip = Pointer(Void).null
+        CUDA.malloc(pointerof(ip), n.to_u64 * 4)
+        @@sel_idx = ip.as(Pointer(Int32))
+        @@sel_idx_cap = n
+      end
+      CUDA.memcpy(@@sel_idx.as(Pointer(Void)), sel.to_unsafe.as(Pointer(Void)), n.to_u64 * 4, CUDA::MemcpyKind::HostToDevice)
+      CUDA.kv_gather_rows(@@sel_k, @gpu_k_cache.as(Pointer(UInt8)), @@sel_idx, n, @num_kv_heads, @gpu_cache_cap, n, rb.to_i32) ||
+        raise "kv_gather_rows failed"
+      CUDA.kv_gather_rows(@@sel_v, @gpu_v_cache.as(Pointer(UInt8)), @@sel_idx, n, @num_kv_heads, @gpu_cache_cap, n, rb.to_i32) ||
+        raise "kv_gather_rows failed"
+      attend_kv(q, 1, n - 1, @num_heads // @num_kv_heads, scale, @@sel_k.as(Pointer(Void)), @@sel_v.as(Pointer(Void)), n)
+    end
+
+    def attend_device_capable? : Bool
+      return false unless CUDA.fully_available? && CUDA.block_device_kernels_available?
+      return false unless CUDA.attention_device_kernels_available?
+      return false unless @w_q.is_a?(QuantizedWeight) && @w_k.is_a?(QuantizedWeight) &&
+                          @w_v.is_a?(QuantizedWeight) && @w_o.is_a?(QuantizedWeight)
+      device_attn_gate_reachable? && gpu_attention?
+    end
+
     # Device-resident workspaces for the block chain, one set per block.
     @dev_n1 : CudaMatrix? = nil
     @dev_n2 : CudaMatrix? = nil
@@ -531,7 +601,7 @@ module SHAInet
     # device kernels, K/V are appended into the device cache by the existing append
     # kernel (which already read from device memory), the attention kernel consumes
     # the device Q directly, and o_proj writes a device buffer. Nothing crosses PCIe.
-    private def attention_cached_device(x : CudaMatrix, dst : CudaMatrix) : Nil
+    private def attention_cached_device(x : CudaMatrix, dst : CudaMatrix, sel : Array(Int32)? = nil) : Nil
       head_dim = @head_dim
       scale = (1.0 / Math.sqrt(head_dim.to_f64)).to_f32
       pos = @cache_len
@@ -607,7 +677,11 @@ module SHAInet
       @cache_len = total_len
 
       Profile.measure("attn.dev_kernel") do
-        attend_kv(qd.device_ptr.not_nil!, 1, pos, @num_heads // @num_kv_heads, scale)
+        if cells = sel
+          attend_selected(qd.device_ptr.not_nil!, cells, scale)
+        else
+          attend_kv(qd.device_ptr.not_nil!, 1, pos, @num_heads // @num_kv_heads, scale)
+        end
       end
 
       Profile.measure("attn.dev_oproj") do
@@ -1845,7 +1919,9 @@ module SHAInet
     # (0.298 ms to 0.944 ms across a 14x range) where the single-block kernel scales linearly. With 16
     # attention layers that is ~104 ms of per-token attention at 14k becoming ~15 ms.
     private def attend_kv(q : Pointer(Float32), n : Int32, base_pos : Int32,
-                          heads_per_kv : Int32, scale : Float32)
+                          heads_per_kv : Int32, scale : Float32,
+                          kc : Pointer(Void) = @gpu_k_cache, vc : Pointer(Void) = @gpu_v_cache,
+                          cap : Int32 = @gpu_cache_cap)
       # The q4 cache holds keys rotated by a fixed orthogonal transform, so q gets the same rotation
       # (q.k is unchanged). In place: q is dead after attention on every path that calls this.
       CUDA.kv_q4_rotate_q(q, n, @num_heads, @head_dim) if kv_dtype.q4?
@@ -1864,8 +1940,8 @@ module SHAInet
                  in .f16? then "f16"
                  in .f32? then "f32"
                  end
-        return if CUDA.attention_prefill(suffix, q, @gpu_k_cache, @gpu_v_cache, @@gpu_attn_out,
-                    n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+        return if CUDA.attention_prefill(suffix, q, kc, vc, @@gpu_attn_out,
+                    n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
       end
 
       # The kernels below need a workspace; the tiled one does not, so prefill no longer sizes it up
@@ -1877,21 +1953,21 @@ module SHAInet
       if use_split_attn?
         ok = case kv_dtype
              in .q4?
-               CUDA.attention_split_kv_q4(q, @gpu_k_cache.as(Pointer(UInt8)),
-                 @gpu_v_cache.as(Pointer(UInt8)), @@gpu_attn_out, @@gpu_attn_ws,
-                 n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+               CUDA.attention_split_kv_q4(q, kc.as(Pointer(UInt8)),
+                 vc.as(Pointer(UInt8)), @@gpu_attn_out, @@gpu_attn_ws,
+                 n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
              in .fp8?
-               CUDA.attention_split_kv_fp8(q, @gpu_k_cache.as(Pointer(UInt8)),
-                 @gpu_v_cache.as(Pointer(UInt8)), @@gpu_attn_out, @@gpu_attn_ws,
-                 n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+               CUDA.attention_split_kv_fp8(q, kc.as(Pointer(UInt8)),
+                 vc.as(Pointer(UInt8)), @@gpu_attn_out, @@gpu_attn_ws,
+                 n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
              in .f16?
-               CUDA.attention_split_kv_f16(q, @gpu_k_cache.as(Pointer(UInt16)),
-                 @gpu_v_cache.as(Pointer(UInt16)), @@gpu_attn_out, @@gpu_attn_ws,
-                 n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+               CUDA.attention_split_kv_f16(q, kc.as(Pointer(UInt16)),
+                 vc.as(Pointer(UInt16)), @@gpu_attn_out, @@gpu_attn_ws,
+                 n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
              in .f32?
-               CUDA.attention_split_kv_f32(q, @gpu_k_cache.as(Pointer(Float32)),
-                 @gpu_v_cache.as(Pointer(Float32)), @@gpu_attn_out, @@gpu_attn_ws,
-                 n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+               CUDA.attention_split_kv_f32(q, kc.as(Pointer(Float32)),
+                 vc.as(Pointer(Float32)), @@gpu_attn_out, @@gpu_attn_ws,
+                 n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
              end
         # The workspace was sized for THIS path, so falling through to the single-block kernel would
         # overrun it. The predicate already confirmed the kernels load, so a false here is a real
@@ -1905,17 +1981,17 @@ module SHAInet
         # resolve_kv_dtype only picks q4 with the split path on, so this is not reachable.
         raise "the q4 KV cache requires the split attention path"
       in .fp8?
-        CUDA.attention_kv_fp8(q, @gpu_k_cache.as(Pointer(UInt8)),
-          @gpu_v_cache.as(Pointer(UInt8)), @@gpu_attn_out, @@gpu_attn_ws,
-          n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+        CUDA.attention_kv_fp8(q, kc.as(Pointer(UInt8)),
+          vc.as(Pointer(UInt8)), @@gpu_attn_out, @@gpu_attn_ws,
+          n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
       in .f16?
-        CUDA.attention_kv_f16(q, @gpu_k_cache.as(Pointer(UInt16)),
-          @gpu_v_cache.as(Pointer(UInt16)), @@gpu_attn_out, @@gpu_attn_ws,
-          n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+        CUDA.attention_kv_f16(q, kc.as(Pointer(UInt16)),
+          vc.as(Pointer(UInt16)), @@gpu_attn_out, @@gpu_attn_ws,
+          n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
       in .f32?
-        CUDA.attention_kv_f32(q, @gpu_k_cache.as(Pointer(Float32)),
-          @gpu_v_cache.as(Pointer(Float32)), @@gpu_attn_out, @@gpu_attn_ws,
-          n, base_pos, @num_heads, heads_per_kv, @head_dim, @gpu_cache_cap, scale)
+        CUDA.attention_kv_f32(q, kc.as(Pointer(Float32)),
+          vc.as(Pointer(Float32)), @@gpu_attn_out, @@gpu_attn_ws,
+          n, base_pos, @num_heads, heads_per_kv, @head_dim, cap, scale)
       end
     end
 

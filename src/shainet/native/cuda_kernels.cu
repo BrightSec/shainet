@@ -3872,7 +3872,9 @@ __device__ __forceinline__ float iq3_dot8(unsigned int g1, unsigned int g2, unsi
 __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
                                    const unsigned char* __restrict__ w,
                                    float* __restrict__ y,
-                                   int M, int N, int K) {
+                                   int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     // Codebook staged in SHARED memory, not read from constant memory.
     //
     // Constant memory serves a warp best when all 32 lanes read the same address; a codebook lookup
@@ -3891,14 +3893,16 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ3XXS_BLOCK_BYTES;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
 
     // Lane l handles group l of 32: sub-block ib32 = l/4, position within it lpos = l%4.
     const int ib32 = lane >> 2;
     const int lpos = lane & 3;
 
     for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = w + (long)n * row_bytes;
+        const unsigned char* wrow = wbase + (long)n * row_bytes;
         float acc = 0.0f;
         #pragma unroll 4
         for (int b = 0; b < nblocks; ++b) {
@@ -3924,7 +3928,9 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
 __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
                                  const unsigned char* __restrict__ w,
                                  float* __restrict__ y,
-                                 int M, int N, int K) {
+                                 int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     // 2 KB codebook staged in shared memory -- see gemv_iq3xxs_kernel for why constant memory is
     // the wrong home for a lookup whose index differs per lane.
     __shared__ unsigned int s_grid[512];
@@ -3938,13 +3944,15 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ3S_BLOCK_BYTES;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
 
     const int ib32 = lane >> 2;   // which 32-value sub-block
     const int lpos = lane & 3;    // group of 8 within it
 
     for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = w + (long)n * row_bytes;
+        const unsigned char* wrow = wbase + (long)n * row_bytes;
         float acc = 0.0f;
         #pragma unroll 4
         for (int b = 0; b < nblocks; ++b) {
@@ -3979,7 +3987,9 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
 __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
                                   const unsigned char* __restrict__ w,
                                   float* __restrict__ y,
-                                  int M, int N, int K) {
+                                  int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     const int lane = threadIdx.x & 31;
     const int wpb = blockDim.x >> 5;
     const int m = blockIdx.y;
@@ -3987,7 +3997,9 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ4XS_BLOCK_BYTES;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
 
     // 32 lanes x 4 bytes covers the whole 128-byte qs, each byte read exactly once.
     const int b0 = lane * 4;       // first qs byte this lane owns
@@ -3997,7 +4009,7 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
     const int vhi = vlo + 16;      // matching high-nibble value
 
     for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = w + (long)n * row_bytes;
+        const unsigned char* wrow = wbase + (long)n * row_bytes;
         float acc = 0.0f;
         #pragma unroll 4
         for (int b = 0; b < nblocks; ++b) {
@@ -4164,7 +4176,9 @@ __global__ void dequant_iq3s_rows_kernel(const unsigned char* __restrict__ w,
 __global__ void gemv_q4k_kernel(const float* __restrict__ x,
                                 const unsigned char* __restrict__ w,
                                 float* __restrict__ y,
-                                int M, int N, int K) {
+                                int M, int N, int K,
+                                const int* __restrict__ xmap = nullptr,
+                                const unsigned char* const* __restrict__ wmap = nullptr) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
@@ -4173,8 +4187,10 @@ __global__ void gemv_q4k_kernel(const float* __restrict__ x,
 
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_Q4K_BLOCK_BYTES;
-    const unsigned char* wrow = w + (long)n * row_bytes;
-    const float* xrow = x + (long)m * K;
+    // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
+    const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
+    const unsigned char* wbase = wmap ? wmap[m] : w;
+    const unsigned char* wrow = wbase + (long)n * row_bytes;
 
     const int b0 = lane * 4;          // first qs byte this lane owns
     const int j64 = b0 >> 5;          // 64-value sub-block
@@ -5734,4 +5750,229 @@ int mmq_gemm(int offset, const signed char* xq, const float* xs, const float* xs
     default: return mmq_gemm_launch<128, 128, 2, 4, 2>(offset, xq, xs, xsum, wq, ws, wo, y, M, rows, K, ldy);
     }
 }
+} // extern "C"
+
+// ---- Qwen4 hyper-connections (llama.cpp qwen4exp build_hc_mix / build_hc_combine) ----
+// The residual is [T, hc, d]: hc parallel streams per token.
+extern "C" {
+
+// RMSNorm of every [d] stream row, times the [hc, d] gamma of its stream. One block per row.
+__global__ void qwen4_hc_norm_kernel(const float* x, const float* gamma, float* out,
+                                     int d, int hc, float eps) {
+    const int row = blockIdx.x;
+    const float* xr = x + (long long)row * d;
+    float* yr = out + (long long)row * d;
+    const float* g = gamma + (long long)(row % hc) * d;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) ss += xr[i] * xr[i];
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffff, ss, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x + 31) / 32 ? red[threadIdx.x] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(red[0] / d + eps);
+    for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = xr[i] * inv * g[i];
+}
+
+int qwen4_hc_norm(const float* x, const float* gamma, float* out, int rows, int d, int hc, float eps) {
+    if (rows <= 0) return 1;
+    qwen4_hc_norm_kernel<<<rows, 256>>>(x, gamma, out, d, hc, eps);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// li [T, lo + hc] (lo + hc = row width ld): lo_out = silu(li * scale) over the first lo columns, and
+// when inject is set, w[T, hc] = 2 * sigmoid(li * scale) over the last hc.
+__global__ void qwen4_hc_lo_kernel(const float* li, float* lo_out, float* w, int T, int lo, int hc,
+                                   int ld, float scale, int inject) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int width = lo + (inject ? hc : 0);
+    if (i >= T * width) return;
+    const int t = i / width, j = i % width;
+    const float v = li[(long long)t * ld + j] * scale;
+    const float s = 1.0f / (1.0f + __expf(-v));
+    if (j < lo) lo_out[(long long)t * lo + j] = v * s;
+    else w[t * hc + (j - lo)] = 2.0f * s;
+}
+
+int qwen4_hc_lo(const float* li, float* lo_out, float* w, int T, int lo, int hc, int ld, float scale, int inject) {
+    const int n = T * (lo + (inject ? hc : 0));
+    if (n <= 0) return 1;
+    qwen4_hc_lo_kernel<<<(n + 255) / 256, 256>>>(li, lo_out, w, T, lo, hc, ld, scale, inject);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// mixed[t, i] = mean over s of xn[t, s, i] * sigmoid(gate[t, s, i]).
+__global__ void qwen4_hc_mixed_kernel(const float* xn, const float* gate, float* mixed, int T, int hc, int d) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * d) return;
+    const int t = i / d, c = i % d;
+    float acc = 0.0f;
+    for (int s = 0; s < hc; ++s) {
+        const long long k = ((long long)t * hc + s) * d + c;
+        acc += xn[k] / (1.0f + __expf(-gate[k]));
+    }
+    mixed[i] = acc / hc;
+}
+
+int qwen4_hc_mixed(const float* xn, const float* gate, float* mixed, int T, int hc, int d) {
+    const int n = T * d;
+    if (n <= 0) return 1;
+    qwen4_hc_mixed_kernel<<<(n + 255) / 256, 256>>>(xn, gate, mixed, T, hc, d);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// res[t, s, i] += blk[t, i] * w[t, s].
+__global__ void qwen4_hc_combine_kernel(float* res, const float* blk, const float* w, int T, int hc, int d) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)T * hc * d) return;
+    const int c = i % d;
+    const long long ts = i / d;
+    const int t = ts / hc;
+    res[i] += blk[(long long)t * d + c] * w[ts];
+}
+
+int qwen4_hc_combine(float* res, const float* blk, const float* w, int T, int hc, int d) {
+    const long long n = (long long)T * hc * d;
+    if (n <= 0) return 1;
+    qwen4_hc_combine_kernel<<<(unsigned)((n + 255) / 256), 256>>>(res, blk, w, T, hc, d);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Shared expert: out[t, i] += sh[t, i] * sigmoid(dot(x[t], g)). One block per token.
+__global__ void qwen4_shared_gate_add_kernel(float* out, const float* sh, const float* x, const float* g, int d) {
+    const int t = blockIdx.x;
+    const float* xr = x + (long long)t * d;
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) dot += xr[i] * g[i];
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = dot;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x + 31) / 32 ? red[threadIdx.x] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float gate = 1.0f / (1.0f + __expf(-red[0]));
+    for (int i = threadIdx.x; i < d; i += blockDim.x) out[(long long)t * d + i] += sh[(long long)t * d + i] * gate;
+}
+
+int qwen4_shared_gate_add(float* out, const float* sh, const float* x, const float* g, int T, int d) {
+    if (T <= 0) return 1;
+    qwen4_shared_gate_add_kernel<<<T, 256>>>(out, sh, x, g, d);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+} // extern "C"
+
+// ---- Qwen4 QSA (llama.cpp qwen4exp build_qsa_sel) ----
+extern "C" {
+
+// score[j] = scale * sum over heads h of relu(q[h] . pk[j]), pk [n_pool, dim], q [heads, dim].
+// One warp per pool.
+__global__ void qwen4_qsa_scores_kernel(const float* pk, const float* q, float* out, int n_pool,
+                                        int heads, int dim, float scale) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (warp >= n_pool) return;
+    const float* k = pk + (long long)warp * dim;
+    float total = 0.0f;
+    for (int h = 0; h < heads; ++h) {
+        const float* qh = q + h * dim;
+        float dot = 0.0f;
+        for (int i = lane; i < dim; i += 32) dot += qh[i] * k[i];
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
+        total += dot > 0.0f ? dot : 0.0f;
+    }
+    if (lane == 0) out[warp] = total * scale;
+}
+
+int qwen4_qsa_scores(const float* pk, const float* q, float* out, int n_pool, int heads, int dim, float scale) {
+    if (n_pool <= 0) return 1;
+    const int threads = 256;
+    const int blocks = (n_pool * 32 + threads - 1) / threads;
+    qwen4_qsa_scores_kernel<<<blocks, threads>>>(pk, q, out, n_pool, heads, dim, scale);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// Copy the KV rows of the selected cells, per head, into a compact cache of capacity dst_cap:
+// dst[h, i] = src[h, idx[i]], rows of row_bytes bytes (any cache dtype).
+__global__ void kv_gather_rows_kernel(unsigned char* dst, const unsigned char* src, const int* idx, int n_sel,
+                                      int heads, int src_cap, int dst_cap, int row_bytes) {
+    const int row = blockIdx.x; // h * n_sel + i
+    const int h = row / n_sel, i = row % n_sel;
+    const unsigned char* s = src + ((long long)h * src_cap + idx[i]) * row_bytes;
+    unsigned char* d = dst + ((long long)h * dst_cap + i) * row_bytes;
+    for (int b = threadIdx.x; b < row_bytes; b += blockDim.x) d[b] = s[b];
+}
+
+int kv_gather_rows(unsigned char* dst, const unsigned char* src, const int* idx, int n_sel, int heads,
+                   int src_cap, int dst_cap, int row_bytes) {
+    if (n_sel <= 0) return 1;
+    kv_gather_rows_kernel<<<heads * n_sel, 128>>>(dst, src, idx, n_sel, heads, src_cap, dst_cap, row_bytes);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+} // extern "C"
+
+// ---- MoE over (token, expert) pairs, one launch per projection ----
+// A few tokens (decode, a speculative verify pass) route to up to tokens * top_k experts. Running
+// each as its own GEMV costs a launch per expert per projection; here row p of the grid computes
+// pair p, reading x row xmap[p] with expert weight wmap[p] (same type, N and K for every pair).
+extern "C" {
+
+int moe_gemv_pairs(int ggml_type, const float* x, const int* xmap, const unsigned char* const* wmap,
+                   float* y, int P, int N, int K) {
+    if (P <= 0) return 1;
+    if (K % GGUF_QK_K != 0) return 0;
+    switch (ggml_type) {
+    case 18: {
+        dim3 grid(iq_gemv_grid(N), P);
+        gemv_iq3xxs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    case 21: {
+        dim3 grid(iq_gemv_grid(N), P);
+        gemv_iq3s_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    case 23: {
+        dim3 grid(iq_gemv_grid(N), P);
+        gemv_iq4xs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    case 12: {
+        dim3 grid((N + 3) / 4, P);
+        gemv_q4k_kernel<<<grid, 128>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    }
+    default:
+        return 0;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// out[t, c] = sum over j < kk of wts[t * kk + j] * src[t * kk + j, c].
+__global__ void moe_pairs_combine_kernel(float* out, const float* src, const float* wts, int T, int kk, int d) {
+    const long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long)T * d) return;
+    const int t = i / d, c = i % d;
+    float acc = 0.0f;
+    for (int j = 0; j < kk; ++j) acc += wts[t * kk + j] * src[(long)(t * kk + j) * d + c];
+    out[i] = acc;
+}
+
+int moe_pairs_combine(float* out, const float* src, const float* wts, int T, int kk, int d) {
+    const long n = (long)T * d;
+    if (n <= 0) return 1;
+    moe_pairs_combine_kernel<<<(unsigned)((n + 255) / 256), 256>>>(out, src, wts, T, kk, d);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 } // extern "C"

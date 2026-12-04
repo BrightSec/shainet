@@ -90,6 +90,12 @@ module SHAInet
       @head_norm.forward(y)
     end
 
+    # {rows for the LM head, h of the next chained step}: both the normed output for this head.
+    def draft_step(tokens : Array(Int32), h : SimpleMatrix, embed : EmbeddingLayer) : {SimpleMatrix, SimpleMatrix}
+      hout = forward(tokens, h, embed)
+      {hout, hout}
+    end
+
     private def run_block(x : CudaMatrix) : SimpleMatrix
       if @block.block_device_capable?
         res = x.rows > 1 ? @block.forward_cached_device_multi(x) : @block.forward_cached_device(x)

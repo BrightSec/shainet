@@ -1,0 +1,290 @@
+require "./spec_helper"
+
+# Qwen4-35B-A3B (GGUF qwen4exp). The pieces below are checked against plain host arithmetic; the
+# model as a whole against llama.cpp, by the gated example at the end (it needs the 30 GB GGUF).
+
+private def sigmoid(x : Float64) : Float64
+  1.0 / (1.0 + Math.exp(-x))
+end
+
+private def upload(v : Array(Float32), rows : Int32, cols : Int32) : SHAInet::CudaMatrix
+  m = SHAInet::CudaMatrix.new(rows, cols)
+  m.raw_data.to_unsafe.copy_from(v.to_unsafe, v.size)
+  m.mark_host_modified!
+  m.sync_to_device!("spec")
+  m
+end
+
+private def download(m : SHAInet::CudaMatrix) : Array(Float32)
+  m.mark_device_dirty!
+  m.sync_from_device!("spec")
+  m.raw_data.dup
+end
+
+private def close_to(a : Array(Float32), b : Array(Float64), tol = 1e-4)
+  a.size.should eq(b.size)
+  a.each_with_index { |v, i| v.to_f64.should be_close(b[i], tol * (1.0 + b[i].abs)) }
+end
+
+describe SHAInet::Qwen4Stack do
+  describe ".top_indices" do
+    it "returns the k largest, ties to the lower index" do
+      v = [1.0_f32, 5.0_f32, 3.0_f32, 5.0_f32, 0.0_f32, 5.0_f32]
+      SHAInet::Qwen4Stack.top_indices(v, 2).sort.should eq([1, 3])
+      SHAInet::Qwen4Stack.top_indices(v, 4).sort.should eq([1, 2, 3, 5])
+      SHAInet::Qwen4Stack.top_indices(v, 10).should eq((0...6).to_a)
+    end
+
+    it "agrees with a sort on random scores" do
+      rng = Random.new(7)
+      20.times do
+        v = Array(Float32).new(3000) { rng.rand.to_f32 }
+        k = rng.rand(1..600)
+        want = (0...v.size).to_a.sort_by { |i| {-v[i], i} }.first(k).sort
+        SHAInet::Qwen4Stack.top_indices(v, k).sort.should eq(want)
+      end
+    end
+  end
+
+  describe "QSA" do
+    it "goes sparse only past blocks * kpool + kpool - 1 tokens" do
+      SHAInet::Qwen4Stack::QSA.sparse_at?(2050, 4, 512).should be_false
+      SHAInet::Qwen4Stack::QSA.sparse_at?(2051, 4, 512).should be_true
+    end
+  end
+end
+
+describe "Qwen4 CUDA kernels" do
+  it "match the host arithmetic of llama.cpp's build_hc_mix / build_hc_combine" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_kernels_available?
+    rng = Random.new(3)
+    t, hc, d, lo = 3, 4, 64, 16
+    x = Array(Float32).new(t * hc * d) { (rng.rand * 2 - 1).to_f32 }
+    gamma = Array(Float32).new(hc * d) { (rng.rand + 0.5).to_f32 }
+    eps = 1e-6_f32
+
+    xn_ref = Array(Float64).new(t * hc * d, 0.0)
+    (t * hc).times do |r|
+      ss = (0...d).sum { |i| x[r * d + i].to_f64 ** 2 }
+      inv = 1.0 / Math.sqrt(ss / d + eps)
+      d.times { |i| xn_ref[r * d + i] = x[r * d + i] * inv * gamma[(r % hc) * d + i] }
+    end
+    xd = upload(x, t, hc * d)
+    gd = upload(gamma, 1, hc * d)
+    xn = SHAInet::CudaMatrix.new(t, hc * d)
+    SHAInet::CUDA.qwen4_hc_norm(xd.device_ptr.not_nil!, gd.device_ptr.not_nil!, xn.device_ptr.not_nil!, t * hc, d, hc, eps).should be_true
+    close_to(download(xn), xn_ref)
+
+    ld = lo + hc
+    li = Array(Float32).new(t * ld) { (rng.rand * 4 - 2).to_f32 }
+    lid = upload(li, t, ld)
+    lod = SHAInet::CudaMatrix.new(t, lo)
+    wd = SHAInet::CudaMatrix.new(t, hc)
+    SHAInet::CUDA.qwen4_hc_lo(lid.device_ptr.not_nil!, lod.device_ptr.not_nil!, wd.device_ptr.not_nil!, t, lo, hc, ld, 0.25_f32, true).should be_true
+    lo_ref = [] of Float64
+    w_ref = [] of Float64
+    t.times do |r|
+      lo.times { |j| v = li[r * ld + j] * 0.25; lo_ref << v * sigmoid(v) }
+      hc.times { |s| w_ref << 2.0 * sigmoid(li[r * ld + lo + s] * 0.25) }
+    end
+    close_to(download(lod), lo_ref)
+    close_to(download(wd), w_ref)
+
+    gate = Array(Float32).new(t * hc * d) { (rng.rand * 2 - 1).to_f32 }
+    gt = upload(gate, t, hc * d)
+    xnh = upload(xn_ref.map(&.to_f32), t, hc * d)
+    mixed = SHAInet::CudaMatrix.new(t, d)
+    SHAInet::CUDA.qwen4_hc_mixed(xnh.device_ptr.not_nil!, gt.device_ptr.not_nil!, mixed.device_ptr.not_nil!, t, hc, d).should be_true
+    mixed_ref = Array(Float64).new(t * d) do |k|
+      r, i = k.divmod(d)
+      (0...hc).sum { |s| xn_ref[(r * hc + s) * d + i] * sigmoid(gate[(r * hc + s) * d + i]) } / hc
+    end
+    close_to(download(mixed), mixed_ref)
+
+    blk = Array(Float32).new(t * d) { (rng.rand * 2 - 1).to_f32 }
+    bd = upload(blk, t, d)
+    wts = w_ref.map(&.to_f32)
+    wtd = upload(wts, t, hc)
+    SHAInet::CUDA.qwen4_hc_combine(xd.device_ptr.not_nil!, bd.device_ptr.not_nil!, wtd.device_ptr.not_nil!, t, hc, d).should be_true
+    comb_ref = Array(Float64).new(t * hc * d) do |k|
+      r = k // (hc * d)
+      s = (k // d) % hc
+      x[k].to_f64 + blk[r * d + k % d].to_f64 * wts[r * hc + s]
+    end
+    close_to(download(xd), comb_ref)
+  end
+
+  it "adds the sigmoid-gated shared expert" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_kernels_available?
+    rng = Random.new(5)
+    t, d = 2, 300
+    o = Array(Float32).new(t * d) { rng.rand.to_f32 }
+    sh = Array(Float32).new(t * d) { rng.rand.to_f32 }
+    x = Array(Float32).new(t * d) { (rng.rand - 0.5).to_f32 }
+    g = Array(Float32).new(d) { (rng.rand - 0.5).to_f32 }
+    od = upload(o, t, d)
+    SHAInet::CUDA.qwen4_shared_gate_add(od.device_ptr.not_nil!, upload(sh, t, d).device_ptr.not_nil!,
+      upload(x, t, d).device_ptr.not_nil!, upload(g, 1, d).device_ptr.not_nil!, t, d).should be_true
+    want = Array(Float64).new(t * d) do |k|
+      r = k // d
+      gate = sigmoid((0...d).sum { |i| x[r * d + i].to_f64 * g[i] })
+      o[k].to_f64 + sh[k].to_f64 * gate
+    end
+    close_to(download(od), want)
+  end
+
+  it "scores QSA blocks as the sum over heads of relu(q . k), scaled" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_kernels_available?
+    rng = Random.new(9)
+    n, heads, dim = 37, 4, 128
+    pk = Array(Float32).new(n * dim) { (rng.rand - 0.5).to_f32 }
+    q = Array(Float32).new(heads * dim) { (rng.rand - 0.5).to_f32 }
+    out_d = SHAInet::CudaMatrix.new(1, n)
+    SHAInet::CUDA.qwen4_qsa_scores(upload(pk, n, dim).device_ptr.not_nil!, upload(q, heads, dim).device_ptr.not_nil!,
+      out_d.device_ptr.not_nil!, n, heads, dim, 0.125_f32).should be_true
+    want = Array(Float64).new(n) do |j|
+      (0...heads).sum { |h| Math.max(0.0, (0...dim).sum { |i| q[h * dim + i].to_f64 * pk[j * dim + i] }) } * 0.125
+    end
+    close_to(download(out_d), want)
+  end
+
+  it "gathers selected KV rows per head" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_kernels_available?
+    heads, cap, rb = 2, 10, 12
+    src = Bytes.new(heads * cap * rb) { |i| (i % 251).to_u8 }
+    sel = [7, 0, 3]
+    sp = Pointer(Void).null
+    dp = Pointer(Void).null
+    ip = Pointer(Void).null
+    SHAInet::CUDA.malloc(pointerof(sp), src.size.to_u64)
+    SHAInet::CUDA.malloc(pointerof(dp), (heads * sel.size * rb).to_u64)
+    SHAInet::CUDA.malloc(pointerof(ip), (sel.size * 4).to_u64)
+    SHAInet::CUDA.memcpy(sp, src.to_unsafe.as(Pointer(Void)), src.size.to_u64, SHAInet::CUDA::MemcpyKind::HostToDevice)
+    SHAInet::CUDA.memcpy(ip, sel.to_unsafe.as(Pointer(Void)), (sel.size * 4).to_u64, SHAInet::CUDA::MemcpyKind::HostToDevice)
+    SHAInet::CUDA.kv_gather_rows(dp.as(Pointer(UInt8)), sp.as(Pointer(UInt8)), ip.as(Pointer(Int32)), sel.size, heads, cap, sel.size, rb).should be_true
+    got = Bytes.new(heads * sel.size * rb)
+    SHAInet::CUDA.memcpy(got.to_unsafe.as(Pointer(Void)), dp, got.size.to_u64, SHAInet::CUDA::MemcpyKind::DeviceToHost)
+    heads.times do |h|
+      sel.each_with_index do |c, i|
+        got[(h * sel.size + i) * rb, rb].should eq(src[(h * cap + c) * rb, rb])
+      end
+    end
+    {sp, dp, ip}.each { |p| SHAInet::CUDA.free(p) }
+  end
+end
+
+describe SHAInet::GGUFExpertCache do
+  it "serves every expert's bytes through an LRU of fewer slots" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    n_exp = 6
+    k, n = 256, 4 # one Q4_K block per row
+    bytes = (n * 144).to_u64
+    host = Bytes.new((bytes * n_exp).to_i32) { |i| (i * 7 % 256).to_u8 }
+    part = SHAInet::GGUFExpertCache::Part.new(k, n, SHAInet::GGUF::GGMLType::Q4_K, host.to_unsafe, bytes)
+    cache = SHAInet::GGUFExpertCache.new([part], n_exp, 3)
+    order = [0, 1, 2, 4, 0, 5, 4, 3, 1]
+    order.each do |e|
+      v = cache.view(e, 0)
+      got = Bytes.new(bytes.to_i32)
+      SHAInet::CUDA.memcpy(got.to_unsafe.as(Pointer(Void)), v.dev_ptr.as(Pointer(Void)), bytes, SHAInet::CUDA::MemcpyKind::DeviceToHost)
+      got.should eq(host[e * bytes.to_i32, bytes.to_i32])
+    end
+    # 0, 1, 2 start resident: 4 misses (evicts 0), 0 misses (evicts 1), 5 misses (evicts 2),
+    # 4 hits, 3 misses (evicts 0), 1 misses.
+    cache.misses.should eq(5)
+    cache.hits.should eq(4)
+  end
+end
+
+describe "MoEFF#forward_device_pairs" do
+  it "matches the per-expert decode path, row by row" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.moe_pairs_available?
+    d, ff, n_exp, top_k = 256, 256, 4, 2
+    rng = Random.new(11)
+    # Q4_K rows with small, finite fp16 scales (0x211F ~ 0.01) and random quants.
+    q4k = ->(rows : Int32) do
+      b = Bytes.new(rows * 144) { rng.rand(256).to_u8 }
+      rows.times do |r|
+        o = r * 144
+        b[o] = 0x1F_u8
+        b[o + 1] = 0x21_u8
+        b[o + 2] = 0x1F_u8
+        b[o + 3] = 0x21_u8
+      end
+      b
+    end
+    moe = SHAInet::MoEFF.new(d, ff, n_exp, top_k, true)
+    router = SHAInet::SimpleMatrix.new(d, n_exp)
+    router.data.map! { (rng.rand - 0.5).to_f32 }
+    moe.router = router.to_cuda
+    keep = [] of Bytes
+    n_exp.times do |e|
+      g, u, dn = q4k.call(ff), q4k.call(ff), q4k.call(d)
+      keep << g << u << dn
+      ex = moe.experts[e]
+      ex.gate_proj = SHAInet::GGUFMatrix.new(d, ff, SHAInet::GGUF::GGMLType::Q4_K, g.to_unsafe, g.size)
+      ex.up_proj = SHAInet::GGUFMatrix.new(d, ff, SHAInet::GGUF::GGMLType::Q4_K, u.to_unsafe, u.size)
+      ex.down_proj = SHAInet::GGUFMatrix.new(ff, d, SHAInet::GGUF::GGMLType::Q4_K, dn.to_unsafe, dn.size)
+    end
+    t = 3
+    xs = Array(Float32).new(t * d) { (rng.rand - 0.5).to_f32 }
+    got = download(moe.forward_device_pairs(upload(xs, t, d)).not_nil!)
+    t.times do |r|
+      row = download(moe.forward_device_row(upload(xs[r * d, d], 1, d)))
+      d.times { |i| got[r * d + i].should be_close(row[i], 1e-3 * (1.0 + row[i].abs)) }
+    end
+  end
+end
+
+describe "CPU reference dequant" do
+  it "reads Q8_0 and IQ4_NL blocks" do
+    pending! "no CPU kernels" unless SHAInet::CPUKernels.available?
+    q8 = Bytes.new(34)
+    q8[0] = 0x00_u8
+    q8[1] = 0x3c_u8 # fp16 1.0
+    32.times { |j| q8[2 + j] = (j - 16).to_i8!.to_u8! }
+    buf = Pointer(Float32).malloc(32)
+    SHAInet::CPUKernels.dequant_row(SHAInet::GGUF::GGMLType::Q8_0.value.to_i32, q8.to_unsafe, buf, 32).should be_true
+    32.times { |j| buf[j].should eq((j - 16).to_f32) }
+
+    nl = Bytes.new(18)
+    nl[0] = 0x00_u8
+    nl[1] = 0x40_u8 # fp16 2.0
+    16.times { |j| nl[2 + j] = ((j & 0xf) | ((15 - j) << 4)).to_u8 }
+    table = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+    SHAInet::CPUKernels.dequant_row(SHAInet::GGUF::GGMLType::IQ4_NL.value.to_i32, nl.to_unsafe, buf, 32).should be_true
+    9.times do |j|
+      buf[j].should eq(2.0_f32 * table[j])
+      buf[j + 16].should eq(2.0_f32 * table[15 - j])
+    end
+  end
+end
+
+# The whole model against llama.cpp: its greedy continuation of "The capital of France is" (llama.cpp
+# 9cc2807, CPU, the same IQ3_S file) is [11751, 13, 561, 6511, 314, 9338, 369, 524, 53347, 13, 14833,
+# 11, 11751, 369, 524, 53347], " Paris. The capital of France is not Lyon. Therefore, Paris is not
+# Lyon". Token 8 is close between " Lyon" and " London": the int8-activation and fp32 expert paths
+# pick different ones, so the check is the first eight tokens and that the ninth is one of the pair. Set QWEN4_GGUF to the first shard to run it; tagged perf, as it loads 30 GB.
+describe "Qwen4-35B-A3B", tags: "perf" do
+  it "greedy-decodes what llama.cpp does" do
+    path = ENV["QWEN4_GGUF"]?
+    pending! "set QWEN4_GGUF to the Qwen4-35B-A3B GGUF" unless path && File.exists?(path)
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    net = SHAInet::HFLoader.load_gguf_qwen4(path)
+    net.use_kv_cache = true
+    toks = [760, 6511, 314, 9338, 369]
+    gen = [] of Int32
+    9.times do
+      x = SHAInet::SimpleMatrix.new(toks.size, 1)
+      toks.each_with_index { |id, i| x[i, 0] = id.to_f32 }
+      o = net.run(x, stealth: true)
+      r = o.rows - 1
+      best = 0
+      o.cols.times { |c| best = c if o[r, c] > o[r, best] }
+      gen << best
+      toks = [best]
+    end
+    gen[0, 8].should eq([11751, 13, 561, 6511, 314, 9338, 369, 524])
+    [53347, 6924].should contain(gen[8])
+  end
+end

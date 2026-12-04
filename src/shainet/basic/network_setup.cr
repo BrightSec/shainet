@@ -51,7 +51,10 @@ module SHAInet
     # ── Speculative decoding (MTP) ──
 
     # The MTP draft head, when one is attached (HFLoader.load_gguf_mtp).
-    property mtp : MTPHead?
+    property mtp : (MTPHead | Qwen4MTP)?
+    # The Qwen4 trunk, when this network is one (HFLoader.load_gguf_qwen4). It sits in
+    # @hidden_layers; its attention blocks are also in @transformer_layers for the KV cache calls.
+    property qwen4 : Qwen4Stack?
     # Return the final-normed hidden rows of each pass instead of logits (the output layer is not
     # run). For models whose heads the caller applies itself, such as Qwen3-TTS's talker and code
     # predictor.
@@ -95,6 +98,7 @@ module SHAInet
       raise ArgumentError.new("commit_verify! keep=#{keep} of #{tokens.size}") unless 0 < keep <= tokens.size
       llama_cache_blocks.each(&.truncate_cache!(base + keep))
       gdn_cache_blocks.each(&.commit_verify!(keep))
+      @qwen4.try(&.commit_verify!(keep))
       if (head = @mtp) && (hid = @last_hidden) && (emb = embedding_layer)
         rows = SimpleMatrix.new(keep, hid.cols)
         rows.data.to_unsafe.copy_from(hid.data.to_unsafe, keep.to_i64 * hid.cols)
@@ -120,14 +124,14 @@ module SHAInet
       tok = token
       begin
         k.times do
-          hout = head.forward([tok], h, emb)
+          hout, h_next = head.draft_step([tok], h, emb)
           logits = gpu_lm_head_q(hout, lq, nil, all_rows: true)
           best = 0
           row = logits.data
           row.size.times { |j| best = j if row[j] > row[best] }
           drafts << best
           tok = best
-          h = hout
+          h = h_next
         end
       ensure
         head.truncate!(base, pre)
@@ -295,6 +299,7 @@ module SHAInet
         l.as(GatedDeltaNetBlock).clear_cache! if l.is_a?(GatedDeltaNetBlock)
       end
       @mtp.try(&.clear_cache!)
+      @qwen4.try(&.clear_cache!)
     end
 
     # Position the cache was saved at by save_cache!, or nil when there is no saved point.
@@ -315,6 +320,7 @@ module SHAInet
       end
       CUDA.device_synchronize if CUDA.fully_available?
       gdn_cache_blocks.each(&.save_state!)
+      @qwen4.try(&.save_state!)
       @saved_mtp_h = @mtp.try(&.pending_h.clone)
       @saved_cache_positions = positions
     end
@@ -332,6 +338,9 @@ module SHAInet
       if head = @mtp
         return if head.cached_length < pos
       end
+      if q4 = @qwen4
+        return unless q4.restore_saved_state!
+      end
       blocks.each(&.truncate_cache!(pos))
       gdn_cache_blocks.each(&.restore_saved_state!)
       if (head = @mtp) && (h = @saved_mtp_h)
@@ -343,6 +352,7 @@ module SHAInet
     def drop_saved_cache!
       @saved_cache_positions = nil
       gdn_cache_blocks.each(&.drop_saved_state!)
+      @qwen4.try(&.drop_saved_state!)
     end
 
     # The whole sequence state of the network (every KV cache and every recurrent state), copied to
@@ -352,20 +362,21 @@ module SHAInet
     class CacheSnapshot
       getter kv : Array(LlamaBlock::KVSnapshot)
       getter gdn : Array(GatedDeltaNetBlock::StateSnapshot)
-      getter mtp : MTPHead::Snapshot?
+      getter mtp : (MTPHead::Snapshot | Qwen4MTP::Snapshot)?
+      getter qwen4 : Qwen4Stack::Snapshot?
 
-      def initialize(@kv, @gdn, @mtp = nil)
+      def initialize(@kv, @gdn, @mtp = nil, @qwen4 = nil)
       end
 
       def bytes : Int64
-        kv.sum(&.bytes) + gdn.sum(&.bytes) + (mtp.try(&.bytes) || 0_i64)
+        kv.sum(&.bytes) + gdn.sum(&.bytes) + (mtp.try(&.bytes) || 0_i64) + (qwen4.try(&.bytes) || 0_i64)
       end
     end
 
     def snapshot_cache : CacheSnapshot
       CUDA.device_synchronize if CUDA.fully_available?
       CacheSnapshot.new(llama_cache_blocks.map(&.snapshot_kv), gdn_cache_blocks.map(&.snapshot_state),
-        @mtp.try(&.snapshot))
+        @mtp.try(&.snapshot), @qwen4.try(&.snapshot))
     end
 
     # Put a snapshot back. All or nothing: returns false, changing nothing, when any block can no
@@ -378,12 +389,31 @@ module SHAInet
       head = @mtp
       hs = snap.mtp
       return false unless head.nil? == hs.nil?
-      return false if head && hs && !head.can_restore?(hs)
+      return false unless @qwen4.nil? == snap.qwen4.nil?
+      return false if head && hs && !mtp_can_restore?(head, hs)
       blocks.each_with_index { |b, i| b.restore_kv!(snap.kv[i]) }
       gdns.each_with_index { |g, i| g.restore_state!(snap.gdn[i]) }
-      head.restore!(hs) if head && hs
+      mtp_restore!(head, hs) if head && hs
+      if (q4 = @qwen4) && (qs = snap.qwen4)
+        q4.restore!(qs)
+      end
       CUDA.device_synchronize if CUDA.fully_available?
       true
+    end
+
+    private def mtp_can_restore?(head : MTPHead | Qwen4MTP, snap : MTPHead::Snapshot | Qwen4MTP::Snapshot) : Bool
+      case {head, snap}
+      when {MTPHead, MTPHead::Snapshot}   then head.as(MTPHead).can_restore?(snap.as(MTPHead::Snapshot))
+      when {Qwen4MTP, Qwen4MTP::Snapshot} then head.as(Qwen4MTP).can_restore?(snap.as(Qwen4MTP::Snapshot))
+      else                                     false
+      end
+    end
+
+    private def mtp_restore!(head : MTPHead | Qwen4MTP, snap : MTPHead::Snapshot | Qwen4MTP::Snapshot) : Nil
+      case {head, snap}
+      when {MTPHead, MTPHead::Snapshot}   then head.as(MTPHead).restore!(snap.as(MTPHead::Snapshot))
+      when {Qwen4MTP, Qwen4MTP::Snapshot} then head.as(Qwen4MTP).restore!(snap.as(Qwen4MTP::Snapshot))
+      end
     end
 
     private def llama_cache_blocks : Array(LlamaBlock)

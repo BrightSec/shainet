@@ -76,6 +76,10 @@ module SHAInet
     # 0.16 and 0.26 for grouped.
     property? k_head_tiled : Bool
 
+    # Output gate activation: SiLU(z) for Qwen3.5, sigmoid(z) for Qwen4 (llama.cpp
+    # qwen4exp build_norm_gated).
+    property? sigmoid_out_gate : Bool = false
+
     def initialize(@d_model : Int32, ff_hidden : Int32,
                    @num_v_heads : Int32 = 32, @num_k_heads : Int32 = 16,
                    @head_k : Int32 = 128, @head_v : Int32 = 128,
@@ -564,11 +568,18 @@ module SHAInet
       CUDA.head_rmsnorm_rows(od.device_ptr.not_nil!, ssm_gamma_dev, seq, @num_v_heads,
         @head_v, @eps.to_f32)
 
-      # swiglu_forward(dst, gate, up) = silu(gate) * up, which is the output gate exactly.
       gated = resident_buf(:gated, seq, v_dim)
-      CUDA.swiglu_forward(gated.device_ptr.not_nil!, gd.device_ptr.not_nil!,
-        od.device_ptr.not_nil!, seq * v_dim)
-      gated.mark_device_dirty!
+      if @sigmoid_out_gate
+        # od *= sigmoid(gd), in place, so od is the gated output.
+        CUDA.mul_sigmoid(od.device_ptr.not_nil!, gd.device_ptr.not_nil!, seq * v_dim)
+        od.mark_device_dirty!
+        gated = od
+      else
+        # swiglu_forward(dst, gate, up) = silu(gate) * up, which is the output gate exactly.
+        CUDA.swiglu_forward(gated.device_ptr.not_nil!, gd.device_ptr.not_nil!,
+          od.device_ptr.not_nil!, seq * v_dim)
+        gated.mark_device_dirty!
+      end
 
       rd = resident_buf(:rd, seq, @d_model)
       wo.gemv_into(gated, rd)
@@ -760,10 +771,20 @@ module SHAInet
       gate = Profile.measure("gdn.project") { project(normed, @w_gate, v_dim) }
       Profile.measure("gdn.gate_mul") do
         seq.times do |t|
-          v_dim.times { |j| normed_mix[t, j] = normed_mix[t, j].to_f64 * silu(gate[t, j].to_f64) }
+          v_dim.times do |j|
+            g = gate[t, j].to_f64
+            normed_mix[t, j] = normed_mix[t, j].to_f64 * (@sigmoid_out_gate ? 1.0 / (1.0 + Math.exp(-g)) : silu(g))
+          end
         end
       end
       Profile.measure("gdn.out_proj") { project(normed_mix, @w_o, @d_model) }
+    end
+
+    # The mixer with a device input and output (any row count), for a caller that runs its own
+    # residual around it (Qwen4's hyper-connections). Nil when the resident kernels are missing.
+    # The result is a shared workspace: consume it before the next block runs.
+    def mix_device(xd : CudaMatrix) : CudaMatrix?
+      mix_resident_device(xd)
     end
 
     # Move the block's projections to the device, optionally quantized.

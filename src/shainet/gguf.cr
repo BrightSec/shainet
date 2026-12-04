@@ -593,10 +593,12 @@ module SHAInet
 
         # Type 4 = USER_DEFINED (llama.cpp's LLAMA_TOKEN_TYPE_USER_DEFINED). Resolved after the loop
         # because the type array may come before the token strings.
+        # Type 3 = CONTROL: never produced from plain text (encode), only by encode_template, which
+        # chat templates use for their own markup.
         types.each do |(id, ty)|
-          next unless ty == 4
+          next unless ty == 4 || ty == 3
           if (t = tok.inv_vocab[id]?) && !t.empty?
-            tok.add_literal_token(t, id)
+            ty == 4 ? tok.add_literal_token(t, id) : tok.add_control_token(t, id)
           end
         end
         tok

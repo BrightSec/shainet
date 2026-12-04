@@ -362,6 +362,14 @@ module SHAInet
             raise NeuralNetRunError.new("Embedding input mismatch") unless matrix.cols == 1
             tokens = (0...matrix.rows).map { |r| matrix[r, 0].to_i }
             matrix = Profile.measure("net.embed") { l.as(EmbeddingLayer).embed_cpu(tokens) }
+          when Qwen4Stack
+            if da = dev_act
+              matrix = device_row_to_host(da)
+              dev_act = nil
+            end
+            ids = (0...input.rows).map { |r| input[r, 0].to_i }
+            stack = l.as(Qwen4Stack)
+            matrix = Profile.measure("stack.qwen4") { stack.forward_tokens(matrix.as(SimpleMatrix), ids) }
           when TransformerLayer
             matrix = l.as(TransformerLayer).forward(matrix)
           when LlamaLayer
@@ -478,7 +486,8 @@ module SHAInet
         # The MTP head reads the trunk's final hidden rows (after output_norm, as llama.cpp's
         # h_nextn), paired with the tokens one position later.
         if head = @mtp
-          hid = matrix.as(SimpleMatrix)
+          # Qwen4's head reads the trunk's wide residual (all hc streams), not the head-mixed rows.
+          hid = @qwen4.try(&.last_wide) || matrix.as(SimpleMatrix)
           @last_hidden = hid
           if @mtp_auto && (emb = embedding_layer)
             tokens = (0...input.rows).map { |r| input[r, 0].to_i }

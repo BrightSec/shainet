@@ -2431,5 +2431,114 @@ module SHAInet
       # For now, fallback is handled in the calling code
       raise RuntimeError.new("GPU MSE kernel not yet implemented")
     end
+
+    # ---- Qwen4 hyper-connection kernels (qwen4_* in cuda_kernels.cu) ----
+    alias Qwen4NormProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Float32, Int32)
+    alias Qwen4LoProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32, Float32, Int32, Int32)
+    alias Qwen4MixedProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+    alias Qwen4CombineProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+    alias Qwen4GateAddProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32)
+
+    alias Qwen4QsaProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Float32, Int32)
+    alias KVGatherProc = Proc(Pointer(UInt8), Pointer(UInt8), Pointer(Int32), Int32, Int32, Int32, Int32, Int32, Int32)
+
+    @@qwen4_checked = false
+    @@qwen4_qsa : Qwen4QsaProc?
+    @@kv_gather : KVGatherProc?
+    @@qwen4_norm : Qwen4NormProc?
+    @@qwen4_lo : Qwen4LoProc?
+    @@qwen4_mixed : Qwen4MixedProc?
+    @@qwen4_combine : Qwen4CombineProc?
+    @@qwen4_gate_add : Qwen4GateAddProc?
+
+    # False when the loaded .so predates the Qwen4 kernels; the stack then runs its mixers on the host.
+    def qwen4_kernels_available? : Bool
+      return false unless fully_available?
+      unless @@qwen4_checked
+        @@qwen4_checked = true
+        @@qwen4_norm = load_kernel_proc("qwen4_hc_norm", Qwen4NormProc)
+        @@qwen4_lo = load_kernel_proc("qwen4_hc_lo", Qwen4LoProc)
+        @@qwen4_mixed = load_kernel_proc("qwen4_hc_mixed", Qwen4MixedProc)
+        @@qwen4_combine = load_kernel_proc("qwen4_hc_combine", Qwen4CombineProc)
+        @@qwen4_gate_add = load_kernel_proc("qwen4_shared_gate_add", Qwen4GateAddProc)
+        @@qwen4_qsa = load_kernel_proc("qwen4_qsa_scores", Qwen4QsaProc)
+        @@kv_gather = load_kernel_proc("kv_gather_rows", KVGatherProc)
+      end
+      !!(@@qwen4_norm && @@qwen4_lo && @@qwen4_mixed && @@qwen4_combine && @@qwen4_gate_add &&
+        @@qwen4_qsa && @@kv_gather)
+    end
+
+    alias MoePairsProc = Proc(Int32, Pointer(Float32), Pointer(Int32), Pointer(Pointer(UInt8)), Pointer(Float32), Int32, Int32, Int32, Int32)
+    alias MoeCombineProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+    @@moe_pairs_checked = false
+    @@moe_pairs : MoePairsProc?
+    @@moe_combine : MoeCombineProc?
+
+    # False when the loaded .so predates moe_gemv_pairs / moe_pairs_combine.
+    def moe_pairs_available? : Bool
+      return false unless fully_available?
+      unless @@moe_pairs_checked
+        @@moe_pairs_checked = true
+        @@moe_pairs = load_kernel_proc("moe_gemv_pairs", MoePairsProc)
+        @@moe_combine = load_kernel_proc("moe_pairs_combine", MoeCombineProc)
+      end
+      !!(@@moe_pairs && @@moe_combine)
+    end
+
+    # y[p] = x[xmap[p]] * W_p for P (token, expert) pairs, W_p at wmap[p] (one GGUF type, [K -> N]).
+    # False for a type without a pair kernel.
+    def moe_gemv_pairs(ggml_type : Int32, x : Pointer(Float32), xmap : Pointer(Int32), wmap : Pointer(Pointer(UInt8)),
+                       y : Pointer(Float32), pairs : Int32, n : Int32, k : Int32) : Bool
+      (fn = @@moe_pairs) ? fn.call(ggml_type, x, xmap, wmap, y, pairs, n, k) != 0 : false
+    end
+
+    # out[t] = sum over j < kk of wts[t * kk + j] * src[t * kk + j], rows of d.
+    def moe_pairs_combine(dst : Pointer(Float32), src : Pointer(Float32), wts : Pointer(Float32),
+                          t : Int32, kk : Int32, d : Int32) : Bool
+      (fn = @@moe_combine) ? fn.call(dst, src, wts, t, kk, d) != 0 : false
+    end
+
+    # QSA block scores: out[j] = scale * sum over heads of relu(q[h] . pk[j]).
+    def qwen4_qsa_scores(pk : Pointer(Float32), q : Pointer(Float32), dst : Pointer(Float32),
+                         n_pool : Int32, heads : Int32, dim : Int32, scale : Float32) : Bool
+      (fn = @@qwen4_qsa) ? fn.call(pk, q, dst, n_pool, heads, dim, scale) != 0 : false
+    end
+
+    # dst[h, i] = src[h, idx[i]] over KV cache rows of row_bytes (any cache dtype).
+    def kv_gather_rows(dst : Pointer(UInt8), src : Pointer(UInt8), idx : Pointer(Int32), n_sel : Int32,
+                       heads : Int32, src_cap : Int32, dst_cap : Int32, row_bytes : Int32) : Bool
+      (fn = @@kv_gather) ? fn.call(dst, src, idx, n_sel, heads, src_cap, dst_cap, row_bytes) != 0 : false
+    end
+
+    # RMSNorm of each [d] row of x[rows, d], times the gamma row of its stream (row % hc).
+    def qwen4_hc_norm(x : Pointer(Float32), gamma : Pointer(Float32), dst : Pointer(Float32),
+                      rows : Int32, d : Int32, hc : Int32, eps : Float32) : Bool
+      (fn = @@qwen4_norm) ? fn.call(x, gamma, dst, rows, d, hc, eps) != 0 : false
+    end
+
+    # silu(li * scale) over the first `lo` of each [ld] row into lo_out; with inject, 2 * sigmoid of
+    # the last hc into w[T, hc].
+    def qwen4_hc_lo(li : Pointer(Float32), lo_out : Pointer(Float32), w : Pointer(Float32), t : Int32,
+                    lo : Int32, hc : Int32, ld : Int32, scale : Float32, inject : Bool) : Bool
+      (fn = @@qwen4_lo) ? fn.call(li, lo_out, w, t, lo, hc, ld, scale, inject ? 1 : 0) != 0 : false
+    end
+
+    # mixed[T, d] = mean over streams of xn * sigmoid(gate).
+    def qwen4_hc_mixed(xn : Pointer(Float32), gate : Pointer(Float32), mixed : Pointer(Float32),
+                       t : Int32, hc : Int32, d : Int32) : Bool
+      (fn = @@qwen4_mixed) ? fn.call(xn, gate, mixed, t, hc, d) != 0 : false
+    end
+
+    # res[T, hc, d] += blk[T, d] * w[T, hc].
+    def qwen4_hc_combine(res : Pointer(Float32), blk : Pointer(Float32), w : Pointer(Float32),
+                         t : Int32, hc : Int32, d : Int32) : Bool
+      (fn = @@qwen4_combine) ? fn.call(res, blk, w, t, hc, d) != 0 : false
+    end
+
+    # out[T, d] += sh * sigmoid(x . g) per row.
+    def qwen4_shared_gate_add(dst : Pointer(Float32), sh : Pointer(Float32), x : Pointer(Float32),
+                              g : Pointer(Float32), t : Int32, d : Int32) : Bool
+      (fn = @@qwen4_gate_add) ? fn.call(dst, sh, x, g, t, d) != 0 : false
+    end
   end
 end

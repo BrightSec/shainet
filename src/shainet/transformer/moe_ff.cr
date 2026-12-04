@@ -62,18 +62,24 @@ module SHAInet
     # selected weights so they sum to 1 — matching the Qwen3-MoE router.
     private def top_k_gating(logits : SimpleMatrix, t : Int32) : Array(Tuple(Int32, Float64))
       ne = @num_experts
+      row = logits.data.to_unsafe + t * logits.cols
       maxl = -Float64::INFINITY
-      ne.times { |e| v = logits[t, e].to_f64; maxl = v if v > maxl }
+      ne.times { |e| v = row[e].to_f64; maxl = v if v > maxl }
       sum = 0.0
-      probs = Array(Float64).new(ne) do |e|
-        p = Math.exp(logits[t, e].to_f64 - maxl)
-        sum += p
-        p
-      end
-      probs.map! { |p| p / sum }
+      ne.times { |e| sum += Math.exp(row[e].to_f64 - maxl) }
 
-      idxs = (0...ne).to_a.sort_by! { |e| -probs[e] }[0, @top_k]
-      sel = idxs.map { |e| {e, probs[e]} }
+      # Softmax is monotonic, so the top k by probability are the top k logits: select them with k
+      # passes over the row instead of sorting all experts (a sort per token per layer was 18 us, over a
+      # second of a 1500-token prefill on a 40-layer model). Ties go to the lower index.
+      taken = StaticArray(Bool, 1024).new(false)
+      raise ArgumentError.new("top_k_gating supports up to 1024 experts") if ne > 1024
+      sel = Array(Tuple(Int32, Float64)).new(@top_k)
+      @top_k.times do
+        best = -1
+        ne.times { |e| best = e if !taken[e] && (best < 0 || row[e] > row[best]) }
+        taken[best] = true
+        sel << {best, Math.exp(row[best].to_f64 - maxl) / sum}
+      end
       if norm_topk_prob?
         wsum = sel.sum { |pair| pair[1] }
         wsum = 1.0 if wsum == 0.0
@@ -240,6 +246,125 @@ module SHAInet
       return false unless @router.is_a?(CudaMatrix)
       first = @experts.first?
       !!(first && first.device_resident_capable?)
+    end
+
+    @@pairs : Bool = ENV.fetch("SHAINET_MOE_PAIRS", "1") != "0"
+    PAIR_TYPES = {GGUF::GGMLType::IQ3_XXS, GGUF::GGMLType::IQ3_S, GGUF::GGMLType::IQ4_XS, GGUF::GGMLType::Q4_K}
+    @pair_meta = Pointer(UInt8).null
+    @pair_meta_bytes = 0_u64
+    @pair_bufs = {} of Symbol => CudaMatrix
+
+    private def pair_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
+      if m = @pair_bufs[role]?
+        return m if m.rows == rows && m.cols == cols
+        m.free!
+      end
+      @pair_bufs[role] = CudaMatrix.new(rows, cols)
+    end
+
+    # The expert weight as a device GGUFMatrix (loading a cached expert on a miss), or nil when the
+    # weight is not one the pair kernels read.
+    private def pair_weight(w : SimpleMatrix | CudaMatrix | QuantizedWeight) : GGUFMatrix?
+      case w
+      when GGUFMatrix       then w
+      when GGUFCachedMatrix then w.resolve
+      end
+    end
+
+    # A few tokens (1-8) through the routed experts in five launches whatever the routing: gate and
+    # up over every (token, expert) pair at once, the SwiGLU, down, and the weighted sum per token.
+    # The per-expert paths launch three GEMVs per pair, and at 8 experts per token across 40 layers
+    # the launches, not the weight reads, set the time. Nil when it does not apply (types without a
+    # pair kernel, a cache too small to hold the whole routing at once); the caller falls back.
+    def forward_device_pairs(x : CudaMatrix) : CudaMatrix?
+      t = x.rows
+      return unless @@pairs && t <= GGUFMatrix::MULTIROW_MAX_ROWS
+      return unless CUDA.moe_pairs_available? && @router.is_a?(CudaMatrix)
+      logits = Profile.measure("ffn.router") { device_router_logits(x) }
+      kk = @top_k
+      np = t * kk
+      gating = Profile.measure("ffn.topk") { Array.new(t) { |r| top_k_gating(logits, r) } }
+      distinct = gating.flat_map(&.map(&.[0])).uniq!.size
+      ws = Array(GGUFMatrix).new(3 * np)
+      Profile.measure("ffn.pair_resolve") do
+        3.times do |part|
+          gating.each do |sel|
+            sel.each do |(e, _)|
+              ex = @experts[e]
+              w = part == 0 ? ex.gate_proj : (part == 1 ? ex.up_proj : ex.down_proj)
+              if w.is_a?(GGUFCachedMatrix) && w.cache.n_slots < distinct
+                return
+              end
+              g = pair_weight(w) || return
+              ws << g
+            end
+          end
+        end
+      end
+      # One pass over the experts loads every miss before any pointer is taken; a second pass reads
+      # the (now resident, and most recently used) views, so no slot taken here can be evicted.
+      ws.clear
+      3.times do |part|
+        gating.each do |sel|
+          sel.each do |(e, _)|
+            ex = @experts[e]
+            ws << pair_weight(part == 0 ? ex.gate_proj : (part == 1 ? ex.up_proj : ex.down_proj)).not_nil!
+          end
+        end
+      end
+      types = {ws[0].ggml_type, ws[np].ggml_type, ws[2 * np].ggml_type}
+      return unless {types[0], types[1], types[2]}.all? { |ty| PAIR_TYPES.includes?(ty) }
+      return unless (0...np).all? { |i| ws[i].ggml_type == types[0] && ws[np + i].ggml_type == types[1] && ws[2 * np + i].ggml_type == types[2] }
+      ff = ws[0].cols
+
+      # One upload: xmap[P] | identity[P] | weights[P] (4 bytes each), then 3 * P pointers.
+      ints = 3 * np * 4
+      ptr_off = (ints + 7) & ~7
+      bytes = (ptr_off + 3 * np * 8).to_u64
+      host = Bytes.new(bytes)
+      hp = host.to_unsafe
+      i = 0
+      gating.each_with_index do |sel, r|
+        sel.each do |(_, wgt)|
+          (hp + i * 4).as(Pointer(Int32)).value = r
+          (hp + (np + i) * 4).as(Pointer(Int32)).value = i
+          (hp + (2 * np + i) * 4).as(Pointer(Float32)).value = wgt.to_f32
+          i += 1
+        end
+      end
+      (3 * np).times { |j| (hp + ptr_off + j * 8).as(Pointer(Pointer(UInt8))).value = ws[j].dev_ptr }
+      if bytes > @pair_meta_bytes
+        CUDA.free(@pair_meta.as(Pointer(Void))) unless @pair_meta.null?
+        pm = Pointer(Void).null
+        CUDA.malloc(pointerof(pm), bytes)
+        @pair_meta = pm.as(Pointer(UInt8))
+        @pair_meta_bytes = bytes
+      end
+      CUDA.memcpy(@pair_meta.as(Pointer(Void)), hp.as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice)
+      xmap = @pair_meta.as(Pointer(Int32))
+      ident = xmap + np
+      wts = (@pair_meta + 2 * np * 4).as(Pointer(Float32))
+      wmap = (@pair_meta + ptr_off).as(Pointer(Pointer(UInt8)))
+
+      x.sync_to_device!("moe_pairs_in") unless x.device_dirty?
+      g = pair_buf(:g, np, ff)
+      u = pair_buf(:u, np, ff)
+      h = pair_buf(:h, np, ff)
+      dn = pair_buf(:d, np, @d_model)
+      res = pair_buf(:out, t, @d_model)
+      ok = Profile.measure("ffn.pair_gemv") do
+        CUDA.moe_gemv_pairs(types[0].value.to_i32, x.device_ptr.not_nil!, xmap, wmap, g.device_ptr.not_nil!, np, ff, @d_model) &&
+          CUDA.moe_gemv_pairs(types[1].value.to_i32, x.device_ptr.not_nil!, xmap, wmap + np, u.device_ptr.not_nil!, np, ff, @d_model) &&
+          begin
+            CUDA.swiglu_forward(h.device_ptr.not_nil!, g.device_ptr.not_nil!, u.device_ptr.not_nil!, np * ff)
+            true
+          end &&
+          CUDA.moe_gemv_pairs(types[2].value.to_i32, h.device_ptr.not_nil!, ident, wmap + 2 * np, dn.device_ptr.not_nil!, np, @d_model, ff) &&
+          CUDA.moe_pairs_combine(res.device_ptr.not_nil!, dn.device_ptr.not_nil!, wts, t, kk, @d_model)
+      end
+      return unless ok
+      res.mark_device_dirty!
+      res
     end
 
     # Device row in, device row out, with NO readback. This is the variant the block
@@ -513,13 +638,22 @@ module SHAInet
     # call, which on a 48-layer model is churn in the same VRAM the expert cache is
     # sized against.
     private def device_router_logits(m : CudaMatrix) : SimpleMatrix
-      prod = m * @router.as(CudaMatrix)
-      begin
-        prod.to_simple
-      ensure
-        prod.free!
+      r = @router.as(CudaMatrix)
+      # One product buffer per layer, reallocated only when the row count changes: decode reuses it
+      # every token instead of a cudaMalloc/cudaFree pair per layer per token.
+      prod = @router_out
+      unless prod && prod.rows == m.rows
+        prod.try(&.free!)
+        prod = @router_out = CudaMatrix.new(m.rows, r.cols)
       end
+      prod.gemm!(m, r)
+      prod.sync_from_device!("moe_router")
+      res = SimpleMatrix.new(m.rows, r.cols)
+      res.data.to_unsafe.copy_from(prod.raw_data.to_unsafe, m.rows * r.cols)
+      res
     end
+
+    @router_out : CudaMatrix? = nil
 
     # Shared, shape-keyed workspaces. The number of distinct shapes MUST be bounded:
     # keying by an exact per-call size is what leaked. Expert routing hands out slice

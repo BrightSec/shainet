@@ -9,6 +9,9 @@ module SHAInet
     # vocab -- turns a 5-minute full dequant into a millisecond per-row lookup.
     property q4k_embedding : Tuple(Pointer(UInt8), UInt64, Int32, Int32)? = nil
     # (ptr, byte_size, vocab, d) -- the Q4_K block data, dimensions
+    # Any GGUF type with a CPU reference dequant, read one row per token from the mmap:
+    # (ptr, type, vocab, d). Qwen4's token_embd is Q5_K.
+    property row_embedding : Tuple(Pointer(UInt8), GGUF::GGMLType, Int32, Int32)? = nil
 
     # Gradient table is allocated lazily on first access (training only). For
     # inference via Network#run it is never touched, so we avoid a wasteful
@@ -120,7 +123,7 @@ module SHAInet
     end
 
     private def validate_ids(ids : Array(Int32))
-      vocab = @q4k_embedding.try(&.[2]) || @embeddings.rows
+      vocab = @q4k_embedding.try(&.[2]) || @row_embedding.try(&.[2]) || @embeddings.rows
       ids.each do |id|
         raise IndexError.new("token id #{id} outside vocab 0...#{vocab}") unless 0 <= id < vocab
       end
@@ -236,6 +239,19 @@ module SHAInet
     def embed_cpu(ids : Array(Int32)) : SimpleMatrix
       validate_ids(ids)
       result = SimpleMatrix.zeros(ids.size, @l_size)
+
+      if re = @row_embedding
+        ptr, type, _vocab, d = re
+        bs, vs = GGUF::BLOCK_SIZE[type]
+        row_bytes = ((d + vs - 1) // vs).to_i64 * bs
+        ids.each_with_index do |id, row|
+          unless CPUKernels.dequant_row(type.value.to_i32, ptr + id.to_i64 * row_bytes, result.data.to_unsafe + row * d, d)
+            raise "embedding: no CPU dequant for #{type}"
+          end
+        end
+        record_ids(ids)
+        return result
+      end
 
       # Q4_K embedding: dequant only the requested rows (mmap-backed, ~0.01ms/row)
       if q4k = @q4k_embedding
