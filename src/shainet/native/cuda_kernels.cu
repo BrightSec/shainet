@@ -1875,7 +1875,8 @@ template <typename KV, int D>
 __global__ void __launch_bounds__(DGQA_THREADS) attention_decode_gqa_kernel(
     const float* __restrict__ q, const KV* __restrict__ kc, const KV* __restrict__ vc,
     float* __restrict__ part_out, float* __restrict__ part_max, float* __restrict__ part_sum,
-    int start_pos, int num_heads, int hpk, int capacity, float scale, int num_splits, int new_tokens) {
+    int start_pos, int num_heads, int hpk, int capacity, float scale, int num_splits, int new_tokens,
+    const int* __restrict__ sel, const int* __restrict__ sel_cnt, int sel_ld) {
     __shared__ float sc[DGQA_MAX_HPK][ATTN_SPLIT_SCORES];
     __shared__ float red[DGQA_THREADS / D][DGQA_MAX_HPK][D];
     // Several query tokens (a speculative verify pass) go one per blockIdx.z: token t sees
@@ -1889,7 +1890,10 @@ __global__ void __launch_bounds__(DGQA_THREADS) attention_decode_gqa_kernel(
     const unsigned char* kh = kv_row(kc, kvh, 0, capacity, D);
     const unsigned char* vh = kv_row(vc, kvh, 0, capacity, D);
     const float* qt = q + (long)tq * num_heads * D;
-    const int visible = start_pos + tq + 1;
+    // With `sel`, token tq attends to the sel_cnt[tq] cells listed at sel + tq * sel_ld (Qwen4's QSA
+    // selection) instead of every cell up to its own.
+    const int* cells = sel ? sel + (long)tq * sel_ld : nullptr;
+    const int visible = sel ? sel_cnt[tq] : start_pos + tq + 1;
     const int j0 = sp * ATTN_SPLIT_SCORES;
     const int j1 = min(j0 + ATTN_SPLIT_SCORES, visible);
 
@@ -1915,7 +1919,7 @@ __global__ void __launch_bounds__(DGQA_THREADS) attention_decode_gqa_kernel(
 
     for (int j = j0 + warp; j < j1; j += DGQA_THREADS / 32) {
         float kf[8];
-        const unsigned char* krow = kh + (long)j * RB;
+        const unsigned char* krow = kh + (long)(cells ? cells[j] : j) * RB;
         if (DPL == 8) {
             KVRow<KV>::load8f(krow, lane * 8, D, kf);
         } else {
@@ -1972,7 +1976,8 @@ __global__ void __launch_bounds__(DGQA_THREADS) attention_decode_gqa_kernel(
     for (int hl = 0; hl < DGQA_MAX_HPK; ++hl) acc[hl] = 0.0f;
     #pragma unroll 4
     for (int i = grp; i < nk; i += G) {
-        const float v = KVRow<KV>::load(vh + (long)(j0 + i) * RB, d, D);
+        const int jv = cells ? cells[j0 + i] : j0 + i;
+        const float v = KVRow<KV>::load(vh + (long)jv * RB, d, D);
         #pragma unroll
         for (int hl = 0; hl < DGQA_MAX_HPK; ++hl)
             if (hl < hpk) acc[hl] += sc[hl][i] * v;
@@ -2007,11 +2012,11 @@ static int attention_decode_gqa_launch(const float* q, const KV* kc, const KV* v
     switch (head_dim) {
     case 256:
         attention_decode_gqa_kernel<KV, 256><<<grid, DGQA_THREADS>>>(q, kc, vc, part_out, part_max, part_sum,
-            start_pos, num_heads, heads_per_kv, capacity, scale, splits, new_tokens);
+            start_pos, num_heads, heads_per_kv, capacity, scale, splits, new_tokens, nullptr, nullptr, 0);
         return 1;
     case 128:
         attention_decode_gqa_kernel<KV, 128><<<grid, DGQA_THREADS>>>(q, kc, vc, part_out, part_max, part_sum,
-            start_pos, num_heads, heads_per_kv, capacity, scale, splits, new_tokens);
+            start_pos, num_heads, heads_per_kv, capacity, scale, splits, new_tokens, nullptr, nullptr, 0);
         return 1;
     default:
         return 0;
@@ -3128,6 +3133,49 @@ int attention_prefill_q4(const float* q, const unsigned char* kc, const unsigned
     case 256: return launch(std::integral_constant<int, 256>{});
     default: return 0;
     }
+}
+
+// Attention of `rows` query rows, row t over only the sel_cnt[t] cache cells listed at sel + t * sel_ld
+// (Qwen4's QSA selection, many rows per launch): the grouped decode kernel with the cell list, then
+// the split combine. kv_kind 1 f16, 2 fp8, 3 q4 (q already rotated). ws holds
+// num_heads * rows * ceil(max_cnt / ATTN_SPLIT_SCORES) * (head_dim + 2) floats. 0 declines.
+int attention_selected_kv(int kv_kind, const float* q, const void* kc, const void* vc, float* out, float* ws,
+                          int rows, const int* sel, const int* sel_cnt, int sel_ld, int max_cnt,
+                          int num_heads, int heads_per_kv, int head_dim, int capacity, float scale) {
+    if (rows <= 0 || max_cnt <= 0) return 0;
+    if (heads_per_kv > DGQA_MAX_HPK || num_heads % heads_per_kv != 0) return 0;
+    if (head_dim != 128 && head_dim != 256) return 0;
+    const int splits = (max_cnt + ATTN_SPLIT_SCORES - 1) / ATTN_SPLIT_SCORES;
+    const long n_part = (long)num_heads * rows * splits;
+    float* part_out = ws;
+    float* part_max = ws + n_part * head_dim;
+    float* part_sum = part_max + n_part;
+    dim3 grid(num_heads / heads_per_kv, splits, rows);
+    auto launch = [&](auto kvtag) {
+        using KV = decltype(kvtag);
+        const KV* k = reinterpret_cast<const KV*>(kc);
+        const KV* v = reinterpret_cast<const KV*>(vc);
+        if (head_dim == 256)
+            attention_decode_gqa_kernel<KV, 256><<<grid, DGQA_THREADS>>>(q, k, v, part_out, part_max, part_sum,
+                0, num_heads, heads_per_kv, capacity, scale, splits, rows, sel, sel_cnt, sel_ld);
+        else
+            attention_decode_gqa_kernel<KV, 128><<<grid, DGQA_THREADS>>>(q, k, v, part_out, part_max, part_sum,
+                0, num_heads, heads_per_kv, capacity, scale, splits, rows, sel, sel_cnt, sel_ld);
+    };
+    switch (kv_kind) {
+    case 1: launch(__half{}); break;
+    case 2: launch(__nv_fp8_e4m3{}); break;
+    case 3: launch(kvq4_t{}); break;
+    default: return 0;
+    }
+    attention_split_combine_kernel<<<dim3(num_heads, rows), 128>>>(part_out, part_max, part_sum, out,
+                                                                   rows, num_heads, head_dim, splits);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) {
+        printf("CUDA Error in attention_selected_kv: %s\n", cudaGetErrorString(err));
+        return 0;
+    }
+    return 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -5463,7 +5511,10 @@ __global__ void __launch_bounds__(WM_ * WN_ * 32) mmq_gemm_kernel(const signed c
                                                        const float* __restrict__ ws,
                                                        const float* __restrict__ wo,
                                                        float* __restrict__ y,
-                                                       int M, int rows, int K, int ldy) {
+                                                       int M, int rows, int K, int ldy,
+                                                       const int* __restrict__ tiles,
+                                                       const int* __restrict__ xidx,
+                                                       long wq_stride, long ws_stride, long wo_stride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) unsigned char mmq2_smem[];
     signed char* Xs = (signed char*)mmq2_smem;                          // [S][BM][LD]
@@ -5475,7 +5526,18 @@ __global__ void __launch_bounds__(WM_ * WN_ * 32) mmq_gemm_kernel(const signed c
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    // Grouped (MoE): row tile blockIdx.y is tiles[3y..3y+2] = {first row, row end, weight slot}, so
+    // one launch covers every expert of a group; x row r is read from xidx[r] when given.
+    int m0 = blockIdx.y * BM, mlim = M;
+    if (tiles) {
+        const int* tt = tiles + 3 * blockIdx.y;
+        m0 = tt[0];
+        mlim = tt[1];
+        wq += tt[2] * wq_stride;
+        ws += tt[2] * ws_stride;
+        wo += tt[2] * wo_stride;
+    }
+    const int n0 = blockIdx.x * BN;
     constexpr int WTM = BM / WM_, WTN = BN / WN_, MT = WTM / 16, NT = WTN / 8, NTHR = WM_ * WN_ * 32;
     const int wm = (warp % WM_) * WTM, wn = (warp / WM_) * WTN;
     const int nb32 = K >> 5;
@@ -5485,8 +5547,9 @@ __global__ void __launch_bounds__(WM_ * WN_ * 32) mmq_gemm_kernel(const signed c
         const int k0 = kt * MMQ2_BK;
         for (int c = tid; c < BM * 4; c += NTHR) {
             const int r = c >> 2, q = c & 3;
-            mmq2_cp16(Xs + (stage * BM + r) * MMQ2_LD + q * 16,
-                      xq + (long)(m0 + r < M ? m0 + r : 0) * K + k0 + q * 16, m0 + r < M);
+            const bool okm = m0 + r < mlim;
+            const int xr = okm ? (xidx ? xidx[m0 + r] : m0 + r) : 0;
+            mmq2_cp16(Xs + (stage * BM + r) * MMQ2_LD + q * 16, xq + (long)xr * K + k0 + q * 16, okm);
         }
         for (int c = tid; c < BN * 4; c += NTHR) {
             const int r = c >> 2, q = c & 3;
@@ -5495,9 +5558,10 @@ __global__ void __launch_bounds__(WM_ * WN_ * 32) mmq_gemm_kernel(const signed c
         }
         for (int c = tid; c < BM * 2; c += NTHR) {
             const int r = c >> 1, s = c & 1, kb = (k0 >> 5) + s;
-            const bool okm = m0 + r < M;
-            mmq2_cp4(sxs + (stage * BM + r) * 2 + s, xs + (long)(okm ? m0 + r : 0) * nb32 + kb, okm);
-            if (OFFSET) mmq2_cp4(sxm + (stage * BM + r) * 2 + s, xsum + (long)(okm ? m0 + r : 0) * nb32 + kb, okm);
+            const bool okm = m0 + r < mlim;
+            const int xr = okm ? (xidx ? xidx[m0 + r] : m0 + r) : 0;
+            mmq2_cp4(sxs + (stage * BM + r) * 2 + s, xs + (long)xr * nb32 + kb, okm);
+            if (OFFSET) mmq2_cp4(sxm + (stage * BM + r) * 2 + s, xsum + (long)xr * nb32 + kb, okm);
         }
         if (S16) {
             for (int c = tid; c < BN * 4; c += NTHR) {
@@ -5631,11 +5695,11 @@ __global__ void __launch_bounds__(WM_ * WN_ * 32) mmq_gemm_kernel(const signed c
         for (int nt = 0; nt < NT; ++nt) {
             const int tok = m0 + wm + mt * 16 + g;
             const int row = n0 + wn + nt * 8 + t * 2;
-            if (tok < M) {
+            if (tok < mlim) {
                 if (row < rows) y[(long)tok * ldy + row] = acc[mt][nt][0];
                 if (row + 1 < rows) y[(long)tok * ldy + row + 1] = acc[mt][nt][1];
             }
-            if (tok + 8 < M) {
+            if (tok + 8 < mlim) {
                 if (row < rows) y[(long)(tok + 8) * ldy + row] = acc[mt][nt][2];
                 if (row + 1 < rows) y[(long)(tok + 8) * ldy + row + 1] = acc[mt][nt][3];
             }
@@ -5694,7 +5758,9 @@ extern "C++" {
 template <int BM, int BN, int WM_, int WN_, int ST>
 static int mmq_gemm_launch(int offset, const signed char* xq, const float* xs, const float* xsum,
                            const signed char* wq, const float* ws, const float* wo, float* y,
-                           int M, int rows, int K, int ldy, bool s16 = false) {
+                           int M, int rows, int K, int ldy, bool s16 = false,
+                           const int* tiles = nullptr, int n_tiles = 0, const int* xidx = nullptr,
+                           long wq_stride = 0, long ws_stride = 0, long wo_stride = 0) {
     static int ready = 0;
     const size_t smem = mmq2_smem_bytes<BM, BN, ST>();
     if (ready == 0) {
@@ -5709,13 +5775,16 @@ static int mmq_gemm_launch(int offset, const signed char* xq, const float* xs, c
         ready = ok ? 1 : -1;
     }
     if (ready < 0) return 0;
-    dim3 grid((rows + BN - 1) / BN, (M + BM - 1) / BM);
+    dim3 grid((rows + BN - 1) / BN, tiles ? n_tiles : (M + BM - 1) / BM);
     if (s16)
-        mmq_gemm_kernel<false, BM, BN, WM_, WN_, ST, true><<<grid, WM_ * WN_ * 32, smem>>>(xq, xs, xsum, wq, ws, wo, y, M, rows, K, ldy);
+        mmq_gemm_kernel<false, BM, BN, WM_, WN_, ST, true><<<grid, WM_ * WN_ * 32, smem>>>(xq, xs, xsum, wq, ws, wo, y, M, rows, K, ldy,
+            tiles, xidx, wq_stride, ws_stride, wo_stride);
     else if (offset)
-        mmq_gemm_kernel<true, BM, BN, WM_, WN_, ST><<<grid, WM_ * WN_ * 32, smem>>>(xq, xs, xsum, wq, ws, wo, y, M, rows, K, ldy);
+        mmq_gemm_kernel<true, BM, BN, WM_, WN_, ST><<<grid, WM_ * WN_ * 32, smem>>>(xq, xs, xsum, wq, ws, wo, y, M, rows, K, ldy,
+            tiles, xidx, wq_stride, ws_stride, wo_stride);
     else
-        mmq_gemm_kernel<false, BM, BN, WM_, WN_, ST><<<grid, WM_ * WN_ * 32, smem>>>(xq, xs, xsum, wq, ws, wo, y, M, rows, K, ldy);
+        mmq_gemm_kernel<false, BM, BN, WM_, WN_, ST><<<grid, WM_ * WN_ * 32, smem>>>(xq, xs, xsum, wq, ws, wo, y, M, rows, K, ldy,
+            tiles, xidx, wq_stride, ws_stride, wo_stride);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         printf("CUDA Error in mmq_gemm: %s\n", cudaGetErrorString(err));
@@ -5724,6 +5793,19 @@ static int mmq_gemm_launch(int offset, const signed char* xq, const float* xs, c
     return 1;
 }
 } // extern "C++"
+
+// Every expert of a MoE group in one launch. The weights of slot j are decoded at wq + j * wq_stride
+// (ws, wo likewise); `tiles` holds n_tiles {first row, row end, slot} triples of at most 64 rows,
+// each a run of one expert's rows of y [*, rows] (ldy = rows). x row r comes from xidx[r] when xidx
+// is given (the layer input, quantized once), else row r. s16 as mmq_gemm_s16.
+int mmq_gemm_grouped(int offset, int s16, const signed char* xq, const float* xs, const float* xsum,
+                     const signed char* wq, const float* ws, const float* wo, float* y, int rows, int K,
+                     const int* tiles, int n_tiles, const int* xidx, long wq_stride, long ws_stride,
+                     long wo_stride) {
+    if (n_tiles <= 0) return 1;
+    return mmq_gemm_launch<64, 128, 2, 4, 3>(offset, xq, xs, xsum, wq, ws, wo, y, 0, rows, K, rows, s16 != 0,
+                                             tiles, n_tiles, xidx, wq_stride, ws_stride, wo_stride);
+}
 
 // mmq_gemm for weights decoded with one scale per 16 values (the IQ2 types): ws holds K/16 scales per
 // row and there are no offsets.
@@ -5782,6 +5864,83 @@ __global__ void qwen4_hc_norm_kernel(const float* x, const float* gamma, float* 
 int qwen4_hc_norm(const float* x, const float* gamma, float* out, int rows, int d, int hc, float eps) {
     if (rows <= 0) return 1;
     qwen4_hc_norm_kernel<<<rows, 256>>>(x, gamma, out, d, hc, eps);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// PLE gate (llama.cpp qwen4exp build_ple): per token r and stream s, sc = kn[r, s] . qn[r, s] / sqrt(d),
+// gate = sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))), gated[r, s] = value[r] * gate. One block per (r, s).
+__global__ void qwen4_ple_gate_kernel(const float* kn, const float* qn, const float* value, float* gated,
+                                      int hc, int d) {
+    const int rs = blockIdx.x, r = rs / hc;
+    const float* k = kn + (long long)rs * d;
+    const float* q = qn + (long long)rs * d;
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) dot += k[i] * q[i];
+    __shared__ float red[32];
+    for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = dot;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x + 31) / 32 ? red[threadIdx.x] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
+        if (threadIdx.x == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float sc = red[0] * rsqrtf((float)d);
+    const float mag = sqrtf(fmaxf(fabsf(sc), 1e-6f));
+    const float sg = sc > 0.0f ? 1.0f : (sc < 0.0f ? -1.0f : 0.0f);
+    const float gate = 1.0f / (1.0f + expf(-sg * mag));
+    const float* v = value + (long long)r * d;
+    float* g = gated + (long long)rs * d;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) g[i] = v[i] * gate;
+}
+
+// The MTP input: per token r and stream s, out[r * hc + s] = [en[r] | hn[r, s]] (ggml_concat on dim 0).
+__global__ void qwen4_mtp_concat_kernel(const float* en, const float* hn, float* out, int t, int hc, int d) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long n = (long long)t * hc * 2 * d;
+    if (i >= n) return;
+    const long long rs = i / (2 * d);
+    const int c = (int)(i % (2 * d));
+    const long long r = rs / hc;
+    out[i] = c < d ? en[r * d + c] : hn[rs * d + (c - d)];
+}
+
+int qwen4_mtp_concat(const float* en, const float* hn, float* out, int t, int hc, int d) {
+    if (t <= 0) return 1;
+    const long long n = (long long)t * hc * 2 * d;
+    qwen4_mtp_concat_kernel<<<(unsigned int)((n + 255) / 256), 256>>>(en, hn, out, t, hc, d);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+int qwen4_ple_gate(const float* kn, const float* qn, const float* value, float* gated, int t, int hc, int d) {
+    if (t <= 0) return 1;
+    qwen4_ple_gate_kernel<<<t * hc, 256>>>(kn, qn, value, gated, hc, d);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// The PLE depthwise causal conv: over [hist (n_hist rows) ; xn (t rows)], each of the w channels,
+// taps k = 0..kernel-1 at rows r + k * dilation; res[r, c] += gated[r, c] + silu(acc).
+__global__ void qwen4_ple_conv_kernel(const float* hist, const float* xn, const float* cw, const float* gated,
+                                      float* res, int t, int w, int kernel, int dilation, int n_hist) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)t * w) return;
+    const int r = (int)(i / w), c = (int)(i % w);
+    float acc = 0.0f;
+    for (int k = 0; k < kernel; ++k) {
+        const int row = r + k * dilation;
+        const float x = row < n_hist ? hist[(long long)row * w + c] : xn[(long long)(row - n_hist) * w + c];
+        acc += cw[c * kernel + k] * x;
+    }
+    res[i] += gated[i] + acc / (1.0f + expf(-acc));
+}
+
+int qwen4_ple_conv(const float* hist, const float* xn, const float* cw, const float* gated, float* res, int t,
+                   int w, int kernel, int dilation, int n_hist) {
+    if (t <= 0) return 1;
+    const long long n = (long long)t * w;
+    qwen4_ple_conv_kernel<<<(unsigned int)((n + 255) / 256), 256>>>(hist, xn, cw, gated, res, t, w, kernel,
+                                                                    dilation, n_hist);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -5898,6 +6057,36 @@ int qwen4_qsa_scores(const float* pk, const float* q, float* out, int n_pool, in
     const int threads = 256;
     const int blocks = (n_pool * 32 + threads - 1) / threads;
     qwen4_qsa_scores_kernel<<<blocks, threads>>>(pk, q, out, n_pool, heads, dim, scale);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// score[t, j] = scale * sum over heads h of relu(q[t, h] . pk[j]) for `rows` query rows at once,
+// out [rows, ld]. Row t's scores past its own visible pools are computed but meaningless.
+__global__ void qwen4_qsa_scores_rows_kernel(const float* pk, const float* q, float* out, int n_pool,
+                                             int heads, int dim, float scale, int ld) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int t = blockIdx.y;
+    if (warp >= n_pool) return;
+    const float* k = pk + (long long)warp * dim;
+    const float* qt = q + (long long)t * heads * dim;
+    float total = 0.0f;
+    for (int h = 0; h < heads; ++h) {
+        const float* qh = qt + h * dim;
+        float dot = 0.0f;
+        for (int i = lane; i < dim; i += 32) dot += qh[i] * k[i];
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, o);
+        total += dot > 0.0f ? dot : 0.0f;
+    }
+    if (lane == 0) out[(long long)t * ld + warp] = total * scale;
+}
+
+int qwen4_qsa_scores_rows(const float* pk, const float* q, float* out, int n_pool, int heads, int dim,
+                          float scale, int rows, int ld) {
+    if (n_pool <= 0 || rows <= 0) return 1;
+    const int threads = 256;
+    dim3 grid((n_pool * 32 + threads - 1) / threads, rows);
+    qwen4_qsa_scores_rows_kernel<<<grid, threads>>>(pk, q, out, n_pool, heads, dim, scale, ld);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -18,6 +18,12 @@ module SHAInet
       fun cudaDeviceSynchronize : Int32
       fun cudaGetDevice(device : Pointer(Int32)) : Int32
       fun cudaDeviceGetAttribute(value : Pointer(Int32), attr : Int32, device : Int32) : Int32
+      fun cudaStreamCreateWithFlags(stream : Pointer(Pointer(Void)), flags : UInt32) : Int32
+      fun cudaMemcpyAsync(dst : Pointer(Void), src : Pointer(Void), count : LibC::SizeT, kind : Int32, stream : Pointer(Void)) : Int32
+      fun cudaEventCreateWithFlags(event : Pointer(Pointer(Void)), flags : UInt32) : Int32
+      fun cudaEventRecord(event : Pointer(Void), stream : Pointer(Void)) : Int32
+      fun cudaEventSynchronize(event : Pointer(Void)) : Int32
+      fun cudaStreamWaitEvent(stream : Pointer(Void), event : Pointer(Void), flags : UInt32) : Int32
     end
 
     @[Link("cublas")]
@@ -175,6 +181,37 @@ module SHAInet
 
     def free_host(ptr : Pointer(Void))
       LibCUDARuntime.cudaFreeHost(ptr)
+    end
+
+    # A stream that does not synchronize with the legacy default stream (cudaStreamNonBlocking), for
+    # copies that overlap the kernels; order against them with events. Null on failure.
+    def stream_create_non_blocking : Pointer(Void)
+      s = Pointer(Void).null
+      LibCUDARuntime.cudaStreamCreateWithFlags(pointerof(s), 1_u32).zero? ? s : Pointer(Void).null
+    end
+
+    # An event without timing (cudaEventDisableTiming). Null on failure.
+    def event_create : Pointer(Void)
+      e = Pointer(Void).null
+      LibCUDARuntime.cudaEventCreateWithFlags(pointerof(e), 2_u32).zero? ? e : Pointer(Void).null
+    end
+
+    def event_record(event : Pointer(Void), stream : Pointer(Void) = Pointer(Void).null) : Bool
+      LibCUDARuntime.cudaEventRecord(event, stream).zero?
+    end
+
+    def event_synchronize(event : Pointer(Void)) : Bool
+      LibCUDARuntime.cudaEventSynchronize(event).zero?
+    end
+
+    # Make `stream` (null: the legacy default stream) wait for `event`.
+    def stream_wait_event(stream : Pointer(Void), event : Pointer(Void)) : Bool
+      LibCUDARuntime.cudaStreamWaitEvent(stream, event, 0_u32).zero?
+    end
+
+    def memcpy_async(dst : Pointer(Void), src : Pointer(Void), bytes : LibC::SizeT, kind : MemcpyKind,
+                     stream : Pointer(Void)) : Bool
+      LibCUDARuntime.cudaMemcpyAsync(dst, src, bytes, kind.value, stream).zero?
     end
 
     # Returns a hash with free and total memory in bytes for the active CUDA device.
@@ -507,6 +544,30 @@ module SHAInet
                  wq : Pointer(Int8), ws : Pointer(Float32), wo : Pointer(Float32), y : Pointer(Float32),
                  m : Int32, rows : Int32, k : Int32, ldy : Int32) : Bool
       @@mmq_gemm_proc.not_nil!.call(offset ? 1 : 0, xq, xs, xsum, wq, ws, wo, y, m, rows, k, ldy) != 0
+    end
+
+    alias MmqGroupedProc = Proc(Int32, Int32, Pointer(Int8), Pointer(Float32), Pointer(Float32), Pointer(Int8), Pointer(Float32),
+                                Pointer(Float32), Pointer(Float32), Int32, Int32, Pointer(Int32), Int32, Pointer(Int32), Int64, Int64, Int64, Int32)
+    @@mmq_grouped_checked = false
+    @@mmq_grouped_proc : MmqGroupedProc?
+
+    def mmq_grouped_available? : Bool
+      unless @@mmq_grouped_checked
+        @@mmq_grouped_checked = true
+        @@mmq_grouped_proc = load_kernel_proc("mmq_gemm_grouped", MmqGroupedProc) if mmq_available?
+      end
+      !@@mmq_grouped_proc.nil?
+    end
+
+    # Every expert of a MoE group in one int8 GEMM launch: `tiles` {first row, row end, slot} runs of y
+    # [*, rows], slot j's decoded weight at wq + j * wq_stride (ws, wo likewise), x row r from xidx[r]
+    # when xidx is not null.
+    def mmq_gemm_grouped(offset : Bool, s16 : Bool, xq : Pointer(Int8), xs : Pointer(Float32), xsum : Pointer(Float32),
+                         wq : Pointer(Int8), ws : Pointer(Float32), wo : Pointer(Float32), y : Pointer(Float32),
+                         rows : Int32, k : Int32, tiles : Pointer(Int32), n_tiles : Int32, xidx : Pointer(Int32),
+                         wq_stride : Int64, ws_stride : Int64, wo_stride : Int64) : Bool
+      (fn = @@mmq_grouped_proc) ? fn.call(offset ? 1 : 0, s16 ? 1 : 0, xq, xs, xsum, wq, ws, wo, y, rows, k, tiles,
+        n_tiles, xidx, wq_stride, ws_stride, wo_stride) != 0 : false
     end
 
     # Whether the fp16 prefill GEMM's helper kernels are present.
@@ -2441,10 +2502,22 @@ module SHAInet
 
     alias Qwen4QsaProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Float32, Int32)
     alias KVGatherProc = Proc(Pointer(UInt8), Pointer(UInt8), Pointer(Int32), Int32, Int32, Int32, Int32, Int32, Int32)
+    alias Qwen4QsaRowsProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Float32, Int32, Int32, Int32)
+    alias PleGateProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+    alias PleConvProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32,
+                             Int32, Int32, Int32, Int32)
+    alias MtpConcatProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+    alias AttnSelectedProc = Proc(Int32, Pointer(Float32), Pointer(Void), Pointer(Void), Pointer(Float32), Pointer(Float32),
+                                  Int32, Pointer(Int32), Pointer(Int32), Int32, Int32, Int32, Int32, Int32, Int32, Float32, Int32)
 
     @@qwen4_checked = false
     @@qwen4_qsa : Qwen4QsaProc?
     @@kv_gather : KVGatherProc?
+    @@qwen4_qsa_rows : Qwen4QsaRowsProc?
+    @@attn_selected : AttnSelectedProc?
+    @@ple_gate : PleGateProc?
+    @@ple_conv : PleConvProc?
+    @@mtp_concat : MtpConcatProc?
     @@qwen4_norm : Qwen4NormProc?
     @@qwen4_lo : Qwen4LoProc?
     @@qwen4_mixed : Qwen4MixedProc?
@@ -2463,6 +2536,11 @@ module SHAInet
         @@qwen4_gate_add = load_kernel_proc("qwen4_shared_gate_add", Qwen4GateAddProc)
         @@qwen4_qsa = load_kernel_proc("qwen4_qsa_scores", Qwen4QsaProc)
         @@kv_gather = load_kernel_proc("kv_gather_rows", KVGatherProc)
+        @@qwen4_qsa_rows = load_kernel_proc("qwen4_qsa_scores_rows", Qwen4QsaRowsProc)
+        @@attn_selected = load_kernel_proc("attention_selected_kv", AttnSelectedProc)
+        @@ple_gate = load_kernel_proc("qwen4_ple_gate", PleGateProc)
+        @@ple_conv = load_kernel_proc("qwen4_ple_conv", PleConvProc)
+        @@mtp_concat = load_kernel_proc("qwen4_mtp_concat", MtpConcatProc)
       end
       !!(@@qwen4_norm && @@qwen4_lo && @@qwen4_mixed && @@qwen4_combine && @@qwen4_gate_add &&
         @@qwen4_qsa && @@kv_gather)
@@ -2502,6 +2580,48 @@ module SHAInet
     def qwen4_qsa_scores(pk : Pointer(Float32), q : Pointer(Float32), dst : Pointer(Float32),
                          n_pool : Int32, heads : Int32, dim : Int32, scale : Float32) : Bool
       (fn = @@qwen4_qsa) ? fn.call(pk, q, dst, n_pool, heads, dim, scale) != 0 : false
+    end
+
+    # The same for `rows` query rows q [rows, heads * dim] at once, dst [rows, ld].
+    def qwen4_qsa_scores_rows(pk : Pointer(Float32), q : Pointer(Float32), dst : Pointer(Float32), n_pool : Int32,
+                              heads : Int32, dim : Int32, scale : Float32, rows : Int32, ld : Int32) : Bool
+      (fn = @@qwen4_qsa_rows) ? fn.call(pk, q, dst, n_pool, heads, dim, scale, rows, ld) != 0 : false
+    end
+
+    def qwen4_ple_device_available? : Bool
+      qwen4_kernels_available? && !@@ple_gate.nil? && !@@ple_conv.nil?
+    end
+
+    # PLE gate: gated[r, s] = value[r] * sigmoid(signed sqrt of kn[r, s] . qn[r, s] / sqrt(d)).
+    def qwen4_ple_gate(kn : Pointer(Float32), qn : Pointer(Float32), value : Pointer(Float32), gated : Pointer(Float32),
+                       t : Int32, hc : Int32, d : Int32) : Bool
+      (fn = @@ple_gate) ? fn.call(kn, qn, value, gated, t, hc, d) != 0 : false
+    end
+
+    # PLE causal conv over [hist ; xn]: res[r, c] += gated[r, c] + silu(conv).
+    def qwen4_ple_conv(hist : Pointer(Float32), xn : Pointer(Float32), cw : Pointer(Float32), gated : Pointer(Float32),
+                       res : Pointer(Float32), t : Int32, w : Int32, kernel : Int32, dilation : Int32, n_hist : Int32) : Bool
+      (fn = @@ple_conv) ? fn.call(hist, xn, cw, gated, res, t, w, kernel, dilation, n_hist) != 0 : false
+    end
+
+    # out[r * hc + s] = [en[r] | hn[r, s]]: the MTP block input. False when the kernel is missing.
+    def qwen4_mtp_concat(en : Pointer(Float32), hn : Pointer(Float32), dst : Pointer(Float32), t : Int32, hc : Int32,
+                         d : Int32) : Bool
+      (fn = @@mtp_concat) ? fn.call(en, hn, dst, t, hc, d) != 0 : false
+    end
+
+    def qwen4_selected_attention_available? : Bool
+      qwen4_kernels_available? && !@@qwen4_qsa_rows.nil? && !@@attn_selected.nil?
+    end
+
+    # Attention of `rows` query rows, row t over the cnt[t] cache cells at sel + t * ld. kv_kind: 1 f16,
+    # 2 fp8, 3 q4 (q rotated). False when the kernel declines the shape.
+    def attention_selected_kv(kv_kind : Int32, q : Pointer(Float32), kc : Pointer(Void), vc : Pointer(Void),
+                              dst : Pointer(Float32), ws : Pointer(Float32), rows : Int32, sel : Pointer(Int32),
+                              cnt : Pointer(Int32), ld : Int32, max_cnt : Int32, heads : Int32, heads_per_kv : Int32,
+                              head_dim : Int32, cap : Int32, scale : Float32) : Bool
+      (fn = @@attn_selected) ? fn.call(kv_kind, q, kc, vc, dst, ws, rows, sel, cnt, ld, max_cnt, heads,
+        heads_per_kv, head_dim, cap, scale) != 0 : false
     end
 
     # dst[h, i] = src[h, idx[i]] over KV cache rows of row_bytes (any cache dtype).
