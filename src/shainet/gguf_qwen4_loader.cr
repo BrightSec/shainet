@@ -153,22 +153,25 @@ module SHAInet
       # The QSA pooled keys: one [dim] row per block of kpool tokens, in buffers that grow by doubling.
       kpool_max = ratios.max? || 0
       kv += kpool_max > 0 ? 2_i64 * n_attn * (max_context // kpool_max) * idx_dim * 4 : 0_i64
+      # Prefill slices: each one costs a copy of every uncached expert it routes to, whatever its
+      # length, so long slices amortize the copies (and give the expert GEMMs more rows).
+      # SHAINET_PREFILL_CHUNK overrides.
+      chunk = ENV["SHAINET_PREFILL_CHUNK"]?.try(&.to_i?) || PREFILL_CHUNK
+      Network.prefill_rows = chunk if Network.prefill_rows < chunk
       reserve = if env = ENV["SHAINET_QWEN4_RESERVE_MB"]?
                   env.to_i64 * 1024 * 1024
                 else
-                  # The MTP head catches up over every prefill slice too, 256 rows at a time
-                  # (Qwen4MTP::CATCH_UP_ROWS), with its own [rows * hc, 2d] input and buffers.
-                  kv + (mtp_layer ? 896_i64 : 768_i64) * 1024 * 1024
+                  # The prefill workspaces scale with the slice: the [rows, hc * d] residual and its
+                  # mixer buffers, the GDN projections, the MoE gather/scatter rows. 512 MB plus a
+                  # quarter MB per row (measured: 1024 rows fit in 768 MB), and 160 MB for the
+                  # grouped expert GEMMs with their two expert copy buffers (GGUFMoEGrouped) and the
+                  # batched QSA rows. The MTP head catches up 256 rows at a time
+                  # (Qwen4MTP::CATCH_UP_ROWS) with buffers of its own.
+                  kv + (672_i64 + chunk // 4 + (mtp_layer ? 128 : 0)) * 1024 * 1024
                 end
       Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
 
       qwen4_place_experts(expert_tensors, n_exp, reserve)
-
-      # Prefill slices: each one costs a copy of every uncached expert it routes to, whatever its
-      # length, so long slices amortize the copies (and give the expert GEMMs more rows).
-      # SHAINET_PREFILL_CHUNK overrides.
-      chunk = ENV["SHAINET_PREFILL_CHUNK"]?.try(&.to_i?) || 1024
-      Network.prefill_rows = chunk if Network.prefill_rows < chunk
 
       stack = Qwen4Stack.new(d, hc, eps, layers, head)
       @@qwen4_mtp = nil
@@ -385,6 +388,11 @@ module SHAInet
         "(#{(100.0 * cached / total).round(1)}%, #{(frac * n_exp).floor.to_i.clamp(min_slots, n_exp)} of #{n_exp} per layer)"
       end
     end
+
+    # Rows per prefill slice. Every slice copies each uncached expert it routes to once, whatever its
+    # length, so a long slice spends the copies over more tokens: on a 3200-token prompt 2048 rows
+    # took 14.0 s against 20.1 s at 1024.
+    PREFILL_CHUNK = 2048
 
     @@qwen4_caches = [] of GGUFExpertCache
     @@qwen4_mtp : Qwen4MTP? = nil

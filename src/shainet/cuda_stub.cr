@@ -62,6 +62,20 @@ module SHAInet
     def free_host(*args)
     end
 
+    def stream_create_non_blocking : Pointer(Void)
+      Pointer(Void).null
+    end
+
+    def event_create : Pointer(Void)
+      Pointer(Void).null
+    end
+
+    {% for name in %w[event_record event_synchronize stream_wait_event memcpy_async] %}
+      def {{ name.id }}(*args) : Bool
+        false
+      end
+    {% end %}
+
     def memory_info
       nil
     end
@@ -248,6 +262,14 @@ module SHAInet
       false
     end
 
+    def mmq_grouped_available? : Bool
+      false
+    end
+
+    def mmq_gemm_grouped(*args) : Bool
+      false
+    end
+
     def rows_to_f16_scaled(*args)
       raise "CUDA disabled"
     end
@@ -295,7 +317,16 @@ module SHAInet
       false
     end
 
-    {% for name in %w[qwen4_hc_norm qwen4_hc_lo qwen4_hc_mixed qwen4_hc_combine qwen4_shared_gate_add qwen4_qsa_scores kv_gather_rows moe_gemv_pairs moe_pairs_combine] %}
+    def qwen4_selected_attention_available? : Bool
+      false
+    end
+
+    def qwen4_ple_device_available? : Bool
+      false
+    end
+
+    {% for name in %w[qwen4_hc_norm qwen4_hc_lo qwen4_hc_mixed qwen4_hc_combine qwen4_shared_gate_add qwen4_qsa_scores
+                     qwen4_qsa_scores_rows attention_selected_kv qwen4_ple_gate qwen4_ple_conv qwen4_mtp_concat kv_gather_rows moe_gemv_pairs moe_pairs_combine] %}
       def {{ name.id }}(*args) : Bool
         false
       end

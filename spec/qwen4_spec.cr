@@ -236,6 +236,145 @@ describe "MoEFF#forward_device_pairs" do
   end
 end
 
+# Q4_K rows with small, finite fp16 scales (0x211F ~ 0.01) and random quants.
+private def q4k_rows(rows : Int32, cols : Int32, rng : Random) : Bytes
+  per = cols // 256 * 144
+  b = Bytes.new(rows * per) { rng.rand(256).to_u8 }
+  (rows * cols // 256).times do |blk|
+    o = blk * 144
+    b[o] = 0x1F_u8
+    b[o + 1] = 0x21_u8
+    b[o + 2] = 0x1F_u8
+    b[o + 3] = 0x21_u8
+  end
+  b
+end
+
+describe SHAInet::GGUFMoEGrouped do
+  # A prefill slice through the grouped int8 GEMMs against one GEMM chain per expert, with resident
+  # experts and with an expert cache of fewer slots (the uncached ones go through the copy buffers).
+  {false, true}.each do |cached|
+    it "matches the per-expert prefill path#{cached ? " through an expert cache" : ""}" do
+      pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.mmq_grouped_available?
+      d, ff, n_exp, top_k = 256, 512, 8, 2
+      rng = Random.new(5)
+      moe = SHAInet::MoEFF.new(d, ff, n_exp, top_k, true)
+      router = SHAInet::SimpleMatrix.new(d, n_exp)
+      router.data.map! { (rng.rand - 0.5).to_f32 }
+      moe.router = router.to_cuda
+      parts = [{d, ff}, {d, ff}, {ff, d}].map { |(k, n)| {k, n, q4k_rows(n_exp * n, k, rng)} }
+      cache = nil
+      if cached
+        list = parts.map do |(k, n, b)|
+          SHAInet::GGUFExpertCache::Part.new(k, n, SHAInet::GGUF::GGMLType::Q4_K, b.to_unsafe, (b.size // n_exp).to_u64)
+        end
+        cache = SHAInet::GGUFExpertCache.new(list, n_exp, 3)
+      end
+      n_exp.times do |e|
+        ws = parts.map_with_index do |(k, n, b), pi|
+          if c = cache
+            SHAInet::GGUFCachedMatrix.new(c, e, pi, k, n).as(SHAInet::QuantizedWeight)
+          else
+            per = b.size // n_exp
+            SHAInet::GGUFMatrix.new(k, n, SHAInet::GGUF::GGMLType::Q4_K, b.to_unsafe + e * per, per).as(SHAInet::QuantizedWeight)
+          end
+        end
+        moe.experts[e].gate_proj = ws[0]
+        moe.experts[e].up_proj = ws[1]
+        moe.experts[e].down_proj = ws[2]
+      end
+      t = 77
+      xs = Array(Float32).new(t * d) { (rng.rand - 0.5).to_f32 }
+      SHAInet::GGUFMoEGrouped.enabled = true
+      got = download(moe.forward_device_batch(upload(xs, t, d)).not_nil!)
+      begin
+        SHAInet::GGUFMoEGrouped.enabled = false
+        want = download(moe.forward_device_batch(upload(xs, t, d)).not_nil!)
+      ensure
+        SHAInet::GGUFMoEGrouped.enabled = true
+      end
+      scale = want.max_of(&.abs)
+      got.each_with_index { |v, i| v.should be_close(want[i], 1e-4 * scale) }
+      cache.try(&.misses).should eq(0) if cached # the batched paths stream misses, never admit them
+    end
+  end
+end
+
+# A gated GQA attention layer with Q4_K weights, so the device attention paths take it.
+private def q4k_attention_block(d : Int32, heads : Int32, kv_heads : Int32, head_dim : Int32, seed : Int32) : SHAInet::LlamaBlock
+  rng = Random.new(seed)
+  blk = SHAInet::LlamaBlock.new(d, heads, 1, 1e-6, 10000.0, kv_heads, head_dim, allocate: false)
+  w = ->(k : Int32, n : Int32) do
+    b = q4k_rows(n, k, rng)
+    SHAInet::GGUFMatrix.new(k, n, SHAInet::GGUF::GGMLType::Q4_K, b.to_unsafe, b.size)
+  end
+  blk.w_q = w.call(d, heads * head_dim)
+  blk.w_gate_attn = w.call(d, heads * head_dim)
+  blk.w_k = w.call(d, kv_heads * head_dim)
+  blk.w_v = w.call(d, kv_heads * head_dim)
+  blk.w_o = w.call(heads * head_dim, d)
+  blk.kv_max_context = 4096
+  blk
+end
+
+describe "LlamaBlock#attend_cached_device_rows_selected" do
+  {"f16", "q4"}.each do |dtype|
+    it "matches one selected row at a time (#{dtype} cache)" do
+      pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_selected_attention_available?
+      prev = ENV["SHAINET_KV_DTYPE"]?
+      ENV["SHAINET_KV_DTYPE"] = dtype
+      begin
+        d, heads, kv_heads, head_dim = 256, 4, 2, 128
+        a = q4k_attention_block(d, heads, kv_heads, head_dim, 3)
+        b = q4k_attention_block(d, heads, kv_heads, head_dim, 3)
+        rng = Random.new(8)
+        dense, sparse = 700, 12
+        x0 = Array(Float32).new(dense * d) { (rng.rand - 0.5).to_f32 }
+        {a, b}.each do |blk|
+          out0 = SHAInet::CudaMatrix.new(dense, d)
+          blk.attend_cached_device(upload(x0, dense, d), out0).should be_true
+        end
+        xs = Array(Float32).new(sparse * d) { (rng.rand - 0.5).to_f32 }
+        # Selections of varied sizes, two of them past one 512-key split, each ending at its own cell.
+        sels = Array(Array(Int32)).new(sparse) do |r|
+          p = dense + r
+          n = [5, 40, 600, 130, 1, 520][r % 6]
+          cells = (0...p).to_a.shuffle(rng).first(n - 1).sort!
+          cells << p
+        end
+        want = [] of Float32
+        sparse.times do |r|
+          o = SHAInet::CudaMatrix.new(1, d)
+          a.attend_cached_device_selected(upload(xs[r * d, d], 1, d), o, sels[r]).should be_true
+          want.concat(download(o))
+        end
+        got_m = SHAInet::CudaMatrix.new(sparse, d)
+        b.attend_cached_device_rows_selected(upload(xs, sparse, d), got_m, sels).should be_true
+        got = download(got_m)
+        # The batched projections read int8 activations where one row reads fp32, so compare by
+        # direction per row.
+        sparse.times do |r|
+          dot = na = nb = 0.0
+          d.times do |i|
+            g = got[r * d + i].to_f64
+            w = want[r * d + i].to_f64
+            dot += g * w
+            na += g * g
+            nb += w * w
+          end
+          # A one-cell row is its own V, which carries the whole projection difference (0.998).
+          # The others read cells both blocks wrote identically: 0.999999 here, and below 0.993 with
+          # each row given the next row's selection.
+          (dot / Math.sqrt(na * nb)).should be > (sels[r].size == 1 ? 0.99 : 0.9999)
+        end
+        b.cached_length.should eq(dense + sparse)
+      ensure
+        prev ? (ENV["SHAINET_KV_DTYPE"] = prev) : ENV.delete("SHAINET_KV_DTYPE")
+      end
+    end
+  end
+end
+
 describe "CPU reference dequant" do
   it "reads Q8_0 and IQ4_NL blocks" do
     pending! "no CPU kernels" unless SHAInet::CPUKernels.available?

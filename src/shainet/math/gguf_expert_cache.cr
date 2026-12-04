@@ -91,11 +91,38 @@ module SHAInet
       end
       @streamed += 1 if part == 0
       p = @parts[part]
-      GGUFMatrix.stage_host(p.rows, p.cols, p.type, p.host + e.to_u64 * p.bytes, p.bytes) ||
-        raise "expert cache: could not stage #{p.bytes} bytes"
+      Profile.measure("ffn.expert_stage") do
+        GGUFMatrix.stage_host(p.rows, p.cols, p.type, p.host + e.to_u64 * p.bytes, p.bytes) ||
+          raise "expert cache: could not stage #{p.bytes} bytes"
+      end
     end
 
     getter streamed : UInt64 = 0_u64
+
+    def part_type(part : Int32) : GGUF::GGMLType
+      @parts[part].type
+    end
+
+    def part_bytes(part : Int32) : UInt64
+      @parts[part].bytes
+    end
+
+    # Expert e's bytes of `part` in host memory.
+    def host_part(e : Int32, part : Int32) : Pointer(UInt8)
+      @parts[part].host + e.to_u64 * @parts[part].bytes
+    end
+
+    # For a batched product that copies the uncached experts itself: the device bytes of part `part`
+    # of expert e when it is cached (counted as a hit), else null (counted as streamed, not admitted).
+    def batch_ptr(e : Int32, part : Int32) : Pointer(UInt8)
+      if (s = @slot_of[e]) >= 0
+        @hits += 1 if part == 0
+        @stamp[s] = (@clock += 1)
+        return @pools[part] + s.to_u64 * @parts[part].bytes
+      end
+      @streamed += 1 if part == 0
+      Pointer(UInt8).null
+    end
 
     private def victim : Int32
       best = 0
@@ -113,12 +140,19 @@ module SHAInet
 
     getter cache : GGUFExpertCache
 
+    getter expert : Int32
+    getter part : Int32
+
     def initialize(@cache : GGUFExpertCache, @expert : Int32, @part : Int32, @rows : Int32, @cols : Int32)
     end
 
     # The device view now, loading the expert into the cache on a miss.
     def resolve : GGUFMatrix
       @cache.view(@expert, @part)
+    end
+
+    def ggml_type : GGUF::GGMLType
+      @cache.part_type(@part)
     end
 
     def device_bytes : UInt64

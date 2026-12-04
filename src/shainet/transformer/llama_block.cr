@@ -395,6 +395,77 @@ module SHAInet
       true
     end
 
+    # Many rows at once, row r attending only to the cells in sels[r] (each must include the row's own
+    # cell, `cached_length + r`): the projections, the KV append, the gate and w_o run once over all
+    # rows as in prefill, and one kernel launch serves every row's selection (llama.cpp runs the
+    # slice's selections as one masked attention). False (nothing consumed) when the device path
+    # does not apply.
+    def attend_cached_device_rows_selected(x : CudaMatrix, dst : CudaMatrix, sels : Array(Array(Int32))) : Bool
+      return false unless sels.size == x.rows && CUDA.qwen4_selected_attention_available?
+      return false if kv_dtype.f32? || @num_heads // @num_kv_heads > 8 || !(@head_dim == 128 || @head_dim == 256)
+      attention_prefill_device_into(x, dst, sels)
+    end
+
+    SELECTED_WS_FLOATS = 4_i64 * 1024 * 1024
+
+    @@rsel_idx = Pointer(Int32).null
+    @@rsel_idx_cap = 0_i64
+    @@rsel_cnt = Pointer(Int32).null
+    @@rsel_cnt_cap = 0
+
+    # Selected attention for query rows [off, off + c) of the slice, q at `q`, into @@gpu_attn_out.
+    private def attend_rows_selected(q : Pointer(Float32), sels : Array(Array(Int32)), off : Int32, c : Int32,
+                                     scale : Float32)
+      CUDA.kv_q4_rotate_q(q, c, @num_heads, @head_dim) if kv_dtype.q4?
+      ld = 0
+      c.times { |r| ld = sels[off + r].size if sels[off + r].size > ld }
+      idx = Array(Int32).new(c * ld, 0)
+      cnt = Array(Int32).new(c, 0)
+      c.times do |r|
+        s = sels[off + r]
+        cnt[r] = s.size
+        (idx.to_unsafe + r * ld).copy_from(s.to_unsafe, s.size)
+      end
+      if c.to_i64 * ld > @@rsel_idx_cap
+        CUDA.free(@@rsel_idx.as(Pointer(Void))) unless @@rsel_idx.null?
+        p = Pointer(Void).null
+        @@rsel_idx_cap = c.to_i64 * ld
+        CUDA.malloc(pointerof(p), @@rsel_idx_cap.to_u64 * 4)
+        @@rsel_idx = p.as(Pointer(Int32))
+      end
+      if c > @@rsel_cnt_cap
+        CUDA.free(@@rsel_cnt.as(Pointer(Void))) unless @@rsel_cnt.null?
+        p = Pointer(Void).null
+        @@rsel_cnt_cap = c * 2
+        CUDA.malloc(pointerof(p), @@rsel_cnt_cap.to_u64 * 4)
+        @@rsel_cnt = p.as(Pointer(Int32))
+      end
+      CUDA.memcpy(@@rsel_idx.as(Pointer(Void)), idx.to_unsafe.as(Pointer(Void)), (c.to_i64 * ld * 4).to_u64,
+        CUDA::MemcpyKind::HostToDevice)
+      CUDA.memcpy(@@rsel_cnt.as(Pointer(Void)), cnt.to_unsafe.as(Pointer(Void)), c.to_u64 * 4,
+        CUDA::MemcpyKind::HostToDevice)
+      kind = case kv_dtype
+             in .f16? then 1
+             in .fp8? then 2
+             in .q4?  then 3
+             in .f32? then raise "selected attention: no f32 cache kernel"
+             end
+      # The split partials are heads * rows * splits * (head_dim + 2) floats; rows go in groups that
+      # keep them inside 16 MB, which still launches thousands of blocks per group.
+      splits = (ld + ATTN_SPLIT_SCORES_HOST - 1) // ATTN_SPLIT_SCORES_HOST
+      per_row = @num_heads.to_i64 * splits * (@head_dim + 2)
+      group = Math.max(1_i64, Math.min(c.to_i64, SELECTED_WS_FLOATS // per_row)).to_i32
+      @@gpu_attn_ws, @@gpu_attn_ws_cap = grow_dev_buf(@@gpu_attn_ws, @@gpu_attn_ws_cap, (per_row * group).to_i32)
+      r0 = 0
+      while r0 < c
+        g = Math.min(group, c - r0)
+        CUDA.attention_selected_kv(kind, q + r0 * @q_dim, @gpu_k_cache, @gpu_v_cache, @@gpu_attn_out + r0 * @q_dim,
+          @@gpu_attn_ws, g, @@rsel_idx + r0 * ld, @@rsel_cnt + r0, ld, ld, @num_heads, @num_heads // @num_kv_heads,
+          @head_dim, @gpu_cache_cap, scale) || raise "attention_selected_kv failed"
+        r0 += g
+      end
+    end
+
     @@sel_k = Pointer(UInt8).null
     @@sel_v = Pointer(UInt8).null
     @@sel_bytes = 0_u64
@@ -915,7 +986,7 @@ module SHAInet
     # and is deliberately not attempted here.
     #
     # Ordering matters and matches the host path exactly: bias, then QK-norm, then RoPE.
-    private def attention_prefill_device_core(xd : CudaMatrix) : CudaMatrix?
+    private def attention_prefill_device_core(xd : CudaMatrix, sels : Array(Array(Int32))? = nil) : CudaMatrix?
       # Any token count, including ONE. Restricting this to rows > 1 left a real hole:
       # forward_cached with a single token falls through to the host staging path, which
       # after a device prefill would index a mirror the device has moved past. While the
@@ -1047,7 +1118,11 @@ module SHAInet
         end
         Profile.measure("attn.kernels") do
           append_kv(c, base_pos)
-          attend_kv(qd.device_ptr.not_nil! + off * qdim, c, base_pos, heads_per_kv, scale)
+          if s = sels
+            attend_rows_selected(qd.device_ptr.not_nil! + off * qdim, s, off, c, scale)
+          else
+            attend_kv(qd.device_ptr.not_nil! + off * qdim, c, base_pos, heads_per_kv, scale)
+          end
         end
         # Device to device: the chunk's result is collected on the card, where it used to
         # be copied out to the host once per chunk.
@@ -1096,10 +1171,11 @@ module SHAInet
     end
 
     # Device chain wrapper: same core, and the result never leaves the card.
-    private def attention_prefill_device_into(xd : CudaMatrix, dst : CudaMatrix) : Bool
+    private def attention_prefill_device_into(xd : CudaMatrix, dst : CudaMatrix,
+                                              sels : Array(Array(Int32))? = nil) : Bool
       wo = @w_o
       return false unless wo.is_a?(QuantizedWeight)
-      aq = attention_prefill_device_core(xd)
+      aq = attention_prefill_device_core(xd, sels)
       return false unless aq
       return false unless apply_device_attn_gate!(xd, aq)
       Profile.measure("attn.dev_wo") { wo.gemv_into(aq, dst) }

@@ -96,6 +96,9 @@ module SHAInet
       @pooled : CudaMatrix? = nil
       @scores : CudaMatrix? = nil
       @qdev : CudaMatrix? = nil
+      # select_rows workspaces, shared by every layer (one runs at a time).
+      @@qrows : CudaMatrix? = nil
+      @@rscores : CudaMatrix? = nil
 
       def initialize(@q_proj, @k_proj, @q_norm, @k_norm, @heads, @dim, @kpool, @blocks, @rot, @theta, @eps)
       end
@@ -212,6 +215,49 @@ module SHAInet
         picked.each { |j| @kpool.times { |m| cells << j * @kpool + m } }
         ((p + 1) % @kpool).times { |k| cells << p - k }
         cells
+      end
+
+      # `select` for rows [r0, r1) of the indexer queries q_all [T, heads * dim], row r at position
+      # start + r: one scores launch and one readback for all of them.
+      def select_rows(q_all : SimpleMatrix, r0 : Int32, r1 : Int32, start : Int32) : Array(Array(Int32))
+        n = r1 - r0
+        w = @heads * @dim
+        nv_max = Math.min((start + r1) // @kpool, @n_pooled)
+        qd = @@qrows
+        unless qd && qd.rows >= n && qd.cols == w
+          qd.try(&.free!)
+          qd = @@qrows = CudaMatrix.new(Math.max(n, 1), w)
+        end
+        host = qd.raw_data
+        q = Array(Float32).new(w, 0.0_f32)
+        n.times do |i|
+          q.to_unsafe.copy_from(q_all.data.to_unsafe + (r0 + i) * w, w)
+          @heads.times { |h| norm_rope!(q, h * @dim, @q_norm, start + r0 + i) }
+          (host.to_unsafe + i * w).copy_from(q.to_unsafe, w)
+        end
+        CUDA.memcpy(qd.device_ptr.not_nil!.as(Pointer(Void)), host.to_unsafe.as(Pointer(Void)), (n.to_i64 * w * 4).to_u64,
+          CUDA::MemcpyKind::HostToDevice)
+        need = n.to_i64 * nv_max
+        sc = @@rscores
+        unless sc && sc.cols >= need
+          sc.try(&.free!)
+          sc = @@rscores = CudaMatrix.new(1, Math.max(need, 2048_i64).to_i32)
+        end
+        CUDA.qwen4_qsa_scores_rows(@pooled.not_nil!.device_ptr.not_nil!, qd.device_ptr.not_nil!, sc.device_ptr.not_nil!,
+          nv_max, @heads, @dim, (1.0 / Math.sqrt(@dim)).to_f32, n, nv_max) || raise "qwen4_qsa_scores_rows failed"
+        all = Array(Float32).new(need, 0.0_f32)
+        CUDA.memcpy(all.to_unsafe.as(Pointer(Void)), sc.device_ptr.not_nil!.as(Pointer(Void)), need.to_u64 * 4,
+          CUDA::MemcpyKind::DeviceToHost)
+        Array(Array(Int32)).new(n) do |i|
+          p = start + r0 + i
+          nv = Math.min((p + 1) // @kpool, @n_pooled)
+          scores = Array(Float32).new(nv) { |j| all[i.to_i64 * nv_max + j] }
+          picked = Qwen4Stack.top_indices(scores, @blocks)
+          cells = Array(Int32).new(picked.size * @kpool + @kpool)
+          picked.each { |j| @kpool.times { |m| cells << j * @kpool + m } }
+          ((p + 1) % @kpool).times { |k| cells << p - k }
+          cells
+        end
       end
 
       private def pooled_buf(n : Int32) : CudaMatrix
@@ -457,7 +503,61 @@ module SHAInet
     # that predicted them. Returns {head-mixed rows [T, d] for the LM head, the block's wide residual
     # [T, hc * d], which is the h of a chained next step}. Appends to the block's KV cache.
     def mtp_forward(emb : SimpleMatrix, h : SimpleMatrix) : {SimpleMatrix, SimpleMatrix}
+      wide = mtp_wide(emb, h)
+      next_h = to_host(wide)
+      mixed, _ = hc_mix_device(@mtp_head.not_nil!, wide, emb.rows)
+      {to_host(mixed), next_h}
+    end
+
+    # The MTP block over a catch-up slice, whose outputs nobody reads: only the KV cache advances.
+    def mtp_advance(emb : SimpleMatrix, h : SimpleMatrix) : Nil
+      mtp_wide(emb, h)
+    end
+
+    # The MTP block's wide residual [T, hc * d] on the device.
+    private def mtp_wide(emb : SimpleMatrix, h : SimpleMatrix) : CudaMatrix
       l = @mtp_layer.not_nil!
+      t = emb.rows
+      w = @hc * @d
+      cd = dbuf(:mtp_cat, t * @hc, 2 * @d)
+      unless mtp_input_device(emb, h, cd)
+        upload(cd, mtp_input_host(emb, h).to_unsafe)
+      end
+      # [T * hc, d] is [T, hc * d] in memory.
+      res = dbuf(:mtp_res, t * @hc, @d)
+      @mtp_eh.not_nil!.gemv_into(cd, res)
+      wide = dbuf(:mtp_wide, t, w)
+      CUDA.memcpy(wide.device_ptr.not_nil!.as(Pointer(Void)), res.device_ptr.not_nil!.as(Pointer(Void)),
+        (t * w).to_u64 * 4, CUDA::MemcpyKind::DeviceToDevice)
+      wide.mark_device_dirty!
+
+      mixed, wts = hc_mix_device(l.attn_hc, wide, t)
+      blk = mixer_device(l, mixed)
+      combine_device(wide, blk, wts, t)
+      mixed, wts = hc_mix_device(l.ffn_hc, wide, t)
+      blk = moe_device(l, mixed)
+      combine_device(wide, blk, wts, t)
+      wide
+    end
+
+    # [enorm(e) | hnorm(h)_s] per token and stream, normed and concatenated on the device. False
+    # when the concat kernel is missing.
+    private def mtp_input_device(emb : SimpleMatrix, h : SimpleMatrix, cd : CudaMatrix) : Bool
+      t = emb.rows
+      ed = dbuf(:mtp_emb, t, @d)
+      upload(ed, emb.data.to_unsafe)
+      hd = dbuf(:mtp_h, t, @hc * @d)
+      upload(hd, h.data.to_unsafe)
+      ep = ed.device_ptr.not_nil!
+      hp = hd.device_ptr.not_nil!
+      ok = CUDA.qwen4_hc_norm(ep, dconst(@mtp_enorm.not_nil!), ep, t, @d, 1, @eps) &&
+           CUDA.qwen4_hc_norm(hp, dconst(@mtp_hnorm.not_nil!), hp, t * @hc, @d, @hc, @eps) &&
+           CUDA.qwen4_mtp_concat(ep, hp, cd.device_ptr.not_nil!, t, @hc, @d)
+      cd.mark_device_dirty!
+      ok
+    end
+
+    private def mtp_input_host(emb : SimpleMatrix, h : SimpleMatrix) : Array(Float32)
       t = emb.rows
       w = @hc * @d
       hn = stream_norm(h.data, t, @mtp_hnorm.not_nil!)
@@ -478,25 +578,7 @@ module SHAInet
           (cat.to_unsafe + row + @d).copy_from(hn.data.to_unsafe + r * w + s * @d, @d)
         end
       end
-      cd = dbuf(:mtp_cat, t * @hc, 2 * @d)
-      upload(cd, cat.to_unsafe)
-      # [T * hc, d] is [T, hc * d] in memory.
-      res = dbuf(:mtp_res, t * @hc, @d)
-      @mtp_eh.not_nil!.gemv_into(cd, res)
-      wide = dbuf(:mtp_wide, t, w)
-      CUDA.memcpy(wide.device_ptr.not_nil!.as(Pointer(Void)), res.device_ptr.not_nil!.as(Pointer(Void)),
-        (t * w).to_u64 * 4, CUDA::MemcpyKind::DeviceToDevice)
-      wide.mark_device_dirty!
-
-      mixed, wts = hc_mix_device(l.attn_hc, wide, t)
-      blk = mixer_device(l, mixed)
-      combine_device(wide, blk, wts, t)
-      mixed, wts = hc_mix_device(l.ffn_hc, wide, t)
-      blk = moe_device(l, mixed)
-      combine_device(wide, blk, wts, t)
-      next_h = to_host(wide)
-      mixed, _ = hc_mix_device(@mtp_head.not_nil!, wide, t)
-      {to_host(mixed), next_h}
+      cat
     end
 
     def forward(x : SimpleMatrix) : SimpleMatrix
@@ -578,10 +660,12 @@ module SHAInet
       @layers.each_with_index do |l, il|
         if p = l.ple
           Profile.measure("qwen4.ple") do
-            res.sync_from_device!("qwen4_ple") if res.device_dirty?
-            ple_forward(p, res.raw_data, t, start)
-            res.mark_host_modified!
-            res.sync_to_device!("qwen4_ple")
+            unless ple_forward_device(p, res, t, start)
+              res.sync_from_device!("qwen4_ple") if res.device_dirty?
+              ple_forward(p, res.raw_data, t, start)
+              res.mark_host_modified!
+              res.sync_to_device!("qwen4_ple")
+            end
           end
           dev_tap("ple_out-#{il}", res)
         end
@@ -683,6 +767,19 @@ module SHAInet
       qd = dbuf(:qsa_q, t, qsa.heads * qsa.dim)
       qsa.q_proj.gemv_into(x, qd)
       q_all = to_host(qd)
+      sparse = t - split
+      # A prefill slice: every sparse row in one batched pass. A few rows (decode, a speculative
+      # verify) keep the per-row decode kernel, so they match plain decode exactly.
+      if sparse > GGUFMatrix::MULTIROW_MAX_ROWS && CUDA.qwen4_selected_attention_available?
+        sels = qsa.select_rows(q_all, split, t, start)
+        xs = split == 0 ? x : dbuf(:qsa_xsp, sparse, @d)
+        copy_rows(xs, 0, x, split, sparse) unless split == 0
+        ds = split == 0 ? dst : dbuf(:qsa_dsp, sparse, @d)
+        raise "QSA: batched sparse attention declined" unless block.attend_cached_device_rows_selected(xs, ds, sels)
+        copy_rows(dst, split, ds, 0, sparse) unless split == 0
+        dst.mark_device_dirty!
+        return true
+      end
       xr = dbuf(:qsa_xr, 1, @d)
       dr = dbuf(:qsa_dr, 1, @d)
       w = qsa.heads * qsa.dim
@@ -889,6 +986,65 @@ module SHAInet
       rows
     end
 
+    # Rows per device PLE pass: its buffers are [rows, hc * d] (8 MB each at 256 rows of Qwen4's 8192).
+    PLE_DEVICE_ROWS = 256
+
+    # ple_forward on the device residual, for a prefill slice: the [T, hc * d] residual no longer
+    # crosses PCIe twice. Only the n-gram embedding rows are gathered on the host. False (nothing
+    # done) for a verify pass, a slice shorter than the conv history, or missing kernels.
+    private def ple_forward_device(p : PLE, res : CudaMatrix, t : Int32, start : Int32) : Bool
+      n_hist = (p.kernel - 1) * p.dilation
+      return false if n_hist == 0 || t < Math.max(n_hist, GGUFMatrix::MULTIROW_MAX_ROWS + 1) || GatedDeltaNetBlock.verify?
+      return false unless CUDA.qwen4_ple_device_available?
+      w = @hc * @d
+      hd = p.head_dim
+      emb_w = p.n_heads * hd
+      hist = dbuf(:ple_hist, n_hist, w)
+      upload(hist, p.hist.to_unsafe)
+      buf = Pointer(Float32).malloc(hd)
+      r0 = 0
+      while r0 < t
+        n = Math.min(PLE_DEVICE_ROWS, t - r0)
+        n = t - r0 if t - r0 - n < n_hist # the last pass must be able to hand over the history
+        emb = SimpleMatrix.new(n, emb_w)
+        n.times do |r|
+          ple_rows(p, start + r0 + r).each_with_index do |row, h|
+            src = p.table + row * p.table_row_bytes
+            raise "PLE: no dequant for #{p.table_type}" unless CPUKernels.dequant_row(p.table_type.value.to_i32, src, buf, hd)
+            (emb.data.to_unsafe + r * emb_w + h * hd).copy_from(buf, hd)
+          end
+        end
+        emb_d = dbuf(:ple_emb, n, emb_w)
+        upload(emb_d, emb.data.to_unsafe)
+        key = dbuf(:ple_key, n, w)
+        value = dbuf(:ple_value, n, @d)
+        GGUFMatrix.with_shared_input(emb_d) do
+          p.key.gemv_into(emb_d, key)
+          p.value.gemv_into(emb_d, value)
+        end
+        qn = dbuf(:ple_qn, n, w)
+        gated = dbuf(:ple_gated, n, w)
+        rp = res.device_ptr.not_nil! + r0.to_i64 * w
+        kp = key.device_ptr.not_nil!
+        ok = CUDA.qwen4_hc_norm(kp, dconst(p.norm_key), kp, n * @hc, @d, @hc, @eps) &&
+             CUDA.qwen4_hc_norm(rp, dconst(p.norm_query), qn.device_ptr.not_nil!, n * @hc, @d, @hc, @eps) &&
+             CUDA.qwen4_ple_gate(kp, qn.device_ptr.not_nil!, value.device_ptr.not_nil!, gated.device_ptr.not_nil!, n, @hc, @d) &&
+             # The conv input, normed into the key buffer (the key is spent).
+             CUDA.qwen4_hc_norm(gated.device_ptr.not_nil!, dconst(p.norm_conv), kp, n * @hc, @d, @hc, @eps) &&
+             CUDA.qwen4_ple_conv(hist.device_ptr.not_nil!, kp, dconst(p.conv), gated.device_ptr.not_nil!, rp, n, w,
+               p.kernel, p.dilation, n_hist)
+        raise "PLE: device kernels failed" unless ok
+        # The history for the next pass: the last n_hist conv inputs (n >= n_hist).
+        CUDA.memcpy(hist.device_ptr.not_nil!.as(Pointer(Void)), (kp + (n - n_hist).to_i64 * w).as(Pointer(Void)),
+          n_hist.to_u64 * w * 4, CUDA::MemcpyKind::DeviceToDevice)
+        r0 += n
+      end
+      CUDA.memcpy(p.hist.to_unsafe.as(Pointer(Void)), hist.device_ptr.not_nil!.as(Pointer(Void)), n_hist.to_u64 * w * 4,
+        CUDA::MemcpyKind::DeviceToHost)
+      res.mark_device_dirty!
+      true
+    end
+
     private def ple_forward(p : PLE, res : Array(Float32), t : Int32, start : Int32)
       w = @hc * @d
       hd = p.head_dim
@@ -1003,7 +1159,7 @@ module SHAInet
           e.data.to_unsafe.copy_from(emb.data.to_unsafe + off.to_i64 * @stack.d, m.to_i64 * @stack.d)
           part = SimpleMatrix.new(m, w)
           part.data.to_unsafe.copy_from(h.data.to_unsafe + off.to_i64 * w, m.to_i64 * w)
-          @stack.mtp_forward(e, part)
+          @stack.mtp_advance(e, part)
           off += m
         end
       end

@@ -65,21 +65,35 @@ module SHAInet
       row = logits.data.to_unsafe + t * logits.cols
       maxl = -Float64::INFINITY
       ne.times { |e| v = row[e].to_f64; maxl = v if v > maxl }
-      sum = 0.0
-      ne.times { |e| sum += Math.exp(row[e].to_f64 - maxl) }
-
-      # Softmax is monotonic, so the top k by probability are the top k logits: select them with k
-      # passes over the row instead of sorting all experts (a sort per token per layer was 18 us, over a
-      # second of a 1500-token prefill on a 40-layer model). Ties go to the lower index.
-      taken = StaticArray(Bool, 1024).new(false)
-      raise ArgumentError.new("top_k_gating supports up to 1024 experts") if ne > 1024
-      sel = Array(Tuple(Int32, Float64)).new(@top_k)
-      @top_k.times do
-        best = -1
-        ne.times { |e| best = e if !taken[e] && (best < 0 || row[e] > row[best]) }
-        taken[best] = true
-        sel << {best, Math.exp(row[best].to_f64 - maxl) / sum}
+      # Renormalized weights do not need the softmax denominator, which cancels: skipping its
+      # num_experts exps per token was half a second of a 3200-token prefill on a 256-expert model.
+      sum = 1.0
+      unless norm_topk_prob?
+        sum = 0.0
+        ne.times { |e| sum += Math.exp(row[e].to_f64 - maxl) }
       end
+
+      # Softmax is monotonic, so the top k by probability are the top k logits: one pass keeps the best
+      # k in descending order instead of sorting all experts (a sort per token per layer was 18 us, over
+      # a second of a 1500-token prefill on a 40-layer model). Strict comparisons keep the lower index
+      # ahead of an equal value.
+      k = Math.min(@top_k, ne)
+      raise ArgumentError.new("top_k_gating supports up to 64 selected experts") if k > 64
+      top = StaticArray(Int32, 64).new(0)
+      n = 0
+      ne.times do |e|
+        v = row[e]
+        next if n == k && !(v > row[top[n - 1]])
+        j = n == k ? k - 1 : n
+        while j > 0 && v > row[top[j - 1]]
+          top[j] = top[j - 1]
+          j -= 1
+        end
+        top[j] = e
+        n += 1 if n < k
+      end
+      sel = Array(Tuple(Int32, Float64)).new(k)
+      k.times { |i| sel << {top[i], Math.exp(row[top[i]].to_f64 - maxl) / sum} }
       if norm_topk_prob?
         wsum = sel.sum { |pair| pair[1] }
         wsum = 1.0 if wsum == 0.0
@@ -573,6 +587,30 @@ module SHAInet
       dst = row_workspace(@@prefill_dst, rows)
       dst.zero!
 
+      if rows > GGUFMatrix::MULTIROW_MAX_ROWS && GGUFMoEGrouped.enabled? && grouped_capable?
+        # One run per expert: the grouped GEMM tiles the rows itself.
+        plan = [] of Tuple(Int32, Int32, Int32)
+        all_idx = [] of Int32
+        all_w = [] of Float32
+        buckets.each_with_index do |toks, e|
+          next if toks.empty?
+          plan << {e, all_idx.size, toks.size}
+          toks.each do |(t, w)|
+            all_idx << t
+            all_w << w.to_f32
+          end
+        end
+        return dst if plan.empty?
+        idx_dev = index_scratch(all_idx.size)
+        w_dev = weight_scratch(all_w.size)
+        Profile.measure("ffn.plan_upload") do
+          idx_dev.upload(all_idx, all_idx.size)
+          w_dev.upload(all_w, all_w.size)
+        end
+        return dst if GGUFMoEGrouped.forward(@experts, x, plan, idx_dev.ptr, w_dev.ptr, dst)
+        raise "grouped MoE: workspace allocation failed"
+      end
+
       # Tile so the workspaces are a fixed shape, and so one expert with a huge share
       # of the tokens does not size every buffer.
       tile_rows = self.class.tile_rows
@@ -654,6 +692,14 @@ module SHAInet
     end
 
     @router_out : CudaMatrix? = nil
+    @grouped : Bool? = nil
+
+    # Whether prefill can run the experts as grouped int8 GEMMs (GGUFMoEGrouped). Decided once.
+    private def grouped_capable? : Bool
+      v = @grouped
+      return v unless v.nil?
+      @grouped = GGUFMoEGrouped.capable?(@experts)
+    end
 
     # Shared, shape-keyed workspaces. The number of distinct shapes MUST be bounded:
     # keying by an exact per-call size is what leaked. Expert routing hands out slice
