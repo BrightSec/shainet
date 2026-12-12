@@ -50,12 +50,12 @@ module SHAInet
     end
 
     # Constructor for compatibility with Layer API
-    def initialize(@size : Int32, @activation_function : ActivationFunction = SHAInet.sigmoid)
+    def initialize(@size : Int32, @activation_function : ActivationFunction = SHAInet.sigmoid, *, rng : Random? = nil)
       @l_size = @size
       # Use CudaMatrix when CUDA is fully available, otherwise SimpleMatrix
       mat_klass = CUDA.fully_available? ? CudaMatrix : SimpleMatrix
-      @weights = mat_klass.new(1, @size).random_fill!
-      @biases = mat_klass.new(1, @size).random_fill!
+      @weights = mat_klass.new(1, @size).random_fill!(rng: rng)
+      @biases = mat_klass.new(1, @size).random_fill!(rng: rng)
       @g_w = SimpleMatrix.zeros(0, 0) # materialized by the first backward pass
       @g_b = SimpleMatrix.zeros(0, 0)
       @input = nil
@@ -225,33 +225,58 @@ module SHAInet
       end
     end
 
-    # CPU path - all SimpleMatrix operations
+    # CPU path - all SimpleMatrix operations.
+    #
+    # The returned matrix is this layer's activation buffer, reused (overwritten)
+    # by the next call while the shape holds. Network#run hands callers a copy.
     def forward(input : SimpleMatrix) : SimpleMatrix
       @input = input
-
-      # Weights and biases should already be SimpleMatrix in CPU path
       w = @weights.as(SimpleMatrix)
       b = @biases.as(SimpleMatrix)
 
+      act = cpu_buf(@activations, input.rows, w.cols)
+      sp = cpu_buf(@sigma_primes, input.rows, w.cols)
+      @activations = act
+      @sigma_primes = sp
+
       # Linear transformation: input * weights + bias
-      linear_result = input * w
-      linear_result.add_bias!(b)
+      input.matmul_into!(w, act)
+      act.add_bias!(b)
 
-      # Apply activation function and store derivatives for backprop
-      @activations = linear_result.clone
-      @sigma_primes = SimpleMatrix.new(linear_result.rows, linear_result.cols)
-
-      # CPU activation computation
-      linear_result.rows.times do |i|
-        linear_result.cols.times do |j|
-          val = linear_result[i, j]
-          activation_val, derivative_val = @activation_function.call(val)
-          @activations.not_nil![i, j] = activation_val
-          @sigma_primes.not_nil![i, j] = derivative_val
+      # Activation and its derivative. ReLU and identity are inlined with the same
+      # results the Procs give (`value < 0` test, derivative 0 or 1).
+      n = act.rows * act.cols
+      ap = act.data.to_unsafe
+      spp = sp.data.to_unsafe
+      f = @activation_function
+      if f == SHAInet.relu
+        n.times do |k|
+          if ap[k] < 0
+            ap[k] = 0_f32
+            spp[k] = 0_f32
+          else
+            spp[k] = 1_f32
+          end
+        end
+      elsif f == SHAInet.identity || f == SHAInet.none
+        n.times { |k| spp[k] = 1_f32 }
+      else
+        n.times do |k|
+          activation_val, derivative_val = f.call(ap[k].to_f64)
+          ap[k] = activation_val.to_f32
+          spp[k] = derivative_val.to_f32
         end
       end
+      act
+    end
 
-      @activations.as(SimpleMatrix)
+    # A host buffer of the given shape: `m` itself when it already fits, else a new one.
+    private def cpu_buf(m, rows : Int32, cols : Int32) : SimpleMatrix
+      if m.is_a?(SimpleMatrix) && m.rows == rows && m.cols == cols && m.data.size == rows * cols
+        m
+      else
+        SimpleMatrix.new(rows, cols)
+      end
     end
 
     # GPU path backward - all CudaMatrix operations
@@ -314,36 +339,59 @@ module SHAInet
       CudaMatrix.return_workspace(local_grad) if local_grad
     end
 
-    # CPU path backward - all SimpleMatrix operations
+    @local_grad_ws : SimpleMatrix?
+    @grad_in_ws : SimpleMatrix?
+    @wt_ws : SimpleMatrix?
+
+    # CPU path backward - all SimpleMatrix operations. Reuses its buffers once they
+    # exist and makes no transposed copy of W for one-row batches. The returned
+    # gradient is a buffer overwritten by the next call.
     def backward(grad : SimpleMatrix) : SimpleMatrix
       return grad if @input.nil? || @sigma_primes.nil?
 
       materialize_gradients!
       input = @input.as(SimpleMatrix)
       sigma_primes = @sigma_primes.as(SimpleMatrix)
+      w = @weights.as(SimpleMatrix)
+      raise ArgumentError.new("size mismatch") unless sigma_primes.rows == grad.rows && sigma_primes.cols == grad.cols
 
       # Apply activation derivative: grad ⊙ σ'
-      local_grad = grad.clone
+      lg = cpu_buf(@local_grad_ws, grad.rows, grad.cols)
+      @local_grad_ws = lg
+      n = grad.rows * grad.cols
+      raise ArgumentError.new("size mismatch") unless grad.data.size >= n
+      gp = grad.data.to_unsafe
+      spp = sigma_primes.data.to_unsafe
+      lp = lg.data.to_unsafe
+      n.times { |k| lp[k] = (gp[k].to_f64 * spp[k].to_f64).to_f32 }
 
-      # CPU gradient computation
-      local_grad.rows.times do |i|
-        local_grad.cols.times do |j|
-          local_grad[i, j] = grad[i, j] * sigma_primes[i, j]
-        end
-      end
-
-      # Accumulate weight gradients: ∂L/∂W += input^T * local_grad
-      @g_w = @g_w.as(SimpleMatrix) + input.transpose * local_grad
+      # Accumulate weight gradients in place: ∂L/∂W += input^T * local_grad
+      @g_w.as(SimpleMatrix).add_at_b!(input, lg)
 
       # Accumulate bias gradients: ∂L/∂b += sum(local_grad, axis=0)
-      local_grad.rows.times do |i|
-        local_grad.cols.times do |j|
-          @g_b[0, j] += local_grad[i, j]
-        end
+      g_b = @g_b.as(SimpleMatrix)
+      raise ArgumentError.new("size mismatch") unless g_b.data.size >= lg.cols
+      gb = g_b.data.to_unsafe
+      lg.rows.times do |i|
+        row = lp + i * lg.cols
+        lg.cols.times { |j| gb[j] = (gb[j].to_f64 + row[j].to_f64).to_f32 }
       end
 
-      # Return gradient for previous layer: local_grad * W^T
-      local_grad * @weights.as(SimpleMatrix).transpose
+      # Gradient for the previous layer: local_grad * W^T. A multi-row batch goes
+      # through a reused W^T buffer so the row-major kernel vectorises; one row uses
+      # the dot-product form, where the transpose would cost more than it saves.
+      # Both sum in the same order as before.
+      gi = cpu_buf(@grad_in_ws, lg.rows, w.rows)
+      @grad_in_ws = gi
+      if lg.rows >= 4
+        wt = cpu_buf(@wt_ws, w.cols, w.rows)
+        @wt_ws = wt
+        w.transpose_into!(wt)
+        lg.matmul_into!(wt, gi)
+      else
+        lg.mul_bt_into!(w, gi)
+      end
+      gi
     end
 
     # Update weights using accumulated gradients - supports multiple optimizers
@@ -378,19 +426,21 @@ module SHAInet
         @sgd_b ||= mat_klass.zeros(@biases.rows, @biases.cols)
         velocity_w = @sgd_w.not_nil!
         velocity_b = @sgd_b.not_nil!
-        [{velocity_w, @g_w}, {velocity_b, @g_b}].each do |velocity, gradient|
-          velocity.rows.times do |r|
-            velocity.cols.times do |c|
-              velocity[r, c] = momentum * velocity[r, c] + gradient[r, c]
+        if @weights.is_a?(CudaMatrix)
+          [{velocity_w, @g_w}, {velocity_b, @g_b}].each do |velocity, gradient|
+            velocity.rows.times do |r|
+              velocity.cols.times do |c|
+                velocity[r, c] = momentum * velocity[r, c] + gradient[r, c]
+              end
             end
           end
-        end
-        if @weights.is_a?(CudaMatrix)
           @weights.as(CudaMatrix).weight_update!(velocity_w.as(CudaMatrix), learning_rate)
           @biases.as(CudaMatrix).weight_update!(velocity_b.as(CudaMatrix), learning_rate)
         else
-          @weights = @weights.as(SimpleMatrix) - velocity_w.as(SimpleMatrix) * learning_rate
-          @biases = @biases.as(SimpleMatrix) - velocity_b.as(SimpleMatrix) * learning_rate
+          momentum_step!(velocity_w.as(SimpleMatrix), @g_w.as(SimpleMatrix), momentum)
+          momentum_step!(velocity_b.as(SimpleMatrix), @g_b.as(SimpleMatrix), momentum)
+          cpu_step!(@weights.as(SimpleMatrix), velocity_w.as(SimpleMatrix), learning_rate)
+          cpu_step!(@biases.as(SimpleMatrix), velocity_b.as(SimpleMatrix), learning_rate)
         end
         return
       end
@@ -399,10 +449,29 @@ module SHAInet
         @weights.as(CudaMatrix).weight_update!(@g_w.as(CudaMatrix), learning_rate)
         @biases.as(CudaMatrix).weight_update!(@g_b.as(CudaMatrix), learning_rate)
       else
-        # CPU path: W := W - lr * ∂L/∂W
-        @weights = @weights.as(SimpleMatrix) - @g_w.as(SimpleMatrix) * learning_rate
-        @biases = @biases.as(SimpleMatrix) - @g_b.as(SimpleMatrix) * learning_rate
+        # CPU path: W := W - lr * ∂L/∂W, in place
+        cpu_step!(@weights.as(SimpleMatrix), @g_w.as(SimpleMatrix), learning_rate)
+        cpu_step!(@biases.as(SimpleMatrix), @g_b.as(SimpleMatrix), learning_rate)
       end
+    end
+
+    # v := momentum * v + g, in place (same Float64 math and rounding as before).
+    private def momentum_step!(v : SimpleMatrix, g : SimpleMatrix, momentum : Float64)
+      cnt = v.rows * v.cols
+      raise ArgumentError.new("size mismatch") unless v.data.size >= cnt && g.data.size >= cnt
+      vp = v.data.to_unsafe
+      gp = g.data.to_unsafe
+      cnt.times { |k| vp[k] = (momentum * vp[k].to_f64 + gp[k].to_f64).to_f32 }
+    end
+
+    # p := p - lr * g, in place, rounded like the old `p - g * lr`
+    # (the product goes to Float32 first, then the difference).
+    private def cpu_step!(p : SimpleMatrix, g : SimpleMatrix, lr : Float64)
+      cnt = p.rows * p.cols
+      raise ArgumentError.new("size mismatch") unless p.data.size >= cnt && g.data.size >= cnt
+      pp = p.data.to_unsafe
+      gp = g.data.to_unsafe
+      cnt.times { |k| pp[k] = (pp[k].to_f64 - (gp[k].to_f64 * lr).to_f32.to_f64).to_f32 }
     end
 
     # Adam optimizer weight update
@@ -539,71 +608,47 @@ module SHAInet
       v_b.sync_to_device!("adam_update")
     end
 
-    # CPU path Adam update
+    # CPU path Adam update: raw pointers, constants hoisted, same expressions
+    # (and so the same rounding) as the per-element version.
     private def update_weights_adam_cpu(alpha : Float64, beta1 : Float64, beta2 : Float64,
                                         epsilon : Float64, bias_correction1 : Float64,
                                         bias_correction2 : Float64, weight_decay : Float64, use_adamw : Bool)
-      m_w = @m_w.as(SimpleMatrix)
-      m_b = @m_b.as(SimpleMatrix)
-      v_w = @v_w.as(SimpleMatrix)
-      v_b = @v_b.as(SimpleMatrix)
-      g_w = @g_w.as(SimpleMatrix)
-      g_b = @g_b.as(SimpleMatrix)
-      weights = @weights.as(SimpleMatrix)
-      biases = @biases.as(SimpleMatrix)
+      adam_cpu_step!(@weights.as(SimpleMatrix), @g_w.as(SimpleMatrix), @m_w.as(SimpleMatrix), @v_w.as(SimpleMatrix),
+        alpha, beta1, beta2, epsilon, bias_correction1, bias_correction2, weight_decay, use_adamw)
+      adam_cpu_step!(@biases.as(SimpleMatrix), @g_b.as(SimpleMatrix), @m_b.as(SimpleMatrix), @v_b.as(SimpleMatrix),
+        alpha, beta1, beta2, epsilon, bias_correction1, bias_correction2, weight_decay, use_adamw)
+    end
 
-      # Update weights using Adam
-      weights.rows.times do |i|
-        weights.cols.times do |j|
-          grad = g_w[i, j]
-
-          # Update biased first moment estimate
-          m = beta1 * m_w[i, j] + (1.0 - beta1) * grad
-          m_w[i, j] = m
-
-          # Update biased second raw moment estimate
-          v = beta2 * v_w[i, j] + (1.0 - beta2) * grad * grad
-          v_w[i, j] = v
-
-          # Compute bias-corrected first moment estimate
-          m_hat = m / bias_correction1
-
-          # Compute bias-corrected second raw moment estimate
-          v_hat = v / bias_correction2
-
-          # Update weight
-          w = weights[i, j]
-          if use_adamw
-            w = w - alpha * (m_hat / (Math.sqrt(v_hat) + epsilon) + weight_decay * w)
-          else
-            w = w - alpha * m_hat / (Math.sqrt(v_hat) + epsilon)
-          end
-          weights[i, j] = w
-        end
+    private def adam_cpu_step!(p : SimpleMatrix, g : SimpleMatrix, m_s : SimpleMatrix, v_s : SimpleMatrix,
+                               alpha : Float64, beta1 : Float64, beta2 : Float64, epsilon : Float64,
+                               bias_correction1 : Float64, bias_correction2 : Float64,
+                               weight_decay : Float64, use_adamw : Bool)
+      cnt = p.rows * p.cols
+      unless g.data.size >= cnt && m_s.data.size >= cnt && v_s.data.size >= cnt && p.data.size >= cnt
+        raise ArgumentError.new("size mismatch")
       end
-
-      # Update biases using Adam
-      biases.rows.times do |i|
-        biases.cols.times do |j|
-          grad = g_b[i, j]
-
-          m = beta1 * m_b[i, j] + (1.0 - beta1) * grad
-          m_b[i, j] = m
-
-          v = beta2 * v_b[i, j] + (1.0 - beta2) * grad * grad
-          v_b[i, j] = v
-
-          m_hat = m / bias_correction1
-          v_hat = v / bias_correction2
-
-          b = biases[i, j]
-          if use_adamw
-            b = b - alpha * (m_hat / (Math.sqrt(v_hat) + epsilon) + weight_decay * b)
-          else
-            b = b - alpha * m_hat / (Math.sqrt(v_hat) + epsilon)
-          end
-          biases[i, j] = b
-        end
+      pp = p.data.to_unsafe
+      gp = g.data.to_unsafe
+      mp = m_s.data.to_unsafe
+      vp = v_s.data.to_unsafe
+      one_minus_b1 = 1.0 - beta1
+      one_minus_b2 = 1.0 - beta2
+      cnt.times do |k|
+        grad = gp[k].to_f64
+        # Biased first and second moment estimates (stored as Float32, used as Float64)
+        m = beta1 * mp[k].to_f64 + one_minus_b1 * grad
+        v = beta2 * vp[k].to_f64 + one_minus_b2 * grad * grad
+        mp[k] = m.to_f32
+        vp[k] = v.to_f32
+        m_hat = m / bias_correction1
+        v_hat = v / bias_correction2
+        w = pp[k].to_f64
+        w = if use_adamw
+              w - alpha * (m_hat / (Math.sqrt(v_hat) + epsilon) + weight_decay * w)
+            else
+              w - alpha * m_hat / (Math.sqrt(v_hat) + epsilon)
+            end
+        pp[k] = w.to_f32
       end
     end
 
@@ -624,9 +669,14 @@ module SHAInet
         CUDA.zero_matrix(g_b_cuda.device_ptr.not_nil!, b_size)
         g_b_cuda.mark_device_dirty!
       else
-        # CPU fallback - create new zero matrices
-        @g_w = SimpleMatrix.zeros(@g_w.rows, @g_w.cols)
-        @g_b = SimpleMatrix.zeros(@g_b.rows, @g_b.cols)
+        # CPU: zero in place
+        if (gw = @g_w).is_a?(SimpleMatrix) && (gb = @g_b).is_a?(SimpleMatrix)
+          gw.data.fill(0_f32)
+          gb.data.fill(0_f32)
+        else
+          @g_w = SimpleMatrix.zeros(@g_w.rows, @g_w.cols)
+          @g_b = SimpleMatrix.zeros(@g_b.rows, @g_b.cols)
+        end
       end
     end
 

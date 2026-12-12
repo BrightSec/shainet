@@ -552,7 +552,8 @@ module SHAInet
         end
         out_layer = @output_layers.last
         matrix = out_layer.forward(matrix)
-        matrix.as(SimpleMatrix)
+        # Layers reuse their activation buffers, so hand the caller a copy.
+        matrix.as(SimpleMatrix).clone
       end
     rescue ex : Exception
       raise NeuralNetRunError.new("Error running on layers: #{ex} #{ex.inspect_with_backtrace}")
@@ -1085,7 +1086,7 @@ module SHAInet
             sample_count += batch.size
           end
         else
-          shuffled_data = raw_data.shuffle
+          shuffled_data = raw_data.shuffle(@rng)
           # Process data in mini-batches
           shuffled_data.each_slice(batch_size) do |batch|
             batch_error = process_batch(batch, cost_proc, training_type)

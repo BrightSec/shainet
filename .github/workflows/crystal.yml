@@ -20,6 +20,9 @@ jobs:
     container: crystallang/crystal:${{ matrix.crystal }}
 
     steps:
+      - name: Crystal version
+        run: crystal --version
+
       - name: Download source
         uses: actions/checkout@v6
 

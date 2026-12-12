@@ -84,16 +84,16 @@ module SHAInet
     getter w_q, w_k, w_v, w_o
     property g_w_q, g_w_k, g_w_v, g_w_o
 
-    def initialize(@d_model : Int32, @num_heads : Int32)
+    def initialize(@d_model : Int32, @num_heads : Int32, *, rng : Random? = nil)
       @head_dim = (@d_model // @num_heads)
       # Use CudaMatrix when CUDA is available for better performance
       mat_klass = CUDA.fully_available? ? CudaMatrix : SimpleMatrix
 
       # Use consistent matrix type throughout - no more TensorMatrix mixing
-      @w_q = mat_klass.new(@d_model, @d_model).random_fill!
-      @w_k = mat_klass.new(@d_model, @d_model).random_fill!
-      @w_v = mat_klass.new(@d_model, @d_model).random_fill!
-      @w_o = mat_klass.new(@d_model, @d_model).random_fill!
+      @w_q = mat_klass.new(@d_model, @d_model).random_fill!(rng: rng)
+      @w_k = mat_klass.new(@d_model, @d_model).random_fill!(rng: rng)
+      @w_v = mat_klass.new(@d_model, @d_model).random_fill!(rng: rng)
+      @w_o = mat_klass.new(@d_model, @d_model).random_fill!(rng: rng)
 
       # Initialize gradients with same type as weights
       @g_w_q = mat_klass.zeros(@d_model, @d_model)

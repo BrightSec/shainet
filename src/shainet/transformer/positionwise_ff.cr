@@ -38,13 +38,13 @@ module SHAInet
     property g_b1 : SimpleMatrix | CudaMatrix
     property g_b2 : SimpleMatrix | CudaMatrix
 
-    def initialize(d_model : Int32, hidden_dim : Int32)
+    def initialize(d_model : Int32, hidden_dim : Int32, *, rng : Random? = nil)
       # Use CudaMatrix when CUDA is available for better performance
       mat_klass = CUDA.fully_available? ? CudaMatrix : SimpleMatrix
-      @w1 = mat_klass.new(d_model, hidden_dim).random_fill!
-      @b1 = mat_klass.new(1, hidden_dim).random_fill!
-      @w2 = mat_klass.new(hidden_dim, d_model).random_fill!
-      @b2 = mat_klass.new(1, d_model).random_fill!
+      @w1 = mat_klass.new(d_model, hidden_dim).random_fill!(rng: rng)
+      @b1 = mat_klass.new(1, hidden_dim).random_fill!(rng: rng)
+      @w2 = mat_klass.new(hidden_dim, d_model).random_fill!(rng: rng)
+      @b2 = mat_klass.new(1, d_model).random_fill!(rng: rng)
       @g_w1 = mat_klass.zeros(d_model, hidden_dim)
       @g_w2 = mat_klass.zeros(hidden_dim, d_model)
       @g_b1 = mat_klass.zeros(1, hidden_dim)

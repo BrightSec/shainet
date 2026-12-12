@@ -157,8 +157,15 @@ module SHAInet
     @training_projection : Bool = false
     @training_categorical : Bool = false
 
+    # Generator for weight init (dense, embedding and transformer layers added
+    # after it is set) and for the training shuffle. nil, the default, keeps the
+    # thread's default generator, as before. Pass e.g. `Random.new(seed)` for
+    # reproducible runs. Not covered: dropout masks, StreamingData and
+    # Data#split shuffles, and Llama/GatedDeltaNet/Qwen4 init.
+    property rng : Random? = nil
+
     # First creates an empty shell of the entire network
-    def initialize
+    def initialize(@rng : Random? = nil)
       @input_layers = Array(MatrixLayer).new
       @output_layers = Array(MatrixLayer).new
       @hidden_layers = Array(MatrixLayer).new
@@ -210,9 +217,9 @@ module SHAInet
       layer = case l_type.to_s
               when "embedding"
                 raise NeuralNetRunError.new("vocab_size required for embedding layer") if vocab_size <= 0
-                EmbeddingLayer.new(vocab_size, l_size, activation_function)
+                EmbeddingLayer.new(vocab_size, l_size, activation_function, rng: @rng)
               when "transformer"
-                TransformerLayer.new(l_size, num_heads, ff_hidden, drop_percent)
+                TransformerLayer.new(l_size, num_heads, ff_hidden, drop_percent, rng: @rng)
               when "llama"
                 LlamaBlock.new(l_size, num_heads, ff_hidden, eps, 10000.0, num_kv_heads, head_dim,
                   moe_experts, moe_top_k, moe_norm_topk, moe_ff_hidden, moe_offload, allocate: allocate)
@@ -229,7 +236,7 @@ module SHAInet
                 GatedDeltaNetBlock.new(l_size, ff_hidden, num_heads, num_kv_heads, hd, hd,
                   linear_conv_kernel, eps, allocate: allocate)
               else
-                MatrixLayer.new(l_size, activation_function)
+                MatrixLayer.new(l_size, activation_function, rng: @rng)
               end
 
       # Add layer to appropriate collections
@@ -517,19 +524,19 @@ module SHAInet
         if src_layer.is_a?(TransformerLayer)
           # For transformer output, weights need to be (d_model, vocab_size) for correct matrix multiplication
           # (batch_size x d_model) * (d_model x vocab_size) = (batch_size x vocab_size)
-          dest_layer.weights = mat_klass.new(src_layer.size, dest_layer.size).random_fill!
-          dest_layer.biases = mat_klass.new(1, dest_layer.size).random_fill!
+          dest_layer.weights = mat_klass.new(src_layer.size, dest_layer.size).random_fill!(rng: @rng)
+          dest_layer.biases = mat_klass.new(1, dest_layer.size).random_fill!(rng: @rng)
           # Gradients are NOT allocated here. They are materialized off the weights
           # by the first backward pass, so inference never pays for them: on the 30B
           # this projection is 2048x151936, whose g_w alone is 1.245 GB of host RAM.
         elsif dest_layer.is_a?(MatrixLayer)
           # For MatrixLayer, reinitialize with correct dimensions
-          dest_layer.weights = mat_klass.new(src_layer.size, dest_layer.size).random_fill!
-          dest_layer.biases = mat_klass.new(1, dest_layer.size).random_fill!
+          dest_layer.weights = mat_klass.new(src_layer.size, dest_layer.size).random_fill!(rng: @rng)
+          dest_layer.biases = mat_klass.new(1, dest_layer.size).random_fill!(rng: @rng)
         else
           # Initialize weights randomly for all layer types
-          dest_layer.weights = mat_klass.new(dest_layer.size, src_layer.size).random_fill!
-          dest_layer.biases = mat_klass.new(dest_layer.size, 1).random_fill!
+          dest_layer.weights = mat_klass.new(dest_layer.size, src_layer.size).random_fill!(rng: @rng)
+          dest_layer.biases = mat_klass.new(dest_layer.size, 1).random_fill!(rng: @rng)
         end
       end
     rescue ex : Exception
@@ -565,7 +572,7 @@ module SHAInet
       # Matrix-based layers handle weight initialization during layer creation
       [@input_layers, @hidden_layers, @output_layers].flatten.each do |layer|
         if layer.weights.is_a?(SimpleMatrix)
-          layer.weights.random_fill!
+          layer.weights.random_fill!(rng: @rng)
         end
       end
     end
@@ -574,7 +581,7 @@ module SHAInet
       # Matrix-based layers handle bias initialization during layer creation
       [@input_layers, @hidden_layers, @output_layers].flatten.each do |layer|
         if layer.biases.is_a?(SimpleMatrix)
-          layer.biases.random_fill!
+          layer.biases.random_fill!(rng: @rng)
         end
       end
     end

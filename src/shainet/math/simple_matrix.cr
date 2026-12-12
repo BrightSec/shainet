@@ -60,17 +60,95 @@ module SHAInet
 
     def *(other : SimpleMatrix)
       raise ArgumentError.new("size mismatch") unless @cols == other.rows
-      result = SimpleMatrix.new(@rows, other.cols)
+      matmul_into!(other, SimpleMatrix.new(@rows, other.cols))
+    end
+
+    # dest = self * other, row-major (i-k-j) over raw pointers with a Float64 row
+    # accumulator. Each output still sums k in ascending order in Float64 and is
+    # rounded to Float32 once, exactly like the old i-j-k loop, so the bits match;
+    # only the loop order changes, which makes the inner loop contiguous.
+    # The one difference: when a result is NaN, its sign bit may differ (the
+    # vectorised adds may keep the other operand's NaN). `dest` must not be `other`.
+    def matmul_into!(other : SimpleMatrix, dest : SimpleMatrix) : SimpleMatrix
+      raise ArgumentError.new("size mismatch") unless @cols == other.rows && dest.rows == @rows && dest.cols == other.cols
+      check_storage!
+      other.check_storage!
+      dest.check_storage!
+      n = other.cols
+      kk = @cols
+      a = @data.to_unsafe
+      b = other.data.to_unsafe
+      c = dest.data.to_unsafe
+      acc = Slice(Float64).new(n, 0.0)
+      accp = acc.to_unsafe
       @rows.times do |i|
-        other.cols.times do |j|
+        n.times { |j| accp[j] = 0.0 }
+        arow = a + i * kk
+        kk.times do |k|
+          aik = arow[k].to_f64
+          brow = b + k * n
+          n.times { |j| accp[j] += aik * brow[j].to_f64 }
+        end
+        crow = c + i * n
+        n.times { |j| crow[j] = accp[j].to_f32 }
+      end
+      dest
+    end
+
+    # self += a^T * b without materialising a^T (a: r x m, b: r x n, self: m x n).
+    # Same rounding as the old `self + a.transpose * b`: the product sum is rounded
+    # to Float32, then added in Float64 and rounded again.
+    def add_at_b!(a : SimpleMatrix, b : SimpleMatrix) : SimpleMatrix
+      raise ArgumentError.new("size mismatch") unless a.rows == b.rows && @rows == a.cols && @cols == b.cols
+      check_storage!
+      a.check_storage!
+      b.check_storage!
+      m = a.cols
+      n = b.cols
+      ap = a.data.to_unsafe
+      bp = b.data.to_unsafe
+      c = @data.to_unsafe
+      acc = Slice(Float64).new(n, 0.0)
+      accp = acc.to_unsafe
+      m.times do |i|
+        n.times { |j| accp[j] = 0.0 }
+        a.rows.times do |r|
+          ari = ap[r * m + i].to_f64
+          brow = bp + r * n
+          n.times { |j| accp[j] += ari * brow[j].to_f64 }
+        end
+        crow = c + i * n
+        n.times { |j| crow[j] = (crow[j].to_f64 + accp[j].to_f32.to_f64).to_f32 }
+      end
+      self
+    end
+
+    # dest = self * w^T without materialising w^T (self: r x n, w: m x n, dest: r x m).
+    # Sums in the same order as `self * w.transpose`.
+    def mul_bt_into!(w : SimpleMatrix, dest : SimpleMatrix) : SimpleMatrix
+      raise ArgumentError.new("size mismatch") unless @cols == w.cols && dest.rows == @rows && dest.cols == w.rows
+      check_storage!
+      w.check_storage!
+      dest.check_storage!
+      n = @cols
+      a = @data.to_unsafe
+      wp = w.data.to_unsafe
+      c = dest.data.to_unsafe
+      @rows.times do |r|
+        arow = a + r * n
+        w.rows.times do |i|
+          wrow = wp + i * n
           sum = 0.0
-          @cols.times do |k|
-            sum += self[i, k] * other[k, j]
-          end
-          result[i, j] = sum
+          n.times { |j| sum += arow[j].to_f64 * wrow[j].to_f64 }
+          c[r * w.rows + i] = sum.to_f32
         end
       end
-      result
+      dest
+    end
+
+    # The raw-pointer kernels trust rows * cols; `rows` and `cols` are settable, so check.
+    protected def check_storage!
+      raise ArgumentError.new("matrix storage smaller than rows * cols") if @data.size < @rows * @cols
     end
 
     def *(scalar : Number)
@@ -97,13 +175,14 @@ module SHAInet
     # This avoids allocating a new matrix on each call.
     def transpose_into!(dest : SimpleMatrix)
       raise ArgumentError.new("size mismatch") unless dest.rows == @cols && dest.cols == @rows
-
+      check_storage!
+      dest.check_storage!
+      src = @data.to_unsafe
+      d = dest.data.to_unsafe
       @rows.times do |i|
-        @cols.times do |j|
-          dest[j, i] = self[i, j]
-        end
+        row = src + i * @cols
+        @cols.times { |j| d[j * @rows + i] = row[j] }
       end
-
       dest
     end
 
@@ -128,11 +207,13 @@ module SHAInet
       m
     end
 
-    # Fill the matrix with random values in the given range
-    def random_fill!(min : Float64 = -0.1, max : Float64 = 0.1)
+    # Fill the matrix with random values in the given range. `rng` nil draws from
+    # the thread's default generator, as `rand` does.
+    def random_fill!(min : Float64 = -0.1, max : Float64 = 0.1, rng : Random? = nil)
+      r = rng || Random.thread_default
       @rows.times do |i|
         @cols.times do |j|
-          self[i, j] = rand(min..max)
+          self[i, j] = r.rand(min..max)
         end
       end
       self
@@ -178,12 +259,9 @@ module SHAInet
     end
 
     def clone
+      check_storage!
       dup = SimpleMatrix.new(@rows, @cols)
-      @rows.times do |i|
-        @cols.times do |j|
-          dup[i, j] = self[i, j]
-        end
-      end
+      dup.data.to_unsafe.copy_from(@data.to_unsafe, @rows * @cols)
       dup
     end
 
@@ -201,10 +279,13 @@ module SHAInet
     # Add a bias row vector to each row of the matrix in-place.
     def add_bias!(bias : SimpleMatrix)
       raise ArgumentError.new("bias size mismatch") unless bias.rows == 1 && bias.cols == @cols
+      check_storage!
+      bias.check_storage!
+      d = @data.to_unsafe
+      bp = bias.data.to_unsafe
       @rows.times do |i|
-        @cols.times do |j|
-          self[i, j] += bias[0, j]
-        end
+        row = d + i * @cols
+        @cols.times { |j| row[j] = (row[j].to_f64 + bp[j].to_f64).to_f32 }
       end
       self
     end
