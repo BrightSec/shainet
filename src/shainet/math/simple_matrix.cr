@@ -67,6 +67,8 @@ module SHAInet
     # accumulator. Each output still sums k in ascending order in Float64 and is
     # rounded to Float32 once, exactly like the old i-j-k loop, so the bits match;
     # only the loop order changes, which makes the inner loop contiguous.
+    # The one difference: when a result is NaN, its sign bit may differ (the
+    # vectorised adds may keep the other operand's NaN). `dest` must not be `other`.
     def matmul_into!(other : SimpleMatrix, dest : SimpleMatrix) : SimpleMatrix
       raise ArgumentError.new("size mismatch") unless @cols == other.rows && dest.rows == @rows && dest.cols == other.cols
       check_storage!

@@ -359,6 +359,7 @@ module SHAInet
       lg = cpu_buf(@local_grad_ws, grad.rows, grad.cols)
       @local_grad_ws = lg
       n = grad.rows * grad.cols
+      raise ArgumentError.new("size mismatch") unless grad.data.size >= n
       gp = grad.data.to_unsafe
       spp = sigma_primes.data.to_unsafe
       lp = lg.data.to_unsafe

@@ -160,7 +160,8 @@ module SHAInet
     # Generator for weight init (dense, embedding and transformer layers added
     # after it is set) and for the training shuffle. nil, the default, keeps the
     # thread's default generator, as before. Pass e.g. `Random.new(seed)` for
-    # reproducible runs.
+    # reproducible runs. Not covered: dropout masks, StreamingData and
+    # Data#split shuffles, and Llama/GatedDeltaNet/Qwen4 init.
     property rng : Random? = nil
 
     # First creates an empty shell of the entire network

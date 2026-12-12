@@ -19,6 +19,23 @@ private def reference_mul(a, b)
   out
 end
 
+private def bits(m : SHAInet::SimpleMatrix)
+  m.data.map(&.unsafe_as(UInt32))
+end
+
+# Bit-for-bit, except a NaN only has to be a NaN: its sign bit may differ.
+private def same_bits_nan_agnostic(got : SHAInet::SimpleMatrix, want : SHAInet::SimpleMatrix)
+  got.data.size.should eq(want.data.size)
+  got.data.each_with_index do |g, i|
+    w = want.data[i]
+    if w.nan?
+      g.nan?.should be_true
+    else
+      g.unsafe_as(UInt32).should eq(w.unsafe_as(UInt32))
+    end
+  end
+end
+
 private def build_net(rng)
   net = SHAInet::Network.new(rng)
   net.add_layer(:input, 6)
@@ -32,16 +49,41 @@ describe "CPU fast paths" do
   it "matmul_into!, add_at_b! and mul_bt_into! match the old matrix expressions bit for bit" do
     a = pattern(7, 5, 1.0)
     b = pattern(5, 9, 2.0)
-    (a * b).data.should eq(reference_mul(a, b).data)
+    bits(a * b).should eq(bits(reference_mul(a, b)))
 
     g = pattern(5, 9, 3.0)
     lg = pattern(7, 9, 4.0)
     expected = g + reference_mul(a.transpose, lg)
-    g.add_at_b!(a, lg).data.should eq(expected.data)
+    bits(g.add_at_b!(a, lg)).should eq(bits(expected))
 
     w = pattern(5, 9, 5.0)
     dest = SHAInet::SimpleMatrix.new(7, 5)
-    lg.mul_bt_into!(w, dest).data.should eq(reference_mul(lg, w.transpose).data)
+    bits(lg.mul_bt_into!(w, dest)).should eq(bits(reference_mul(lg, w.transpose)))
+  end
+
+  it "matches the old expressions on Inf and signed zeros (NaN results only as NaN)" do
+    inf = Float32::INFINITY
+    # Rows give Inf/-Inf/NaN (Inf * 0), signed zeros, and finite and subnormal values.
+    a = SHAInet::SimpleMatrix.new(4, 3)
+    [inf, 1, 0, -0.0, -0.0, -0.0, 1, -inf, 2, 1.5, -2.25, 1e-40].each_with_index { |v, k| a.data[k] = v.to_f32 }
+    b = SHAInet::SimpleMatrix.new(3, 4)
+    [1, 0, -1, 2, 2, 3, 1, -1, 0.5, -0.0, 1, 1].each_with_index { |v, k| b.data[k] = v.to_f32 }
+    want = reference_mul(a, b)
+    same_bits_nan_agnostic(a * b, want)
+    want.data.any?(&.nan?).should be_true
+    want.data.any?(&.infinite?).should be_true
+    want.data.any? { |v| v.finite? && v != 0 }.should be_true
+    want.data.any? { |v| v == 0 }.should be_true
+
+    lg = SHAInet::SimpleMatrix.new(4, 4)
+    [1, -inf, 0, 2, -0.0, 0.5, 1, 0, 3, 1, -1, inf, 0.25, -0.0, 2, 1].each_with_index { |v, k| lg.data[k] = v.to_f32 }
+    g = SHAInet::SimpleMatrix.new(3, 4)
+    [0.5, -0.0, inf, 1, 0, 2, -1, 0.0, 1, 1, 1, -inf].each_with_index { |v, k| g.data[k] = v.to_f32 }
+    expected = g.clone + reference_mul(a.transpose, lg)
+    same_bits_nan_agnostic(g.add_at_b!(a, lg), expected)
+
+    dest = SHAInet::SimpleMatrix.new(4, 3)
+    same_bits_nan_agnostic(lg.mul_bt_into!(b, dest), reference_mul(lg, b.transpose))
   end
 
   it "hands run callers a copy, not the reused layer buffer" do
@@ -49,7 +91,7 @@ describe "CPU fast paths" do
     first = net.run(SHAInet::SimpleMatrix.from_a([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]]), stealth: true)
     kept = first.data.dup
     net.run(SHAInet::SimpleMatrix.from_a([[0.9, -0.2, 0.3, 0.0, 0.5, -0.6]]), stealth: true)
-    first.data.should eq(kept)
+    first.data.map(&.unsafe_as(UInt32)).should eq(kept.map(&.unsafe_as(UInt32)))
   end
 
   it "makes init and the training shuffle reproducible with an rng" do
@@ -60,7 +102,7 @@ describe "CPU fast paths" do
         mini_batch_size: 4, log_each: 1_000_000, error_threshold: -1.0)
     end
     weights = nets.map { |n| n.output_layers.first.weights.as(SHAInet::SimpleMatrix).data }
-    weights[0].should eq(weights[1])
-    weights[0].should_not eq(weights[2])
+    weights[0].map(&.unsafe_as(UInt32)).should eq(weights[1].map(&.unsafe_as(UInt32)))
+    weights[0].map(&.unsafe_as(UInt32)).should_not eq(weights[2].map(&.unsafe_as(UInt32)))
   end
 end
