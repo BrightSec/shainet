@@ -201,10 +201,11 @@ module SHAInet
       m
     end
 
-    def random_fill!(min : Float64 = -0.1, max : Float64 = 0.1)
+    def random_fill!(min : Float64 = -0.1, max : Float64 = 0.1, rng : Random? = nil)
+      r = rng || Random.thread_default
       @rows.times do |i|
         @cols.times do |j|
-          self[i, j] = Random.rand(min..max).to_f32
+          self[i, j] = r.rand(min..max).to_f32
         end
       end
       sync_to_device!("random_fill")

@@ -32,8 +32,8 @@ module SHAInet
     @workspace_result : CudaMatrix?
     @last_ids_size : Int32 = 0
 
-    def initialize(vocab_size : Int32, l_size : Int32, activation_function : ActivationFunction = SHAInet.none)
-      super(l_size, activation_function)
+    def initialize(vocab_size : Int32, l_size : Int32, activation_function : ActivationFunction = SHAInet.none, *, rng : Random? = nil)
+      super(l_size, activation_function, rng: rng)
 
       # SHAINET_EMBED_HOST=1 builds the table in host RAM from the start, so the
       # [vocab, l_size] device buffer is never allocated at all (that allocation
@@ -43,9 +43,10 @@ module SHAInet
       mat_klass = (CUDA.fully_available? && !@host_resident) ? CudaMatrix : SimpleMatrix
       # Initialize with random values between -0.1 and 0.1
       @embeddings = mat_klass.new(vocab_size, l_size)
+      gen = rng || Random.thread_default
       vocab_size.times do |r|
         l_size.times do |c|
-          @embeddings[r, c] = rand(-0.1..0.1)
+          @embeddings[r, c] = gen.rand(-0.1..0.1)
         end
       end
     end

@@ -10,7 +10,9 @@ module SHAInet
 
       outputs = [] of MatrixData
       layers.each_with_index do |layer, idx|
-        outputs << layer.forward(inputs[idx])
+        out = layer.forward(inputs[idx])
+        # MatrixLayer reuses its host output buffer, so keep a copy per entry.
+        outputs << (out.is_a?(SimpleMatrix) ? out.clone : out)
       end
       outputs
     end

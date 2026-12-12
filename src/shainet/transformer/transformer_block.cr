@@ -16,10 +16,10 @@ module SHAInet
     @ff_dropout_mask : SimpleMatrix | CudaMatrix? = nil
 
     def initialize(d_model : Int32, num_heads : Int32, ff_hidden : Int32,
-                   drop_percent : Int32 = 0)
-      super(d_model, SHAInet.none)
-      @mha = MultiHeadAttention.new(d_model, num_heads)
-      @ffn = PositionWiseFF.new(d_model, ff_hidden)
+                   drop_percent : Int32 = 0, *, rng : Random? = nil)
+      super(d_model, SHAInet.none, rng: rng)
+      @mha = MultiHeadAttention.new(d_model, num_heads, rng: rng)
+      @ffn = PositionWiseFF.new(d_model, ff_hidden, rng: rng)
       @norm1 = LayerNorm.new(d_model)
       @norm2 = LayerNorm.new(d_model)
       @positional_encoding = nil
