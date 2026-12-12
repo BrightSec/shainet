@@ -15,22 +15,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crystal: [latest, nightly]
+        crystal: ["1.22.2", nightly]
     runs-on: ubuntu-latest
+    container: crystallang/crystal:${{ matrix.crystal }}
 
     steps:
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: ${{ matrix.crystal }}
-
       - name: Download source
         uses: actions/checkout@v6
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libreadline-dev
+          apt-get update
+          apt-get install -y --no-install-recommends libreadline-dev
           shards install
 
       - name: Run specs

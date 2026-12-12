@@ -10,10 +10,18 @@ permissions:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    container: crystallang/crystal:1.22.2
 
     steps:
       - name: Download source
         uses: actions/checkout@v6
 
+      - name: Install dependencies
+        run: shards install
+
+      # ameba 1.7.0 has no postinstall, so shards no longer builds bin/ameba.
+      - name: Build Ameba
+        run: mkdir -p bin && crystal build -o bin/ameba lib/ameba/bin/ameba.cr
+
       - name: Run Ameba Linter
-        uses: crystal-ameba/github-action@master
+        run: bin/ameba

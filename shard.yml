@@ -5,12 +5,12 @@ authors:
   - Bar Hofesh <bar.hofesh@brightsec.com>
   - Art Linkov <artlinkov@gmail.com>
 
-crystal: 1.14.0
+crystal: ">= 1.22.2"
 
 development_dependencies:
   ameba:
     github: crystal-ameba/ameba
-    branch: master
+    version: 1.7.0
   # Used by examples/agent.cr for line editing and history. A dev dependency, not a runtime one:
   # the shainet library never requires it, so consumers of the shard do not pull libreadline; only
   # building the bundled agent example does.

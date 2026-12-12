@@ -16,16 +16,16 @@ end
 # Without pooling
 SHAInet::GPUMemory.pool_limit = 0
 SHAInet::GPUMemory.cleanup
-start = Time.monotonic
+start = Time.instant
 allocate(COUNT)
-no_pool = Time.monotonic - start
+no_pool = Time.instant - start
 
 # With pooling
 SHAInet::GPUMemory.pool_limit = COUNT
 SHAInet::GPUMemory.preallocate!(ROWS, COLS, COUNT)
-start = Time.monotonic
+start = Time.instant
 allocate(COUNT)
-with_pool = Time.monotonic - start
+with_pool = Time.instant - start
 
 puts "Allocate #{COUNT} matrices without pool: #{no_pool.total_milliseconds}ms"
 puts "Allocate #{COUNT} matrices with pool: #{with_pool.total_milliseconds}ms"
