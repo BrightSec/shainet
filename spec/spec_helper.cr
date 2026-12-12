@@ -13,4 +13,12 @@ require "../src/shainet.cr"
 # Specs that set it mid-example to compare against the CPU path are unaffected.
 Spec.before_each { ENV.delete("SHAINET_DISABLE_CUDA") }
 
+# Seeds the RNG behind Random.rand and Array#shuffle, which weight init and
+# training draw from. On Crystal 1.22 that is a per-thread RNG, so the old
+# Random::DEFAULT.new_seed is deprecated and no longer reaches the library.
+# shortcut: Random.thread_default is :nodoc:; switch to an explicit rng if the library grows one.
+def seed_global_rng(seed : UInt64, sequence : UInt64) : Nil
+  Random.thread_default.new_seed(seed, sequence)
+end
+
 # Extract train data

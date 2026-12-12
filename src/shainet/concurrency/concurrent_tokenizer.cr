@@ -4,9 +4,10 @@ module SHAInet
   # Actor-like wrapper around a tokenizer that encodes texts in parallel.
   #
   # It spawns a number of worker fibers that receive tasks over a channel.
-  # When compiled with `-Dpreview_mt -Dexecution_context` the workers run on a
-  # dedicated `ExecutionContext::MultiThreaded` allowing parallel execution.
-  # Otherwise the same implementation works with Crystal's default scheduler.
+  # When compiled with `-Dexecution_context` the workers run on a dedicated
+  # `ExecutionContext::MultiThreaded` allowing parallel execution. Otherwise
+  # (including Crystal 1.22's default runtime, which does not set that flag)
+  # they run on the current execution context. `-Dpreview_mt` is deprecated.
   class ConcurrentTokenizer(T)
     private struct EncodeJob
       getter text : String

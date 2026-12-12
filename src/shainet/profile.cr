@@ -43,12 +43,12 @@ module SHAInet
     def self.measure(phase : String, &)
       return yield unless enabled?
       CUDA.device_synchronize if @@sync
-      t0 = Time.monotonic
+      t0 = Time.instant
       begin
         yield
       ensure
         CUDA.device_synchronize if @@sync
-        record(phase, (Time.monotonic - t0).total_nanoseconds.to_i64)
+        record(phase, (Time.instant - t0).total_nanoseconds.to_i64)
       end
     end
 

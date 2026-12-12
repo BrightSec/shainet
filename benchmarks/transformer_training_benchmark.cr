@@ -82,9 +82,9 @@ def run_bench(use_gpu : Bool, token_count : Int32, training)
   puts "#{label} benchmark:"
   epochs = 3
   epochs.times do |i|
-    start = Time.monotonic
+    start = Time.instant
     net.train(data: training, training_type: :adamw, cost_function: :c_ent, epochs: 1, mini_batch_size: 1, log_each: training.size)
-    span = Time.monotonic - start
+    span = Time.instant - start
     mem = SHAInet::GPUMemory.estimate_gpu_memory_usage(collect_mats(net))
     puts "  Epoch #{i + 1}: #{span.total_milliseconds}ms, memory #{mem / 1024 / 1024}MB"
   end

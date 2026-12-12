@@ -1058,7 +1058,7 @@ module SHAInet
       else
         Log.info { "Training started with #{epochs} epochs, #{raw_data.size} samples" }
       end
-      start_time = Time.monotonic
+      start_time = Time.instant
 
       batch_size = stream ? mini_batch_size : mini_batch_size.clamp(1, raw_data.size)
 
@@ -1100,7 +1100,7 @@ module SHAInet
         update_mse
 
         if epoch % log_each == 0
-          elapsed = Time.monotonic - start_time
+          elapsed = Time.instant - start_time
           gpu_stats = SHAInet::CudaMatrix.gpu_memory_stats
           sync_stats = CUDA.fully_available? ? SHAInet::CudaMatrix.sync_stats : nil
 
@@ -1144,7 +1144,7 @@ module SHAInet
         end
       end
 
-      elapsed = Time.monotonic - start_time
+      elapsed = Time.instant - start_time
       Log.info { "Training completed in #{elapsed.total_seconds.round(2)} seconds" }
     ensure
       @transformer_layers.each { |layer| layer.training = false if layer.is_a?(TransformerLayer) }

@@ -95,13 +95,13 @@ module AgentDemo
     # Chrome writes the chosen port to DevToolsActivePort (first line) once it is listening.
     private def self.wait_for_port(dir : String, proc : Process) : Int32
       file = File.join(dir, "DevToolsActivePort")
-      deadline = Time.monotonic + 20.seconds
+      deadline = Time.instant + 20.seconds
       loop do
         raise BrowserError.new("Chrome exited before it was ready") if proc.terminated?
         if File.exists?(file) && (line = File.read_lines(file).first?) && (n = line.to_i?)
           return n
         end
-        raise BrowserError.new("Chrome did not open a DevTools port in time") if Time.monotonic > deadline
+        raise BrowserError.new("Chrome did not open a DevTools port in time") if Time.instant > deadline
         sleep 0.05.seconds
       end
     end
@@ -167,9 +167,9 @@ module AgentDemo
       if err = r["errorText"]?.try(&.as_s)
         raise BrowserError.new("could not load #{url}: #{err}")
       end
-      deadline = Time.monotonic + timeout
+      deadline = Time.instant + timeout
       until eval_string("document.readyState") == "complete"
-        raise BrowserError.new("page did not finish loading in #{timeout.total_seconds.to_i}s") if Time.monotonic > deadline
+        raise BrowserError.new("page did not finish loading in #{timeout.total_seconds.to_i}s") if Time.instant > deadline
         sleep 0.1.seconds
       end
     end

@@ -23,14 +23,14 @@ net.fully_connect
 net.learning_rate = 0.001
 
 # Train without batching
-start = Time.monotonic
+start = Time.instant
 net.train(data: data, training_type: :sgdm, epochs: 2, mini_batch_size: 1)
-no_batch_time = Time.monotonic - start
+no_batch_time = Time.instant - start
 
 # Train with batch wrapper (each batch is the full data set)
-start = Time.monotonic
+start = Time.instant
 net.train(data: [data], training_type: :sgdm, epochs: 2, mini_batch_size: 1)
-with_batch_time = Time.monotonic - start
+with_batch_time = Time.instant - start
 
 puts "No batching: #{no_batch_time.total_milliseconds}ms"
 puts "With batching: #{with_batch_time.total_milliseconds}ms"
