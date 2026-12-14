@@ -1421,8 +1421,16 @@ module SHAInet
 
           batch_error += sample_error
 
-          # grad_matrix is already GPU-compatible and reused across samples
-          grad = output_layer.backward(grad_matrix)
+          # grad_matrix is already GPU-compatible and reused across samples.
+          # The first layer's input gradient is never read, so a plain CPU
+          # MatrixLayer there skips computing it.
+          first_layer = @hidden_layers.first? || output_layer
+          grad = if output_layer.same?(first_layer) && output_layer.class == MatrixLayer && grad_matrix.is_a?(SimpleMatrix)
+                   output_layer.backward_params_only(grad_matrix)
+                   grad_matrix
+                 else
+                   output_layer.backward(grad_matrix)
+                 end
 
           if @training_projection
             hidden = @train_last_hidden.not_nil!
@@ -1444,7 +1452,11 @@ module SHAInet
             elsif layer.is_a?(TransformerLayer)
               grad = layer.backward(grad)
             elsif layer.is_a?(MatrixLayer)
-              grad = layer.backward(grad)
+              if layer.same?(first_layer) && layer.class == MatrixLayer && grad.is_a?(SimpleMatrix)
+                layer.backward_params_only(grad)
+              else
+                grad = layer.backward(grad)
+              end
             end
           end
         end
