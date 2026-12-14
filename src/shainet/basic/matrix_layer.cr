@@ -347,35 +347,8 @@ module SHAInet
     # exist and makes no transposed copy of W for one-row batches. The returned
     # gradient is a buffer overwritten by the next call.
     def backward(grad : SimpleMatrix) : SimpleMatrix
-      return grad if @input.nil? || @sigma_primes.nil?
-
-      materialize_gradients!
-      input = @input.as(SimpleMatrix)
-      sigma_primes = @sigma_primes.as(SimpleMatrix)
+      return grad unless lg = accumulate_param_gradients(grad)
       w = @weights.as(SimpleMatrix)
-      raise ArgumentError.new("size mismatch") unless sigma_primes.rows == grad.rows && sigma_primes.cols == grad.cols
-
-      # Apply activation derivative: grad ⊙ σ'
-      lg = cpu_buf(@local_grad_ws, grad.rows, grad.cols)
-      @local_grad_ws = lg
-      n = grad.rows * grad.cols
-      raise ArgumentError.new("size mismatch") unless grad.data.size >= n
-      gp = grad.data.to_unsafe
-      spp = sigma_primes.data.to_unsafe
-      lp = lg.data.to_unsafe
-      n.times { |k| lp[k] = (gp[k].to_f64 * spp[k].to_f64).to_f32 }
-
-      # Accumulate weight gradients in place: ∂L/∂W += input^T * local_grad
-      @g_w.as(SimpleMatrix).add_at_b!(input, lg)
-
-      # Accumulate bias gradients: ∂L/∂b += sum(local_grad, axis=0)
-      g_b = @g_b.as(SimpleMatrix)
-      raise ArgumentError.new("size mismatch") unless g_b.data.size >= lg.cols
-      gb = g_b.data.to_unsafe
-      lg.rows.times do |i|
-        row = lp + i * lg.cols
-        lg.cols.times { |j| gb[j] = (gb[j].to_f64 + row[j].to_f64).to_f32 }
-      end
 
       # Gradient for the previous layer: local_grad * W^T. A multi-row batch goes
       # through a reused W^T buffer so the row-major kernel vectorises; one row uses
@@ -392,6 +365,48 @@ module SHAInet
         lg.mul_bt_into!(w, gi)
       end
       gi
+    end
+
+    # Backward for the first layer of a network: accumulates the weight and bias
+    # gradients like `backward` but skips the gradient for the previous layer,
+    # which nothing reads.
+    def backward_params_only(grad : SimpleMatrix) : Nil
+      accumulate_param_gradients(grad)
+    end
+
+    # The hot loops convert with the unchecked `to_f32!` (same bits for in-range
+    # values, ±Inf where `to_f32` raised OverflowError); `check_gradients_finite!`
+    # checks the result once per batch. Returns the local gradient, or nil before a forward.
+    private def accumulate_param_gradients(grad : SimpleMatrix) : SimpleMatrix?
+      return if @input.nil? || @sigma_primes.nil?
+
+      materialize_gradients!
+      input = @input.as(SimpleMatrix)
+      sigma_primes = @sigma_primes.as(SimpleMatrix)
+      raise ArgumentError.new("size mismatch") unless sigma_primes.rows == grad.rows && sigma_primes.cols == grad.cols
+
+      # Apply activation derivative: grad ⊙ σ'
+      lg = cpu_buf(@local_grad_ws, grad.rows, grad.cols)
+      @local_grad_ws = lg
+      n = grad.rows * grad.cols
+      raise ArgumentError.new("size mismatch") unless grad.data.size >= n
+      gp = grad.data.to_unsafe
+      spp = sigma_primes.data.to_unsafe
+      lp = lg.data.to_unsafe
+      n.times { |k| lp[k] = (gp[k].to_f64 * spp[k].to_f64).to_f32! }
+
+      # Accumulate weight gradients in place: ∂L/∂W += input^T * local_grad
+      @g_w.as(SimpleMatrix).add_at_b!(input, lg)
+
+      # Accumulate bias gradients: ∂L/∂b += sum(local_grad, axis=0)
+      g_b = @g_b.as(SimpleMatrix)
+      raise ArgumentError.new("size mismatch") unless g_b.data.size >= lg.cols
+      gb = g_b.data.to_unsafe
+      lg.rows.times do |i|
+        row = lp + i * lg.cols
+        lg.cols.times { |j| gb[j] = (gb[j].to_f64 + row[j].to_f64).to_f32! }
+      end
+      lg
     end
 
     # Update weights using accumulated gradients - supports multiple optimizers
@@ -416,6 +431,36 @@ module SHAInet
       else
         update_weights_sgd(learning_rate, momentum)
       end
+      check_finite! if @weights.is_a?(SimpleMatrix)
+    end
+
+    # The CPU training loops convert with the unchecked `to_f32!`, which gives ±Inf
+    # where `to_f32` raised OverflowError. `Network` calls this on every layer before
+    # any optimizer step, so a diverging fit raises the same error with the last
+    # good weights intact.
+    def check_gradients_finite! : Nil
+      {@g_w, @g_b}.each do |m|
+        next unless m.is_a?(SimpleMatrix)
+        raise OverflowError.new("non-finite gradient in MatrixLayer (fit diverged)") unless all_finite?(m)
+      end
+    end
+
+    # After the step: an overflow inside the update itself (Adam moments, weight +
+    # step) is left in the state, as a mid-loop raise left partial state before.
+    private def check_finite!
+      {@weights, @biases, @m_w, @v_w, @m_b, @v_b, @sgd_w, @sgd_b}.each do |m|
+        next unless m.is_a?(SimpleMatrix)
+        raise OverflowError.new("non-finite value in MatrixLayer training state (fit diverged)") unless all_finite?(m)
+      end
+    end
+
+    # Max of the exponent bits, branch-free so it vectorises; all ones means Inf or NaN.
+    private def all_finite?(m : SimpleMatrix) : Bool
+      cnt = Math.min(m.rows * m.cols, m.data.size)
+      p = m.data.to_unsafe.as(UInt32*)
+      e = 0_u32
+      cnt.times { |k| e = Math.max(e, p[k] & 0x7f800000_u32) }
+      e != 0x7f800000_u32
     end
 
     # SGD with momentum weight update
@@ -609,7 +654,8 @@ module SHAInet
     end
 
     # CPU path Adam update: raw pointers, constants hoisted, same expressions
-    # (and so the same rounding) as the per-element version.
+    # (and so the same rounding) as the per-element version. Unchecked `to_f32!`;
+    # `update_weights` checks the result.
     private def update_weights_adam_cpu(alpha : Float64, beta1 : Float64, beta2 : Float64,
                                         epsilon : Float64, bias_correction1 : Float64,
                                         bias_correction2 : Float64, weight_decay : Float64, use_adamw : Bool)
@@ -638,8 +684,8 @@ module SHAInet
         # Biased first and second moment estimates (stored as Float32, used as Float64)
         m = beta1 * mp[k].to_f64 + one_minus_b1 * grad
         v = beta2 * vp[k].to_f64 + one_minus_b2 * grad * grad
-        mp[k] = m.to_f32
-        vp[k] = v.to_f32
+        mp[k] = m.to_f32!
+        vp[k] = v.to_f32!
         m_hat = m / bias_correction1
         v_hat = v / bias_correction2
         w = pp[k].to_f64
@@ -648,7 +694,7 @@ module SHAInet
             else
               w - alpha * m_hat / (Math.sqrt(v_hat) + epsilon)
             end
-        pp[k] = w.to_f32
+        pp[k] = w.to_f32!
       end
     end
 

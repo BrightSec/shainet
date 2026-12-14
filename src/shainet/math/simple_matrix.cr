@@ -98,6 +98,9 @@ module SHAInet
     # self += a^T * b without materialising a^T (a: r x m, b: r x n, self: m x n).
     # Same rounding as the old `self + a.transpose * b`: the product sum is rounded
     # to Float32, then added in Float64 and rounded again.
+    # Converts with the unchecked `to_f32!` so the store loop vectorises: same bits
+    # for every in-range value, but an out-of-range sum becomes ±Inf instead of
+    # raising OverflowError. Training checks for that once per batch.
     def add_at_b!(a : SimpleMatrix, b : SimpleMatrix) : SimpleMatrix
       raise ArgumentError.new("size mismatch") unless a.rows == b.rows && @rows == a.cols && @cols == b.cols
       check_storage!
@@ -118,13 +121,13 @@ module SHAInet
           n.times { |j| accp[j] += ari * brow[j].to_f64 }
         end
         crow = c + i * n
-        n.times { |j| crow[j] = (crow[j].to_f64 + accp[j].to_f32.to_f64).to_f32 }
+        n.times { |j| crow[j] = (crow[j].to_f64 + accp[j].to_f32!.to_f64).to_f32! }
       end
       self
     end
 
     # dest = self * w^T without materialising w^T (self: r x n, w: m x n, dest: r x m).
-    # Sums in the same order as `self * w.transpose`.
+    # Sums in the same order as `self * w.transpose`. Unchecked `to_f32!` like `add_at_b!`.
     def mul_bt_into!(w : SimpleMatrix, dest : SimpleMatrix) : SimpleMatrix
       raise ArgumentError.new("size mismatch") unless @cols == w.cols && dest.rows == @rows && dest.cols == w.rows
       check_storage!
@@ -140,7 +143,7 @@ module SHAInet
           wrow = wp + i * n
           sum = 0.0
           n.times { |j| sum += arow[j].to_f64 * wrow[j].to_f64 }
-          c[r * w.rows + i] = sum.to_f32
+          c[r * w.rows + i] = sum.to_f32!
         end
       end
       dest

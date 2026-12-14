@@ -105,4 +105,69 @@ describe "CPU fast paths" do
     weights[0].map(&.unsafe_as(UInt32)).should eq(weights[1].map(&.unsafe_as(UInt32)))
     weights[0].map(&.unsafe_as(UInt32)).should_not eq(weights[2].map(&.unsafe_as(UInt32)))
   end
+
+  it "still raises OverflowError when a fit diverges (checked once per batch)" do
+    # Forward stays in Float32 range (~1e20); the weight gradient (~1e39) does not.
+    data = Array.new(4) { [Array.new(6, 1e21), [0.0, 0.0, 0.0]] }
+    [:sgdm, :adam].each do |opt|
+      net = build_net(Random.new(1))
+      expect_raises(OverflowError) do
+        net.train(data: data, training_type: opt, cost_function: :mse, epochs: 1,
+          mini_batch_size: 4, log_each: 1_000_000, error_threshold: -1.0)
+      end
+    end
+  end
+
+  it "raises on a gradient overflow before any optimizer step, keeping the last good weights" do
+    data = Array.new(4) { [Array.new(6, 1e21), [0.0, 0.0, 0.0]] }
+    [:sgdm, :adam].each do |opt|
+      net = build_net(Random.new(1))
+      layers = (net.hidden_layers + net.output_layers).map(&.as(SHAInet::MatrixLayer))
+      before = layers.map { |l| [bits(l.weights.as(SHAInet::SimpleMatrix)), bits(l.biases.as(SHAInet::SimpleMatrix))] }
+      expect_raises(OverflowError, /gradient/) do
+        net.train(data: data, training_type: opt, cost_function: :mse, epochs: 1,
+          mini_batch_size: 4, log_each: 1_000_000, error_threshold: -1.0)
+      end
+      after = layers.map { |l| [bits(l.weights.as(SHAInet::SimpleMatrix)), bits(l.biases.as(SHAInet::SimpleMatrix))] }
+      after.should eq(before)
+    end
+  end
+
+  it "an overflow only in the output layer's gradients leaves every layer's weights untouched" do
+    # Hidden biases of 1e10 and targets of 1e30: the output layer's g_w (h * delta,
+    # ~1e40) overflows, while every hidden gradient (x * delta-sized values) stays finite.
+    data = Array.new(4) { [Array.new(6, 1.0), Array.new(3, 1e30)] }
+    [:sgdm, :adam].each do |opt|
+      net = build_net(Random.new(1))
+      layers = (net.hidden_layers + net.output_layers).map(&.as(SHAInet::MatrixLayer))
+      b = layers.first.biases.as(SHAInet::SimpleMatrix)
+      b.cols.times { |j| b[0, j] = 1e10 }
+      before = layers.map { |l| [bits(l.weights.as(SHAInet::SimpleMatrix)), bits(l.biases.as(SHAInet::SimpleMatrix))] }
+      expect_raises(OverflowError, /gradient/) do
+        net.train(data: data, training_type: opt, cost_function: :mse, epochs: 1,
+          mini_batch_size: 4, log_each: 1_000_000, error_threshold: -1.0)
+      end
+      after = layers.map { |l| [bits(l.weights.as(SHAInet::SimpleMatrix)), bits(l.biases.as(SHAInet::SimpleMatrix))] }
+      after.should eq(before)
+      # The case really is output-only: the hidden layer's gradients are finite.
+      hidden = layers.first
+      {hidden.g_w, hidden.g_b}.each { |g| g.as(SHAInet::SimpleMatrix).data.all?(&.finite?).should be_true }
+      layers.last.g_w.as(SHAInet::SimpleMatrix).data.all?(&.finite?).should be_false
+    end
+  end
+
+  it "backward_params_only accumulates the same gradients as backward" do
+    nets = [build_net(Random.new(5)), build_net(Random.new(5))]
+    x = SHAInet::SimpleMatrix.from_a([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]])
+    grads = nets.map_with_index do |net, i|
+      layer = net.hidden_layers.first.as(SHAInet::MatrixLayer)
+      layer.zero_gradients
+      layer.forward(x)
+      g = SHAInet::SimpleMatrix.from_a([[0.5, -1.0, 0.25, 2.0, -0.75]])
+      i == 0 ? layer.backward(g) : layer.backward_params_only(g)
+      [bits(layer.g_w.as(SHAInet::SimpleMatrix)), bits(layer.g_b.as(SHAInet::SimpleMatrix))]
+    end
+    grads[1].should eq(grads[0])
+    grads[0][0].any? { |b| b != 0 }.should be_true
+  end
 end
