@@ -375,8 +375,8 @@ module SHAInet
     end
 
     # The hot loops convert with the unchecked `to_f32!` (same bits for in-range
-    # values, ±Inf where `to_f32` raised OverflowError); `update_weights` checks
-    # the result once per batch. Returns the local gradient, or nil before a forward.
+    # values, ±Inf where `to_f32` raised OverflowError); `check_gradients_finite!`
+    # checks the result once per batch. Returns the local gradient, or nil before a forward.
     private def accumulate_param_gradients(grad : SimpleMatrix) : SimpleMatrix?
       return if @input.nil? || @sigma_primes.nil?
 
@@ -435,11 +435,20 @@ module SHAInet
     end
 
     # The CPU training loops convert with the unchecked `to_f32!`, which gives ±Inf
-    # where `to_f32` raised OverflowError. Scan the batch's gradients, the updated
-    # parameters and the optimizer state once, and raise the same error here, so a
-    # diverging fit still fails, one batch later.
+    # where `to_f32` raised OverflowError. `Network` calls this on every layer before
+    # any optimizer step, so a diverging fit raises the same error with the last
+    # good weights intact.
+    def check_gradients_finite! : Nil
+      {@g_w, @g_b}.each do |m|
+        next unless m.is_a?(SimpleMatrix)
+        raise OverflowError.new("non-finite gradient in MatrixLayer (fit diverged)") unless all_finite?(m)
+      end
+    end
+
+    # After the step: an overflow inside the update itself (Adam moments, weight +
+    # step) is left in the state, as a mid-loop raise left partial state before.
     private def check_finite!
-      {@g_w, @g_b, @weights, @biases, @m_w, @v_w, @m_b, @v_b, @sgd_w, @sgd_b}.each do |m|
+      {@weights, @biases, @m_w, @v_w, @m_b, @v_b, @sgd_w, @sgd_b}.each do |m|
         next unless m.is_a?(SimpleMatrix)
         raise OverflowError.new("non-finite value in MatrixLayer training state (fit diverged)") unless all_finite?(m)
       end

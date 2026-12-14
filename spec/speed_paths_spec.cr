@@ -118,6 +118,21 @@ describe "CPU fast paths" do
     end
   end
 
+  it "raises on a gradient overflow before any optimizer step, keeping the last good weights" do
+    data = Array.new(4) { [Array.new(6, 1e21), [0.0, 0.0, 0.0]] }
+    [:sgdm, :adam].each do |opt|
+      net = build_net(Random.new(1))
+      layers = (net.hidden_layers + net.output_layers).map(&.as(SHAInet::MatrixLayer))
+      before = layers.map { |l| [bits(l.weights.as(SHAInet::SimpleMatrix)), bits(l.biases.as(SHAInet::SimpleMatrix))] }
+      expect_raises(OverflowError, /gradient/) do
+        net.train(data: data, training_type: opt, cost_function: :mse, epochs: 1,
+          mini_batch_size: 4, log_each: 1_000_000, error_threshold: -1.0)
+      end
+      after = layers.map { |l| [bits(l.weights.as(SHAInet::SimpleMatrix)), bits(l.biases.as(SHAInet::SimpleMatrix))] }
+      after.should eq(before)
+    end
+  end
+
   it "backward_params_only accumulates the same gradients as backward" do
     nets = [build_net(Random.new(5)), build_net(Random.new(5))]
     x = SHAInet::SimpleMatrix.from_a([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]])

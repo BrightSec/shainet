@@ -1473,6 +1473,14 @@ module SHAInet
         # zero it and overwrite it mid-sample, corrupting the input/target.
       end
 
+      # Scan the gradients of every layer `update_weights` steps below, before any
+      # step, so an overflow raises with the whole net's last good weights.
+      @hidden_layers.each do |layer|
+        next if layer.is_a?(EmbeddingLayer) || layer.is_a?(TransformerLayer)
+        layer.check_gradients_finite! if layer.is_a?(MatrixLayer)
+      end
+      @output_layers.each { |layer| layer.check_gradients_finite! if layer.is_a?(MatrixLayer) }
+
       @time_step += 1
       learning_rate = current_learning_rate
 
