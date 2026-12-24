@@ -2493,6 +2493,23 @@ module SHAInet
       raise RuntimeError.new("GPU MSE kernel not yet implemented")
     end
 
+    {% for name, signature in {
+                                qwen4_image_rope:     Proc(Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32),
+                                qwen4_patch_rope:     Proc(Pointer(Float32), Int32, Int32, Int32, Int32, Int32),
+                                qwen4_vision_norm:    Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Float32, Int32),
+                                qwen4_vision_softmax: Proc(Pointer(Float32), Int32, Float32, Int32),
+                                qwen4_vision_gelu:    Proc(Pointer(Float32), Int32, Int32),
+                              } %}
+      @@{{ name.id }}_proc : {{ signature }}?
+      def {{ name.id }}(*args)
+        symbol = {{ name.stringify }}
+        fn = @@{{ name.id }}_proc ||= load_kernel_proc(symbol, {{ signature }})
+        raise "Missing #{symbol}; rebuild with ./build_cuda_kernels.sh" unless fn
+        status = fn.call(*args)
+        raise "#{symbol} failed (CUDA #{status})" unless status.zero?
+      end
+    {% end %}
+
     # ---- Qwen4 hyper-connection kernels (qwen4_* in cuda_kernels.cu) ----
     alias Qwen4NormProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Float32, Int32)
     alias Qwen4LoProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32, Float32, Int32, Int32)

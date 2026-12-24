@@ -8,6 +8,7 @@ require "./agent_markdown"
 require "./qwen_thinking"
 require "./agent_browser"
 require "./agent_subagent"
+require "./agent_image"
 require "./tool_protocol"
 
 # Agentic chat demo: a multi-turn conversation with a growing context and a
@@ -141,7 +142,7 @@ module AgentDemo
   # known. Re-encoding the decoded text does not reliably reproduce them -- a decode,
   # UTF-8 scrub and re-encode round trip can shift token boundaries -- and a single
   # mismatched token destroys KV prefix reuse for the whole conversation.
-  record Message, role : String, content : String, ids : Array(Int32)? = nil
+  record Message, role : String, content : String, ids : Array(Int32)? = nil, image : SHAInet::Qwen4Image? = nil
   record ToolCall, name : String, args : Hash(String, String)
 
   class Tool
@@ -1611,7 +1612,8 @@ module AgentDemo
     @sampler : SHAInet::Sampler
     getter max_context : Int32
 
-    def initialize(@net : SHAInet::Network, @tokenizer : SHAInet::BPETokenizer, @tools : Array(Tool), @max_context : Int32 = 65536)
+    def initialize(@net : SHAInet::Network, @tokenizer : SHAInet::BPETokenizer, @tools : Array(Tool), @max_context : Int32 = 65536,
+                   @projector : String? = nil)
       im_start = @tokenizer.vocab["<|im_start|>"]?
       im_end = @tokenizer.vocab["<|im_end|>"]?
       raise "model is not ChatML (<|im_start|>/<|im_end|> missing); this agent targets Qwen3-style models" unless im_start && im_end
@@ -1652,8 +1654,8 @@ module AgentDemo
       ids
     end
 
-    private def build_prompt : Array(Int32)
-      ids = transcript_ids
+    private def build_prompt(images : SHAInet::Qwen4Images? = nil) : Array(Int32)
+      ids = transcript_ids(images)
       ids << @im_start
       ids.concat(@tokenizer.encode("assistant\n"))
       ids
@@ -1685,10 +1687,23 @@ module AgentDemo
       system_ids.size + 1 + @tokenizer.encode("assistant\n").size
     end
 
+    private def append_image(ids, m, image, images)
+      ids << @im_start
+      ids.concat(@tokenizer.encode("#{m.role}\n"))
+      ids << @tokenizer.vocab["<|vision_start|>"]
+      images.try { |layout| layout.spans[ids.size] = image }
+      pad = @tokenizer.vocab["<|image_pad|>"]
+      image.embeddings.rows.times { ids << pad }
+      ids << @tokenizer.vocab["<|vision_end|>"]
+      ids.concat(@tokenizer.encode(m.role == "tool" ? "#{m.content}\n" : m.content))
+      ids << @im_end
+      ids.concat(@nl)
+    end
+
     # The system message and every message so far, without the assistant primer. build_prompt and the
     # in-context summary both start with exactly these ids, which is what lets a summary reuse the KV
     # cache instead of re-prefilling the conversation.
-    private def transcript_ids : Array(Int32)
+    private def transcript_ids(images : SHAInet::Qwen4Images? = nil) : Array(Int32)
       # The workspace is appended HERE rather than baked into @system_block, which is built once at
       # construction: /workspace can change the root mid-session, and a stale root in the system
       # message is worse than none.
@@ -1699,7 +1714,9 @@ module AgentDemo
       # directory, so it is the one fact the prompt cannot afford to omit.
       ids = system_ids
       @messages.each do |m|
-        if m.role == "tool"
+        if image = m.image
+          append_image(ids, m, image, images)
+        elsif m.role == "tool"
           ids.concat(render_message(*QwenThinking.tool_turn(m.content)))
         elsif body = m.ids
           ids.concat(render_assistant(body))
@@ -1746,6 +1763,9 @@ module AgentDemo
 
     # Tokens one message contributes to the prompt.
     private def message_tokens(m : Message) : Int32
+      if image = m.image
+        return append_image([] of Int32, m, image, nil).size
+      end
       if m.role == "tool"
         render_message(*QwenThinking.tool_turn(m.content)).size
       else
@@ -1790,7 +1810,8 @@ module AgentDemo
     # do that), fall back to summarizing the head on its own, in bounded chunks.
     private def summarize(head : Array(Message)) : String
       instr = render_message("user", SUMMARY_INSTRUCTION)
-      base = transcript_ids
+      images = SHAInet::Qwen4Images.new
+      base = transcript_ids(images)
       fits = base.size + instr.size + no_think_primer.size + SUMMARY_TOKENS <= @max_context
       # Only worth it when the cache already holds (nearly all of) the transcript. After the OOM
       # recovery has cleared the cache, asking in-context would re-prefill the very transcript that
@@ -1802,7 +1823,7 @@ module AgentDemo
       end
       if fits && cached * 10 >= base.size * 9
         prompt = base + instr + no_think_primer
-        summary = clean_summary(generate_from(prompt, SUMMARY_TOKENS)[0])
+        summary = clean_summary(generate_from(prompt, SUMMARY_TOKENS, images: images)[0])
         return summary if @tokenizer.encode(summary).size >= MIN_SUMMARY_TOKENS
         STDERR.puts "  [agent] in-context summary came back empty; summarizing the old messages directly".colorize(:dark_gray)
       end
@@ -1986,14 +2007,20 @@ module AgentDemo
     # so a partial match cannot be salvaged. If the assistant's text re-tokenizes differently
     # from the tokens that were generated, the common prefix simply ends early and this falls
     # back to a full prefill -- slower, never wrong.
-    private def prefill(prompt : Array(Int32)) : SHAInet::SimpleMatrix
+    private def prefill(prompt : Array(Int32), images : SHAInet::Qwen4Images?) : SHAInet::SimpleMatrix
       shared = 0
       limit = Math.min(@cache_ids.size, prompt.size)
       while shared < limit && @cache_ids[shared] == prompt[shared]
         shared += 1
       end
 
-      if shared == @cache_ids.size && shared > 0 && shared < prompt.size
+      # Equal pad IDs are not evidence that the cached pixels are the same.
+      stack = @net.qwen4
+      cached = stack.try(&.images)
+      images = nil if images.try(&.spans.empty?)
+      same_images = SHAInet::Qwen4Images.same_prefix?(cached, images, shared)
+      if same_images && shared == @cache_ids.size && shared > 0 && shared < prompt.size
+        stack.images = images if stack && images
         reused = shared
         tail = prompt[shared..]
         STDERR.puts "  reusing #{reused} cached tok · prefilling #{tail.size}".colorize(:dark_gray)
@@ -2003,6 +2030,7 @@ module AgentDemo
       else
         STDERR.puts "  prefilling #{prompt.size} tok from scratch".colorize(:dark_gray) if prompt.size > 512
         reset_cache!
+        stack.images = images if stack && images
         logits = run_prefill(prompt, 0, prompt.size)
         record_prefilled(prompt)
         logits
@@ -2075,12 +2103,13 @@ module AgentDemo
     # the whole window (see `generate`), so the model may think for as long as the window holds and
     # stops for real only on a stop token, a user interrupt (Ctrl-C/steer), or the window filling.
     # Summaries pass a small `max_tokens` (SUMMARY_TOKENS) to stay bounded.
-    private def generate_from(prompt : Array(Int32), max_tokens : Int32, echo : Bool = false) : Tuple(String, Array(Int32))
-      return generate_from_spec(prompt, max_tokens, echo) if @net.mtp && AgentDemo.spec_k > 0
+    private def generate_from(prompt : Array(Int32), max_tokens : Int32, echo : Bool = false,
+                              images : SHAInet::Qwen4Images? = nil) : Tuple(String, Array(Int32))
+      return generate_from_spec(prompt, max_tokens, echo, images) if @net.mtp && AgentDemo.spec_k > 0
       # Never generate past the KV budget: the cache is pinned at @max_context, and running into it
       # mid-reply raises out of the decode loop and loses the turn.
       max_tokens = Math.min(max_tokens, @max_context - prompt.size)
-      logits = prefill(prompt)
+      logits = prefill(prompt, images)
       generated = [] of Int32
       renderer = echo ? AgentDemo::StreamRenderer.new(STDERR) : nil
       prev = ""
@@ -2159,9 +2188,9 @@ module AgentDemo
     #
     # Same contract as generate_from: stop tokens end the turn and are not fed to the cache,
     # Ctrl-C and steering are checked every step, and @cache_ids tracks what the cache holds.
-    private def generate_from_spec(prompt : Array(Int32), max_tokens : Int32, echo : Bool) : Tuple(String, Array(Int32))
+    private def generate_from_spec(prompt : Array(Int32), max_tokens : Int32, echo : Bool, images : SHAInet::Qwen4Images?) : Tuple(String, Array(Int32))
       max_tokens = Math.min(max_tokens, @max_context - prompt.size)
-      logits = prefill(prompt)
+      logits = prefill(prompt, images)
       generated = [] of Int32
       renderer = echo ? AgentDemo::StreamRenderer.new(STDERR) : nil
       prev = ""
@@ -2262,12 +2291,25 @@ module AgentDemo
     # budget, and compaction (see chat) keeps room free for the reply and the tool round-trips. A model
     # that never stops is bounded by the window and by Ctrl-C, not by truncating every good turn.
     private def generate : Tuple(String, Array(Int32))
-      generate_from(build_prompt, @max_context, echo: true)
+      images = SHAInet::Qwen4Images.new
+      generate_from(build_prompt(images), @max_context, echo: true, images: images)
+    end
+
+    private def load_image(path : String) : SHAInet::Qwen4Image
+      raise "image input requires Qwen4-35B-A3B" unless @net.qwen4.try(&.d) == SHAInet::Qwen4Vision::OUT
+      projector = @projector || raise "place mmproj-F16.gguf beside the Qwen4 model or set SHAINET_MMPROJ"
+      %w[<|vision_start|> <|image_pad|> <|vision_end|>].each do |token|
+        raise "model lacks vision token #{token}" unless @tokenizer.vocab.has_key?(token)
+      end
+      image = ImageInput.read(path, projector)
+      raise "image exceeds available context" if image.embeddings.rows + overhead_tokens + 8 >= @max_context
+      image
     end
 
     # Handle one user input: run the tool loop until the model answers plainly.
-    def chat(input : String)
-      @messages << Message.new("user", input)
+    def chat(input : String, image_path : String? = nil)
+      image = load_image(image_path) if image_path
+      @messages << Message.new("user", input, image: image)
       @recent_calls.clear
       # One OOM recovery per turn: a second failure after compacting is not a transient.
       compacted_for_oom = false
@@ -2442,12 +2484,23 @@ module AgentDemo
           @recent_calls.shift if @recent_calls.size > RECENT_CALL_MEMORY
 
           tool = @tools.find { |t| t.name == c.name }
+          attachment = nil
           result =
             if c.name == AgentDemo::SUBAGENT_TOOL
               run_subagent(c.args)
             elsif tool
               begin
-                tool.call(c.args)
+                if c.name == "view_image"
+                  path, err = AgentDemo.safe_path(c.args["path"]?)
+                  if path
+                    attachment = load_image(path)
+                    "Viewed #{c.args["path"]} (#{attachment.embeddings.rows} image tokens)"
+                  else
+                    err
+                  end
+                else
+                  tool.call(c.args)
+                end
               rescue ex
                 "Error running #{c.name}: #{ex.message}"
               end
@@ -2464,7 +2517,7 @@ module AgentDemo
           if cap = MAX_TOOL_STEPS
             result = "#{result}\n[tool round #{step} of #{cap}; #{cap - step} left for this request]"
           end
-          @messages << Message.new("tool", result)
+          @messages << Message.new("tool", result, image: attachment)
           STDERR.puts "    #{AgentDemo.summarize_result(result).colorize(:dark_gray)}"
         end
       end
@@ -2799,9 +2852,12 @@ end
                 "(free #{free // (1024*1024)} MB − 6GB − #{kv_reserve // (1024*1024)} MB for #{max_context} tok context)".colorize(:dark_gray)
   end
 
-  agent = AgentDemo::Agent.new(net, tokenizer, AgentDemo.build_tools, max_context)
-  STDERR.puts "Ready · tools: #{AgentDemo.build_tools.map(&.name).join(", ")} · max context #{max_context} tok".colorize(:green)
-  STDERR.puts "Commands: /context   /compact   /clear   /ask   /workspace   /help    (Ctrl-C interrupts a turn, Ctrl-D exits)".colorize(:dark_gray)
+  projector = AgentDemo::ImageInput.projector(model_dir) if net.qwen4
+  tools = AgentDemo.build_tools
+  tools << AgentDemo.image_tool if projector && File.file?(projector)
+  agent = AgentDemo::Agent.new(net, tokenizer, tools, max_context, projector)
+  STDERR.puts "Ready · tools: #{tools.map(&.name).join(", ")} · max context #{max_context} tok".colorize(:green)
+  STDERR.puts "Commands: /context   /compact   /clear   /ask   /workspace   /image   /help    (Ctrl-C interrupts a turn, Ctrl-D exits)".colorize(:dark_gray)
 
   # Ctrl-C interrupts the TURN; twice in a row at an idle prompt exits.
   #
@@ -2866,6 +2922,7 @@ end
     input = input.strip
     next if input.empty?
 
+    image_path = nil
     begin
       case input
       when "/help"
@@ -2874,8 +2931,12 @@ end
         STDERR.puts "  /clear    reset the conversation".colorize(:dark_gray)
         STDERR.puts "  /ask      revoke 'allow all' and confirm each tool call again".colorize(:dark_gray)
         STDERR.puts "  /workspace  show the workspace root, or /workspace <dir> to change it".colorize(:dark_gray)
+        STDERR.puts "  /image \"path\" [question]  attach a PNG, JPEG or WebP (Qwen4 + mmproj)".colorize(:dark_gray)
         STDERR.puts "  /help     this message".colorize(:dark_gray)
         next
+      when /\A\/image(?:\s|\z)/
+        raw, input = AgentDemo::ImageInput.command(input)
+        image_path = AgentDemo::WorkspacePath.resolve_anywhere(AgentDemo.workspace, File.expand_path(raw, AgentDemo.workspace, home: true))
       when "/ask"
         # The way back from answering "a". Without this, one keystroke silently approves every
         # write and shell command for the rest of the session with no way to reconsider. It also
@@ -2942,7 +3003,7 @@ end
     AgentDemo.generating = true
     AgentDemo.steer_mode_on
     begin
-      agent.chat(input)
+      agent.chat(input, image_path)
     rescue ex
       # One failed turn must not end the session (and lose the conversation). Report it, drop the KV
       # cache since it may be out of step with the transcript, and go back to the prompt.

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <type_traits>
 #include "iq_tables.cuh"  // i-quant codebook grids in constant memory
+#include "qwen4_vision.cuh"
 
 // Device kernels
 // Simple row-wise softmax kernel. This version runs one thread per row and
