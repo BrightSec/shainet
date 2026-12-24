@@ -4291,6 +4291,11 @@ __global__ void gemv_q4k_kernel(const float* __restrict__ x,
 
 // Q5_K GEMV with Q4_K's lane assignment: a lane owns four consecutive qs bytes (eight values) and the
 // four matching qh bytes, so every byte is read exactly once per row.
+// DFlash verification uses decode precision rather than quantizing activations.
+// Decode the weights once per warp for several independent token accumulators,
+// retaining the scalar kernel's FMA and reduction order for every token.
+extern "C++" {
+template<int Rows>
 __global__ void gemv_q5k_kernel(const float* __restrict__ x,
                                 const unsigned char* __restrict__ w,
                                 float* __restrict__ y,
@@ -4298,7 +4303,7 @@ __global__ void gemv_q5k_kernel(const float* __restrict__ x,
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
-    const int m = blockIdx.y;
+    const int m = blockIdx.y * Rows;
     if (n >= N || m >= M) return;
 
     const int nblocks = K / GGUF_QK_K;
@@ -4316,7 +4321,7 @@ __global__ void gemv_q5k_kernel(const float* __restrict__ x,
     const unsigned int ulo = 1u << (2 * j64);
     const unsigned int uhi = 2u << (2 * j64);
 
-    float acc = 0.0f;
+    float acc[Rows] = {};
     for (int b = 0; b < nblocks; ++b) {
         const unsigned char* block = wrow + (long)b * GGUF_Q5K_BLOCK_BYTES;
         const float d    = __half2float(*((const __half*)(block + 0)));
@@ -4331,22 +4336,27 @@ __global__ void gemv_q5k_kernel(const float* __restrict__ x,
         // 48 + b0 and 16 + off are multiples of 4, so both 32-bit loads are aligned.
         const uchar4 q = *((const uchar4*)(block + 48 + b0));
         const uchar4 h = *((const uchar4*)(block + 16 + off));
-        const float4 xlo = *((const float4*)(xrow + b * GGUF_QK_K + vlo));
-        const float4 xhi = *((const float4*)(xrow + b * GGUF_QK_K + vhi));
-
-        acc += (dl * (float)((q.x & 0xF) + ((h.x & ulo) ? 16 : 0)) - ml) * xlo.x;
-        acc += (dl * (float)((q.y & 0xF) + ((h.y & ulo) ? 16 : 0)) - ml) * xlo.y;
-        acc += (dl * (float)((q.z & 0xF) + ((h.z & ulo) ? 16 : 0)) - ml) * xlo.z;
-        acc += (dl * (float)((q.w & 0xF) + ((h.w & ulo) ? 16 : 0)) - ml) * xlo.w;
-        acc += (dh * (float)((q.x >> 4) + ((h.x & uhi) ? 16 : 0)) - mh) * xhi.x;
-        acc += (dh * (float)((q.y >> 4) + ((h.y & uhi) ? 16 : 0)) - mh) * xhi.y;
-        acc += (dh * (float)((q.z >> 4) + ((h.z & uhi) ? 16 : 0)) - mh) * xhi.z;
-        acc += (dh * (float)((q.w >> 4) + ((h.w & uhi) ? 16 : 0)) - mh) * xhi.w;
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const float* xb = xrow + r * K + b * GGUF_QK_K;
+            const float4 xlo = *((const float4*)(xb + vlo));
+            const float4 xhi = *((const float4*)(xb + vhi));
+            acc[r] += (dl * (float)((q.x & 0xF) + ((h.x & ulo) ? 16 : 0)) - ml) * xlo.x;
+            acc[r] += (dl * (float)((q.y & 0xF) + ((h.y & ulo) ? 16 : 0)) - ml) * xlo.y;
+            acc[r] += (dl * (float)((q.z & 0xF) + ((h.z & ulo) ? 16 : 0)) - ml) * xlo.z;
+            acc[r] += (dl * (float)((q.w & 0xF) + ((h.w & ulo) ? 16 : 0)) - ml) * xlo.w;
+            acc[r] += (dh * (float)((q.x >> 4) + ((h.x & uhi) ? 16 : 0)) - mh) * xhi.x;
+            acc[r] += (dh * (float)((q.y >> 4) + ((h.y & uhi) ? 16 : 0)) - mh) * xhi.y;
+            acc[r] += (dh * (float)((q.z >> 4) + ((h.z & uhi) ? 16 : 0)) - mh) * xhi.z;
+            acc[r] += (dh * (float)((q.w >> 4) + ((h.w & uhi) ? 16 : 0)) - mh) * xhi.w;
+        }
     }
 
     #pragma unroll
-    for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xFFFFFFFF, acc, s);
-    if (lane == 0) y[(long)m * N + n] = acc;
+    for (int r = 0; r < Rows; ++r) {
+        for (int s = 16; s > 0; s >>= 1) acc[r] += __shfl_down_sync(0xFFFFFFFF, acc[r], s);
+        if (lane == 0) y[(long)(m + r) * N + n] = acc[r];
+    }
 }
 
 // Q6_K GEMV, warp per output row, each byte read EXACTLY ONCE. Same reasoning as Q4_K above.
@@ -4355,6 +4365,7 @@ __global__ void gemv_q5k_kernel(const float* __restrict__ x,
 // ql[l], ql[l+32] and qh[l] together give values l, l+32, l+64, l+96 of that chunk. So a lane takes
 // one l and does both chunks -- six bytes, eight values, nothing fetched twice. All eight of its
 // 6-bit scale indices are fixed by l, so the scale lookups leave the inner loop as well.
+template<int Rows>
 __global__ void gemv_q6k_kernel(const float* __restrict__ x,
                                 const unsigned char* __restrict__ w,
                                 float* __restrict__ y,
@@ -4362,7 +4373,7 @@ __global__ void gemv_q6k_kernel(const float* __restrict__ x,
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
-    const int m = blockIdx.y;
+    const int m = blockIdx.y * Rows;
     if (n >= N || m >= M) return;
 
     const int nblocks = K / GGUF_QK_K;
@@ -4373,7 +4384,7 @@ __global__ void gemv_q6k_kernel(const float* __restrict__ x,
     const int l = lane;          // offset within the 32-wide group
     const int is = l >> 4;       // 16-value scale group, fixed for this lane
 
-    float acc = 0.0f;
+    float acc[Rows] = {};
     for (int b = 0; b < nblocks; ++b) {
         const unsigned char* block = wrow + (long)b * GGUF_Q6K_BLOCK_BYTES;
         const float d = __half2float(*((const __half*)(block + 208)));
@@ -4395,17 +4406,23 @@ __global__ void gemv_q6k_kernel(const float* __restrict__ x,
             const int q2 = (int)((a >> 4)  | (((h >> 4) & 3) << 4)) - 32;
             const int q3 = (int)((c >> 4)  | (((h >> 6) & 3) << 4)) - 32;
 
-            acc += d * (float)sc_c[is + 0] * (float)q0 * xc[l];
-            acc += d * (float)sc_c[is + 2] * (float)q1 * xc[l + 32];
-            acc += d * (float)sc_c[is + 4] * (float)q2 * xc[l + 64];
-            acc += d * (float)sc_c[is + 6] * (float)q3 * xc[l + 96];
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                acc[r] += d * (float)sc_c[is + 0] * (float)q0 * xc[r * K + l];
+                acc[r] += d * (float)sc_c[is + 2] * (float)q1 * xc[r * K + l + 32];
+                acc[r] += d * (float)sc_c[is + 4] * (float)q2 * xc[r * K + l + 64];
+                acc[r] += d * (float)sc_c[is + 6] * (float)q3 * xc[r * K + l + 96];
+            }
         }
     }
 
     #pragma unroll
-    for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xFFFFFFFF, acc, s);
-    if (lane == 0) y[(long)m * N + n] = acc;
+    for (int r = 0; r < Rows; ++r) {
+        for (int s = 16; s > 0; s >>= 1) acc[r] += __shfl_down_sync(0xFFFFFFFF, acc[r], s);
+        if (lane == 0) y[(long)(m + r) * N + n] = acc[r];
+    }
 }
+} // extern "C++"
 
 #include "gemv_multirow.cuh"
 
@@ -4714,6 +4731,8 @@ __global__ void gdn_ab_proj_partial_kernel(const float* __restrict__ x,
     const int c = blockIdx.x;
     const int z = blockIdx.y;
     const float* W = z ? wb : wa;
+    x += (long)blockIdx.z * d_model;
+    partial += (long)blockIdx.z * 2 * gridDim.x * heads;
     const int k0 = c * GDN_AB_KCHUNK;
     const int k1 = min(k0 + GDN_AB_KCHUNK, d_model);
     for (int h = threadIdx.x; h < heads; h += blockDim.x) {
@@ -4729,21 +4748,22 @@ __global__ void gdn_ab_proj_reduce_kernel(const float* __restrict__ partial,
                                           int nch, int heads) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 2 * heads) return;
+    partial += (long)blockIdx.y * 2 * nch * heads;
     const int z = i / heads;
     const int h = i - z * heads;
     float acc = 0.0f;
     for (int c = 0; c < nch; ++c) acc += partial[((long)z * nch + c) * heads + h];
-    (z ? bp : ap)[h] = acc;
+    (z ? bp : ap)[(long)blockIdx.y * heads + h] = acc;
 }
 
 // Returns 0 when it cannot run (its scratch could not be allocated), so the caller keeps cuBLAS.
-int gdn_ab_proj(const float* x, const float* wa, const float* wb, float* ap, float* bp,
-                int d_model, int heads) {
+int gdn_ab_proj_rows(const float* x, const float* wa, const float* wb, float* ap, float* bp,
+                     int d_model, int heads, int rows) {
     static float* partial = nullptr;
     static size_t partial_floats = 0;
-    if (d_model <= 0 || heads <= 0) return 0;
+    if (d_model <= 0 || heads <= 0 || rows < 1 || rows > 8) return 0;
     const int nch = (d_model + GDN_AB_KCHUNK - 1) / GDN_AB_KCHUNK;
-    const size_t need = (size_t)2 * nch * heads;
+    const size_t need = (size_t)2 * nch * heads * rows;
     if (need > partial_floats) {
         if (partial) cudaFree(partial);
         partial = nullptr;
@@ -4752,14 +4772,19 @@ int gdn_ab_proj(const float* x, const float* wa, const float* wb, float* ap, flo
         partial_floats = need;
     }
     const int threads = heads <= 32 ? 32 : (heads <= 64 ? 64 : 128);
-    gdn_ab_proj_partial_kernel<<<dim3(nch, 2), threads>>>(x, wa, wb, partial, d_model, heads);
-    gdn_ab_proj_reduce_kernel<<<(2 * heads + 127) / 128, 128>>>(partial, ap, bp, nch, heads);
+    gdn_ab_proj_partial_kernel<<<dim3(nch, 2, rows), threads>>>(x, wa, wb, partial, d_model, heads);
+    gdn_ab_proj_reduce_kernel<<<dim3((2 * heads + 127) / 128, rows), 128>>>(partial, ap, bp, nch, heads);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         printf("CUDA Error in gdn_ab_proj: %s\n", cudaGetErrorString(err));
         return 0;
     }
     return 1;
+}
+
+int gdn_ab_proj(const float* x, const float* wa, const float* wb, float* ap, float* bp,
+                int d_model, int heads) {
+    return gdn_ab_proj_rows(x, wa, wb, ap, bp, d_model, heads, 1);
 }
 
 // Fused causal conv (+ optional SiLU) for q, k and v in two launches instead of nine.
@@ -5160,7 +5185,12 @@ void gemv_q5k(const float* x, const unsigned char* w, float* y, int M, int N, in
     const int warps = 4;
     const int threads = warps * 32;
     dim3 grid((N + warps - 1) / warps, M);
-    gemv_q5k_kernel<<<grid, threads>>>(x, w, y, M, N, K);
+    if (M == 4 || M == 8)
+        gemv_q5k_kernel<4><<<dim3(grid.x, M / 4), threads>>>(x, w, y, M, N, K);
+    else if (M == 2)
+        gemv_q5k_kernel<2><<<grid.x, threads>>>(x, w, y, M, N, K);
+    else
+        gemv_q5k_kernel<1><<<grid, threads>>>(x, w, y, M, N, K);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         printf("CUDA Error in gemv_q5k: %s\n", cudaGetErrorString(err));
@@ -5200,7 +5230,12 @@ void gemv_q6k(const float* x, const unsigned char* w, float* y, int M, int N, in
     const int warps = 4;
     const int threads = warps * 32;
     dim3 grid((N + warps - 1) / warps, M);
-    gemv_q6k_kernel<<<grid, threads>>>(x, w, y, M, N, K);
+    if (M == 4 || M == 8)
+        gemv_q6k_kernel<4><<<dim3(grid.x, M / 4), threads>>>(x, w, y, M, N, K);
+    else if (M == 2)
+        gemv_q6k_kernel<2><<<grid.x, threads>>>(x, w, y, M, N, K);
+    else
+        gemv_q6k_kernel<1><<<grid, threads>>>(x, w, y, M, N, K);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         printf("CUDA Error in gemv_q6k: %s\n", cudaGetErrorString(err));
@@ -6197,3 +6232,5 @@ int draft_argmax(const float* logits, int n, int* out) {
 
 #include "qwen4_qsa_decode.cuh"
 #include "qwen4_route.cuh"
+#include "dflash2_backbone.cuh"
+#include "dflash2_select.cuh"

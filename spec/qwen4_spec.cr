@@ -460,6 +460,35 @@ private def q4k_attention_block(d : Int32, heads : Int32, kv_heads : Int32, head
 end
 
 describe "LlamaBlock#attend_cached_device_rows_selected" do
+  it "keeps independent GGUF projections bit-identical across an eight-row device verify window" do
+    pending! "no QSA decode kernels" unless SHAInet::CUDA.qwen4_qsa_decode_available?
+    d, rows = 256, 8
+    block = q4k_attention_block(d, 4, 2, 128, 42)
+    pending! "unsupported cache" unless block.qsa_decode_capable?
+    rng = Random.new(17)
+    input = Array.new(d * rows) { (rng.rand - 0.5).to_f32 }
+    # Every query sees its own causal prefix.
+    table = SHAInet::CudaMatrix.new(rows, rows + 1)
+    ptr = table.raw_data.to_unsafe.as(Pointer(Int32))
+    rows.times do |r|
+      ptr[r] = r + 1
+      (r + 1).times { |j| ptr[rows + r * rows + j] = j }
+    end
+    table.mark_host_modified!
+    table.sync_to_device!("spec")
+    addr = table.device_ptr.not_nil!.as(Pointer(Int32))
+    sel = SHAInet::CUDA::QSASelection.new(addr + rows, addr, rows)
+    result = SHAInet::CudaMatrix.new(rows, d)
+    block.attend_verify_selected(upload(input, rows, d), result, sel).should be_true
+    block.truncate_cache!(0)
+    row = SHAInet::CudaMatrix.new(1, d)
+    want = (0...rows).flat_map do |r|
+      block.attend_cached_device_selected(upload(input[r * d, d], 1, d), row, sel.row(r)).should be_true
+      download(row)
+    end
+    download(result).should eq(want)
+  end
+
   {"f16", "q4"}.each do |dtype|
     it "matches one selected row at a time (#{dtype} cache)" do
       pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_selected_attention_available?

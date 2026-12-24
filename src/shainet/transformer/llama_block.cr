@@ -425,6 +425,14 @@ module SHAInet
       attention_prefill_device_into(x, dst, sels)
     end
 
+    # For a DFlash window the indexer has already produced causal per-row
+    # cell lists on the device. Preserve the single-query projection arithmetic.
+    def attend_verify_selected(x : CudaMatrix, dst : CudaMatrix, sel : CUDA::QSASelection) : Bool
+      return false unless x.rows.in?(2..GGUFMatrix::MULTIROW_MAX_ROWS) && qsa_decode_capable?
+      return false unless {@w_q, @w_k, @w_v, @w_o, @w_gate_attn}.all?(GGUFMatrix)
+      GGUFMatrix.with_decode_rows { attention_prefill_device_into(x, dst, sel) }
+    end
+
     SELECTED_WS_FLOATS = 4_i64 * 1024 * 1024
 
     @@rsel_idx = Pointer(Int32).null
@@ -1015,7 +1023,7 @@ module SHAInet
     # and is deliberately not attempted here.
     #
     # Ordering matters and matches the host path exactly: bias, then QK-norm, then RoPE.
-    private def attention_prefill_device_core(xd : CudaMatrix, sels : Array(Array(Int32))? = nil) : CudaMatrix?
+    private def attention_prefill_device_core(xd : CudaMatrix, sels : (Array(Array(Int32)) | CUDA::QSASelection)? = nil) : CudaMatrix?
       # Any token count, including ONE. Restricting this to rows > 1 left a real hole:
       # forward_cached with a single token falls through to the host staging path, which
       # after a device prefill would index a mirror the device has moved past. While the
@@ -1145,8 +1153,11 @@ module SHAInet
         end
         Profile.measure("attn.kernels") do
           append_kv(c, base_pos)
-          if s = sels
-            attend_rows_selected(qd.device_ptr.not_nil! + off * qdim, s, off, c, scale)
+          case sels
+          when CUDA::QSASelection
+            attend_direct_selected(qd.device_ptr.not_nil! + off * qdim, sels.row(off), c, scale)
+          when Array(Array(Int32))
+            attend_rows_selected(qd.device_ptr.not_nil! + off * qdim, sels, off, c, scale)
           else
             attend_kv(qd.device_ptr.not_nil! + off * qdim, c, base_pos, heads_per_kv, scale)
           end
@@ -1199,7 +1210,7 @@ module SHAInet
 
     # Device chain wrapper: same core, and the result never leaves the card.
     private def attention_prefill_device_into(xd : CudaMatrix, dst : CudaMatrix,
-                                              sels : Array(Array(Int32))? = nil) : Bool
+                                              sels : (Array(Array(Int32)) | CUDA::QSASelection)? = nil) : Bool
       wo = @w_o
       return false unless wo.is_a?(QuantizedWeight)
       aq = attention_prefill_device_core(xd, sels)

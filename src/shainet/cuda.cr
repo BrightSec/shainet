@@ -21,6 +21,8 @@ module SHAInet
       fun cudaDeviceGetAttribute(value : Pointer(Int32), attr : Int32, device : Int32) : Int32
       fun cudaStreamCreateWithFlags(stream : Pointer(Pointer(Void)), flags : UInt32) : Int32
       fun cudaMemcpyAsync(dst : Pointer(Void), src : Pointer(Void), count : LibC::SizeT, kind : Int32, stream : Pointer(Void)) : Int32
+      fun cudaMemcpy2DAsync(dst : Pointer(Void), dpitch : LibC::SizeT, src : Pointer(Void), spitch : LibC::SizeT,
+                            width : LibC::SizeT, height : LibC::SizeT, kind : Int32, stream : Pointer(Void)) : Int32
       fun cudaEventCreateWithFlags(event : Pointer(Pointer(Void)), flags : UInt32) : Int32
       fun cudaEventRecord(event : Pointer(Void), stream : Pointer(Void)) : Int32
       fun cudaEventSynchronize(event : Pointer(Void)) : Int32
@@ -353,14 +355,7 @@ module SHAInet
 
     def gemm(handle : LibCUBLAS::Handle, a : Pointer(Float32), b : Pointer(Float32), c : Pointer(Float32),
              m : Int32, n : Int32, k : Int32, lda : Int32, ldb : Int32, ldc : Int32)
-      alpha = 1.0_f32
-      beta = 0.0_f32
-      LibCUBLAS.cublasSgemm_v2(handle,
-        Operation::N.value, Operation::N.value,
-        m, n, k,
-        pointerof(alpha), a, lda,
-        b, ldb,
-        pointerof(beta), c, ldc)
+      gemm_accumulate(handle, a, b, c, m, n, k, lda, ldb, ldc, 1.0_f32, 0.0_f32)
     end
 
     # C = A^T * B with A and B column-major, which is what a row-major
@@ -601,6 +596,16 @@ module SHAInet
 
     def gemm_accumulate(handle : LibCUBLAS::Handle, a : Pointer(Float32), b : Pointer(Float32), c : Pointer(Float32),
                         m : Int32, n : Int32, k : Int32, lda : Int32, ldb : Int32, ldc : Int32, alpha : Float32, beta : Float32)
+      # cuBLAS switches reduction algorithms with the window width. Keep
+      # GDN gates and router logits on the single-token reduction in verify.
+      if n > 1 && GGUFMatrix.decode_rows?
+        n.times do |row|
+          status = LibCUBLAS.cublasSgemm_v2(handle, Operation::N.value, Operation::N.value,
+            m, 1, k, pointerof(alpha), a, lda, b + row * ldb, ldb, pointerof(beta), c + row * ldc, ldc)
+          return status unless status.zero?
+        end
+        return 0
+      end
       LibCUBLAS.cublasSgemm_v2(handle,
         Operation::N.value, Operation::N.value,
         m, n, k,

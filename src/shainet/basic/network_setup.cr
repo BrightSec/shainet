@@ -83,7 +83,11 @@ module SHAInet
       @mtp_auto = false
       GatedDeltaNetBlock.verify = true
       begin
-        run(tokens, stealth: true, return_matrix: true).as(SimpleMatrix)
+        if dflash?
+          GGUFMatrix.with_decode_rows { run(tokens, stealth: true, return_matrix: true).as(SimpleMatrix) }
+        else
+          run(tokens, stealth: true, return_matrix: true).as(SimpleMatrix)
+        end
       ensure
         GatedDeltaNetBlock.verify = false
         @all_logits = prev_all
@@ -109,6 +113,18 @@ module SHAInet
     # Positions the attention caches hold (0 for a network without one).
     def cached_positions : Int32
       llama_cache_blocks.first?.try(&.cached_length) || 0
+    end
+
+    def dflash? : Bool
+      !!@qwen4.try(&.dflash)
+    end
+
+    def draft_tokens(token : Int32, k : Int32) : Array(Int32)
+      if flash = @qwen4.try(&.dflash)
+        raise "DFlash2 context out of step" unless flash.length == cached_positions
+        return Profile.measure("dflash2.draft") { flash.draft(token, k, embedding_layer.not_nil!, @lm_head_q.not_nil!) }
+      end
+      mtp_draft(token, k)
     end
 
     # Draft up to `k` tokens after `token` (sampled, not yet run by the trunk) with the MTP head,
@@ -394,6 +410,10 @@ module SHAInet
       hs = snap.mtp
       return false unless head.nil? == hs.nil?
       return false unless @qwen4.nil? == snap.qwen4.nil?
+      if qs = snap.qwen4
+        return false unless dflash? == !qs.dflash.nil?
+        return false if (flash = qs.dflash) && !flash.valid?(qs.history.size)
+      end
       return false if head && hs && !mtp_can_restore?(head, hs)
       blocks.each_with_index { |b, i| b.restore_kv!(snap.kv[i]) }
       gdns.each_with_index { |g, i| g.restore_state!(snap.gdn[i]) }

@@ -90,6 +90,25 @@ module SHAInet
       free!
     end
 
+    # Draft width must not change the target's decision by quantizing the
+    # activations only when there are two or more rows to verify.
+    @[ThreadLocal]
+    @@decode_rows = false
+
+    def self.decode_rows? : Bool
+      @@decode_rows
+    end
+
+    def self.with_decode_rows(&)
+      prev = @@decode_rows
+      @@decode_rows = true
+      begin
+        yield
+      ensure
+        @@decode_rows = prev
+      end
+    end
+
     # y[M,N] = x[M,K] * dequant(W[N,K]) into a caller-provided result buffer.
     # result must be [x.rows, cols].
     def gemv_into(x : CudaMatrix, result : CudaMatrix) : CudaMatrix
@@ -108,7 +127,7 @@ module SHAInet
       # 2-8 rows (a speculative verify pass, a short tool result): one read of the weight for all
       # rows, from int8 activations. The batched path below costs a weight decode plus a tensor-core
       # tile sized for hundreds of rows, which at these sizes is several decode steps' worth.
-      if x.rows > 1 && multirow?(x.rows) &&
+      if !@@decode_rows && x.rows > 1 && multirow?(x.rows) &&
          CUDA.gemv_mr(@ggml_type.value.to_i32, x.device_ptr.not_nil!, @dev_ptr,
            result.device_ptr.not_nil!, x.rows, @cols, @rows)
         result.mark_device_dirty!
@@ -120,7 +139,7 @@ module SHAInet
       # the whole weight per token and reuses nothing -- measured flat at 0.54 ms/token from M=1 to
       # M=256 on a 47.8 MB Q4_K weight, i.e. 54 GB of reads for a 1200-token prefill of ONE matmul.
       # Dequantizing once into a scratch tile and letting cuBLAS do the GEMM reads the weight once.
-      if x.rows > 1 && gemm_capable?
+      if !@@decode_rows && x.rows > 1 && gemm_capable?
         return gemm_into(x, result)
       end
 
@@ -431,7 +450,7 @@ module SHAInet
       @@shared_src = x.device_ptr || Pointer(Float32).null
       @@shared_ready = false
       begin
-        if x.rows > 1 && x.rows <= MULTIROW_MAX_ROWS && @@multirow
+        if !@@decode_rows && x.rows > 1 && x.rows <= MULTIROW_MAX_ROWS && @@multirow
           CUDA.gemv_mr_share { yield }
         else
           yield
@@ -513,7 +532,7 @@ module SHAInet
     def gemm_into_swiglu(gate : CudaMatrix, up : CudaMatrix, result : CudaMatrix) : Bool
       return false unless gate.rows > 1 && MMQ_TYPES.includes?(@ggml_type) && GGUFMatrix.mmq?
       # A few rows go through swiglu_forward and gemv_into, which takes the multi-row GEMV.
-      return false if multirow?(gate.rows)
+      return false if @@decode_rows || multirow?(gate.rows)
       return false if MMQ_S16_TYPES.includes?(@ggml_type) && !MMQ_S16_ON
       k = @rows
       m = gate.rows

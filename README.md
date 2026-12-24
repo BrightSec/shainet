@@ -242,6 +242,40 @@ kept far less often). Measured on an RTX 4090 Laptop at a 16K context over 256 t
 of a chat answer: 52 tok/s without MTP and 63 tok/s with it, 85% of drafts kept. A
 1500-token prefill takes about 6.5 s.
 
+**Optional DFlash 2 block drafting:** for Qwen4-35B-A3B GGUF on Ampere or
+newer, the agent and OpenAI server can use the BF16
+[RadixArk sidecar](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+instead of MTP. Download `config.json` and `model.safetensors` into one directory.
+No Python or second target model is needed at runtime. For example, with the
+Hugging Face CLI:
+
+```sh
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+  --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
+  --local-dir "$HOME/models/qwen4/dflash2"
+./build_cuda_kernels.sh
+crystal build --release -Denable_cuda examples/agent.cr -o agent
+LD_LIBRARY_PATH=. SHAINET_DFLASH2="$HOME/models/qwen4/dflash2" \
+  SHAINET_SPEC_STATS=1 ./agent /path/to/model.gguf
+```
+
+The sidecar takes about 0.9 GiB of VRAM including scratch and a separate
+2,048-position sliding cache. It is allocated before sizing the expert cache.
+It predicts seven proposals in parallel; `SHAINET_SPEC_K` controls how many
+the target verifies (1-7, default 3 with DFlash 2). Wider windows cost more
+when the target rejects early. Try 7 on predictable output and compare
+**decode tok/s**, not just drafts kept. An explicit `SHAINET_SPEC_K=0` disables
+both drafters. Unset `SHAINET_DFLASH2` to return to MTP; do not set both
+`SHAINET_MTP` and `SHAINET_DFLASH2`.
+
+The selector proposes a greedy path through 16 candidates per position.
+The target still samples each row using its own settings and accepts only
+matching tokens, not the selector's probabilities. This is not the sampling
+algorithm or the NVFP4 target used for the model card benchmarks. The
+sidecar is experimental; it can be slower than MTP. For a greedy comparison,
+set `SHAINET_AGENT_GREEDY=1` (top-k 1) or use `temperature: 0` on the server.
+The agent's normal sampling settings are unchanged unless you opt in.
+
 The attention layers use QSA: past 2051 tokens, each token attends only to the
 top 512 blocks of 4 keys chosen by the indexer, plus its own unfinished block.
 Shorter contexts are dense, which is exact. The agent and the OpenAI server switch

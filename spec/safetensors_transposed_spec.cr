@@ -42,6 +42,25 @@ def st_bf16_body(vals : Array(Float32)) : Bytes
 end
 
 describe "SafeTensors#read_matrix_transposed" do
+  it "streams raw BF16 bytes through a small reusable buffer without reading past the tensor" do
+    body = st_bf16_body([1.5_f32, -4_f32, 0.5_f32, 100_f32])
+    path = File.tempname("st-raw", ".safetensors")
+    begin
+      st_write(path, "w", "BF16", [2, 2], body)
+      sf = SHAInet::SafeTensors::File.new(path)
+      begin
+        chunks = [] of Bytes
+        sf.each_raw_chunk("w", Bytes.new(3)) { |chunk| chunks << chunk.dup }
+        chunks.should eq([body[0, 3], body[3, 3], body[6, 2]])
+        expect_raises(ArgumentError) { sf.each_raw_chunk("w", Bytes.empty) { } }
+      ensure
+        sf.close
+      end
+    ensure
+      File.delete?(path)
+    end
+  end
+
   it "decodes signed F16 subnormals at their IEEE-754 scale in every reader" do
     bits = [0x0001_u16, 0x03ff_u16, 0x8001_u16, 0x83ff_u16, 0x0400_u16, 0x3c00_u16]
     expected = [2.0 ** -24, 1023.0 * (2.0 ** -24), -(2.0 ** -24),

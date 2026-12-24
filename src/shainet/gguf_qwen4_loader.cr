@@ -94,6 +94,17 @@ module SHAInet
       emb_layer = net.hidden_layers.find(&.is_a?(EmbeddingLayer)).as(EmbeddingLayer)
       emb = t.call("token_embd.weight")
       vocab = emb.info.shape[1].to_i32
+      speculate = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 1) > 0
+      flash_dir = ENV["SHAINET_DFLASH2"]? if speculate
+      if flash_dir
+        raise ArgumentError.new("choose only one of SHAINET_MTP and SHAINET_DFLASH2") if ENV["SHAINET_MTP"]?
+        unless d == DFlash2::WIDTH && vocab == DFlash2::VOCAB && n_layers == 40 &&
+               t.call("output.weight").info.shape == [d, vocab] && ENV["SHAINET_QWEN4_DEVICE"]? != "0"
+          raise ArgumentError.new("DFlash2 requires Qwen4-35B-A3B with the device path enabled")
+        end
+        # Allocate before sizing the expert cache, and fail early on a bad checkpoint.
+        flash = DFlash2.load(File.expand_path(flash_dir, home: true))
+      end
       emb_layer.row_embedding = {emb.file.tensor_ptr(emb.info).not_nil!, emb.info.type, vocab, d}
       emb_layer.embeddings = SimpleMatrix.new(1, d)
 
@@ -148,7 +159,7 @@ module SHAInet
       # The MTP block (blk.<n_layers>), unless speculation is off. Its experts share the cache budget.
       mtp_layer = nil
       mp = "blk.#{n_layers}"
-      if nextn > 0 && ENV["SHAINET_SPEC_K"]? != "0" && tensors.has_key?("#{mp}.nextn.eh_proj.weight")
+      if !flash_dir && nextn > 0 && speculate && tensors.has_key?("#{mp}.nextn.eh_proj.weight")
         mtp_layer = build_layer.call(n_layers)
       end
       head = Qwen4Stack::HC.new(f32.call("output_hc_norm.weight"), dev.call("output_hc_down.weight"),
@@ -179,14 +190,16 @@ module SHAInet
                   # grouped expert GEMMs with their two expert copy buffers (GGUFMoEGrouped) and the
                   # batched QSA rows. The MTP head catches up 256 rows at a time
                   # (Qwen4MTP::CATCH_UP_ROWS) with buffers of its own.
-                  kv + (672_i64 + chunk // 4 + (mtp_layer ? 128 : 0)) * 1024 * 1024
+                  # A wide verify leaves per-layer GDN and pair buffers live when the next
+                  # agent turn prefills. Leave room for both and the dynamic vision projector.
+                  kv + (672_i64 + chunk // 4 + (flash_dir ? 640 : mtp_layer ? 128 : 0)) * 1024 * 1024
                 end
       Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
 
       qwen4_place_experts(expert_tensors, n_exp, reserve)
       files.each(&.normal_access!)
 
-      stack = Qwen4Stack.new(d, hc, eps, layers, head)
+      stack = Qwen4Stack.new(d, hc, eps, layers, head, flash)
       @@qwen4_mtp = nil
       if ml = mtp_layer
         stack.mtp_layer = ml

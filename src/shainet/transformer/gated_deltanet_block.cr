@@ -525,8 +525,14 @@ module SHAInet
       bp = resident_buf(:bp, seq, @num_v_heads)
       # One token: a dedicated kernel computes both projections in one pass. cuBLAS takes ~31 us
       # per call at this shape, 96 calls a token across the stack.
-      ab_done = seq == 1 && CUDA.gdn_ab_proj(xd.device_ptr.not_nil!, wa.device_ptr.not_nil!,
-        wb.device_ptr.not_nil!, ap.device_ptr.not_nil!, bp.device_ptr.not_nil!, @d_model, @num_v_heads)
+      ab_done = if verify && GGUFMatrix.decode_rows?
+                  # Match the scalar reduction even for a full DFlash window.
+                  CUDA.dflash2_gates(xd.device_ptr.not_nil!, wa.device_ptr.not_nil!, wb.device_ptr.not_nil!,
+                    ap.device_ptr.not_nil!, bp.device_ptr.not_nil!, @d_model, @num_v_heads, seq)
+                else
+                  seq == 1 && CUDA.gdn_ab_proj(xd.device_ptr.not_nil!, wa.device_ptr.not_nil!,
+                    wb.device_ptr.not_nil!, ap.device_ptr.not_nil!, bp.device_ptr.not_nil!, @d_model, @num_v_heads)
+                end
       unless ab_done
         h = GatedDeltaNetBlock.shared_cublas
         # ap is row-major [seq, heads], i.e. column-major [heads, seq]; w_alpha is row-major

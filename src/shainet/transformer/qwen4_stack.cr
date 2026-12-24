@@ -1,4 +1,5 @@
 require "./quantized_projection"
+require "./dflash2"
 require "../qwen4_qsa_decode"
 
 module SHAInet
@@ -424,6 +425,8 @@ module SHAInet
     getter head : HC
     # Every token the stack has seen in this sequence, for the PLE n-gram window.
     getter history : Array(Int32) = [] of Int32
+    getter dflash : DFlash2?
+    @saved_dflash : DFlash2::Snapshot?
     @saved_history : Int32? = nil
     # Position a pending verify pass started at (see commit_verify!).
     @verify_start : Int32? = nil
@@ -440,7 +443,7 @@ module SHAInet
     property mtp_enorm : Array(Float32)? = nil
     property mtp_hnorm : Array(Float32)? = nil
 
-    def initialize(@d : Int32, @hc : Int32, @eps : Float32, @layers : Array(Layer), @head : HC)
+    def initialize(@d : Int32, @hc : Int32, @eps : Float32, @layers : Array(Layer), @head : HC, @dflash : DFlash2? = nil)
       super(@d, SHAInet.none)
     end
 
@@ -478,6 +481,9 @@ module SHAInet
       self.images = nil if @images
       @history.clear
       @saved_history = nil
+      @verify_start = nil
+      @dflash.try(&.clear!)
+      @saved_dflash = nil
       @layers.each do |l|
         case m = l.mixer
         when GatedDeltaNetBlock then m.clear_cache!
@@ -501,12 +507,18 @@ module SHAInet
     def save_state!
       gdn_blocks.each(&.save_state!)
       @saved_history = @history.size
+      @saved_dflash = @dflash.try(&.snapshot)
       @layers.each { |l| l.ple.try { |p| p.saved_hist = p.hist.dup } }
     end
 
     def restore_saved_state! : Bool
       n = @saved_history
       return false unless n && n <= @history.size
+      if flash = @dflash
+        snap = @saved_dflash
+        return false unless snap && snap.length == n
+        flash.restore!(snap)
+      end
       gdn_blocks.each(&.restore_saved_state!)
       @history = @history[0, n]
       @layers.each(&.qsa.try(&.truncate!(n)))
@@ -517,6 +529,7 @@ module SHAInet
     def drop_saved_state!
       gdn_blocks.each(&.drop_saved_state!)
       @saved_history = nil
+      @saved_dflash = nil
       @layers.each(&.ple.try(&.saved_hist=(nil)))
     end
 
@@ -528,22 +541,27 @@ module SHAInet
       getter qsa : Array({Array(Float32), Int32, Array(Float32)}?)
       getter history : Array(Int32)
       getter images : Qwen4Images?
+      getter dflash : DFlash2::Snapshot?
 
-      def initialize(@gdn, @ple, @qsa, @history, @images = nil)
+      def initialize(@gdn, @ple, @qsa, @history, @images = nil, @dflash = nil)
       end
 
       def bytes : Int64
         gdn.sum(&.bytes) + ple.sum { |p| (p.try(&.size) || 0).to_i64 * 4 } +
-          qsa.sum { |q| q ? (q[0].size + q[2].size).to_i64 * 4 : 0_i64 } + history.size.to_i64 * 4
+          qsa.sum { |q| q ? (q[0].size + q[2].size).to_i64 * 4 : 0_i64 } + history.size.to_i64 * 4 +
+          (dflash.try(&.bytes) || 0_i64)
       end
     end
 
     def snapshot : Snapshot
       Snapshot.new(gdn_blocks.map(&.snapshot_state), @layers.map(&.ple.try(&.hist.dup)),
-        @layers.map { |l| l.qsa.try { |q| {q.raw.dup, q.n_pooled, q.pooled_host} } }, @history.dup, @images)
+        @layers.map { |l| l.qsa.try { |q| {q.raw.dup, q.n_pooled, q.pooled_host} } }, @history.dup, @images, @dflash.try(&.snapshot))
     end
 
     def restore!(snap : Snapshot) : Nil
+      @dflash.try(&.restore!(snap.dflash.not_nil!))
+      @saved_dflash = nil
+      @verify_start = nil
       self.images = snap.images
       gdn_blocks.each_with_index { |g, i| g.restore_state!(snap.gdn[i]) }
       @layers.each_with_index do |l, i|
@@ -564,6 +582,7 @@ module SHAInet
     def commit_verify!(keep : Int32) : Nil
       start = @verify_start
       return unless start
+      @dflash.try(&.commit(start, @history.size - start, keep))
       @verify_start = nil
       w = @hc * @d
       @history.truncate(0, start + keep)
@@ -688,6 +707,7 @@ module SHAInet
       raise ArgumentError.new("#{tokens.size} tokens for #{t} embedding rows") unless tokens.size == t
       @images.try(&.inject!(emb, cached_length))
       return forward_device(emb, tokens) if device_capable?
+      raise "DFlash2 requires the Qwen4 device path" if @dflash
       forward_host(emb, tokens)
     end
 
@@ -771,6 +791,7 @@ module SHAInet
           dev_tap("ple_out-#{il}", res)
         end
         mixed, wts = Profile.measure("qwen4.hc_mix") { hc_mix_device(l.attn_hc, res, t) }
+        @dflash.try(&.capture(il, mixed))
         blk = Profile.measure(l.mixer.is_a?(GatedDeltaNetBlock) ? "qwen4.gdn" : "qwen4.attn") { mixer_device(l, mixed) }
         dev_tap(l.mixer.is_a?(GatedDeltaNetBlock) ? "linear_attn_out-#{il}" : "attn_output-#{il}", blk)
         Profile.measure("qwen4.hc_combine") { combine_device(res, blk, wts, t) }
@@ -782,6 +803,7 @@ module SHAInet
         dev_tap("l_last-#{il}", res)
       end
 
+      @dflash.try(&.commit(start, t, t)) unless GatedDeltaNetBlock.verify?
       @last_wide = to_host(res) if @keep_wide
       mixed, _ = hc_mix_device(@head, res, t)
       out_rows = to_host(mixed)
@@ -885,6 +907,9 @@ module SHAInet
       sel = if sparse <= GGUFMatrix::MULTIROW_MAX_ROWS && block.qsa_decode_capable?
               qsa.select_device(qd, split, start, dconst(qsa.q_norm))
             end
+      if @dflash && sel && split.zero? && GatedDeltaNetBlock.verify?
+        return true if block.attend_verify_selected(x, dst, sel)
+      end
       qd.sync_from_device!("qsa_q") if !sel && qd.device_dirty?
       xr = t == 1 ? x : dbuf(:qsa_xr, 1, @d)
       dr = t == 1 ? dst : dbuf(:qsa_dr, 1, @d)
