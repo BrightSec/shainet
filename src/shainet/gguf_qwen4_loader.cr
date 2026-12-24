@@ -196,7 +196,7 @@ module SHAInet
                 end
       Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
 
-      qwen4_place_experts(expert_tensors, n_exp, reserve)
+      qwen4_place_experts(expert_tensors, n_exp, reserve, !flash.nil?)
       files.each(&.normal_access!)
 
       stack = Qwen4Stack.new(d, hc, eps, layers, head, flash)
@@ -375,10 +375,10 @@ module SHAInet
     end
 
     # Give every layer a device cache of its routed experts, all of the same share of the free VRAM:
-    # all 256 when they fit, otherwise the least recently used expert is replaced on a miss and read
-    # from the mmap (GGUFExpertCache). `reserve` is VRAM kept free for the KV cache and workspaces;
+    # all 256 when they fit, otherwise load misses from the mmap or a pinned
+    # mirror (GGUFExpertCache). `reserve` is VRAM kept free for the KV cache and workspaces;
     # SHAINET_QWEN4_EXPERT_CACHE_MB caps the experts' share.
-    private def self.qwen4_place_experts(layers : Array({MoEFF, Array(Qwen4Tensor)}), n_exp : Int32, reserve : Int64)
+    private def self.qwen4_place_experts(layers : Array({MoEFF, Array(Qwen4Tensor)}), n_exp : Int32, reserve : Int64, dflash : Bool)
       return if layers.empty?
       free = CUDA.fully_available? ? (CUDA.memory_info.try(&.[:free]).try(&.to_i64) || 0_i64) : 0_i64
       budget = free - reserve
@@ -395,6 +395,7 @@ module SHAInet
       # down to a whole expert in every layer so we never exceed the budget.
       pin_count = (Math.min(pin_mb * 1024 * 1024, total) // (total // n_exp)).to_i32
       device_route = ENV.fetch("SHAINET_QWEN4_DEVICE_ROUTING", "1") != "0"
+      reuse = dflash && device_route && ENV.fetch("SHAINET_QWEN4_EXPERT_REUSE", "1") != "0"
       routed = 0
       @@qwen4_caches.clear
       layers.each do |(moe, ts)|
@@ -403,7 +404,7 @@ module SHAInet
           GGUFExpertCache::Part.new(x.info.shape[0].to_i32, x.info.shape[1].to_i32, x.info.type,
             x.file.tensor_ptr(x.info).not_nil!, x.info.byte_size // n_exp.to_u64)
         end
-        cache = GGUFExpertCache.new(parts, n_exp, slots, pin_count)
+        cache = GGUFExpertCache.new(parts, n_exp, slots, pin_count, reuse: reuse)
         if pin_count > 0 && !cache.full? && cache.pinned_bytes.zero?
           Log.warn { "gguf: could not pin Qwen4 experts; using mmap for remaining layers" }
           pin_count = 0
@@ -419,14 +420,18 @@ module SHAInet
           ex.up_proj = w[1]
           ex.down_proj = w[2]
         end
-        routed += 1 if device_route && moe.enable_device_routing(cache)
+        if device_route && moe.enable_device_routing(cache)
+          routed += 1
+        else
+          cache.use_host_routing!
+        end
         @@qwen4_caches << cache
       end
       Log.info do
         "gguf: qwen4exp experts: #{cached // (1024 * 1024)} of #{total // (1024 * 1024)} MB cached on the device " \
         "(#{(100.0 * cached / total).round(1)}%, #{(frac * n_exp).floor.to_i.clamp(min_slots, n_exp)} of #{n_exp} per layer), " \
         "#{@@qwen4_caches.sum(&.pinned_bytes) // (1024 * 1024)} MiB pinned in RAM, " \
-        "#{routed}/#{layers.size} layers with device routing"
+        "#{routed}/#{layers.size} layers with device routing, #{@@qwen4_caches.count(&.reuse?)} with prompt seeding"
       end
     end
 
@@ -450,6 +455,12 @@ module SHAInet
     # {hits, misses, streamed} for the last Qwen4 model loaded.
     def self.qwen4_expert_cache_stats : {UInt64, UInt64, UInt64}
       {@@qwen4_caches.sum(&.hits), @@qwen4_caches.sum(&.misses), @@qwen4_caches.sum(&.streamed)}
+    end
+
+    # Weight payload only: excludes initial seeding, prefill staging and bus
+    # overhead. Different layers can use different quantization formats.
+    def self.qwen4_expert_fill_bytes : UInt64
+      @@qwen4_caches.sum { |cache| cache.misses * (cache.device_bytes // cache.n_slots) }
     end
   end
 end

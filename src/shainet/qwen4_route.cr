@@ -3,7 +3,14 @@ module SHAInet
     alias RouteProc = Proc(Pointer(Float32), Pointer(Int32), Pointer(UInt64), Int32, Int32, Int32,
                            Pointer(UInt8), Pointer(UInt8), Pointer(UInt8), Pointer(UInt8), Int32, Int32, Int32, Int32)
     @@route : RouteProc?
+    alias ReuseProc = Proc(Pointer(Float32), Pointer(Int32), Pointer(UInt64), Int32, Int32, Int32,
+                           Pointer(UInt8), Pointer(UInt8), Pointer(UInt8), Pointer(UInt8), Int32, Int32, Int32, Pointer(Void), Int32)
+    @@route_reuse : ReuseProc?
+    @@route_stream = Pointer(Void).null
+    @@route_ready = Pointer(Void).null
+    @@route_done = Pointer(Void).null
     @@route_checked = false
+    @@reuse_checked = false
 
     def qwen4_route_available? : Bool
       return false unless moe_pairs_available?
@@ -11,16 +18,47 @@ module SHAInet
         unless @@route_checked
           cap = load_kernel_proc("qwen4_route_available", Proc(Int32))
           @@route = load_kernel_proc("qwen4_route", RouteProc) if cap && cap.call != 0
+          @@route_reuse = load_kernel_proc("qwen4_route_reuse", ReuseProc) if @@route
           @@route_checked = true
         end
       {% end %}
       !@@route.nil?
     end
 
+    def qwen4_route_reuse_available? : Bool
+      return false unless qwen4_route_available? && @@route_reuse
+      unless @@reuse_checked
+        @@reuse_checked = true
+        @@route_stream = stream_create_non_blocking
+        return false if @@route_stream.null?
+        @@route_ready = event_create
+        @@route_done = event_create
+      end
+      !@@route_stream.null? && !@@route_ready.null? && !@@route_done.null?
+    end
+
     def qwen4_route(logits, meta, state, rows, experts, slots, pools, backing, gate, up, down)
-      fn = @@route || raise "Qwen4 device routing unavailable"
-      fn.call(logits, meta, state, rows, experts, slots, pools[0], pools[1], pools[2], backing, gate, up, down) != 0 ||
-        raise "Qwen4 device routing failed"
+      qwen4_route(logits, meta, state, rows, experts, slots, pools, backing, gate, up, down, false) { }
+    end
+
+    def qwen4_route(logits, meta, state, rows, experts, slots, pools, backing, gate, up, down, reuse : Bool, &)
+      args = {logits, meta, state, rows, experts, slots, pools[0], pools[1], pools[2], backing, gate, up, down}
+      unless reuse
+        fn = @@route || raise "Qwen4 device routing unavailable"
+        raise "Qwen4 device routing failed" if fn.call(*args).zero?
+        return
+      end
+      # Order cache mutation after the router and all earlier readers, then
+      # let the shared expert run while the routed weights cross PCIe.
+      stream = @@route_stream
+      event_record(@@route_ready) && stream_wait_event(stream, @@route_ready) || raise "Qwen4 route fork failed"
+      begin
+        raise "Qwen4 device routing failed" if @@route_reuse.not_nil!.call(*args, stream).zero?
+        yield
+      ensure
+        event_record(@@route_done, stream) && stream_wait_event(Pointer(Void).null, @@route_done) ||
+          raise "Qwen4 route join failed"
+      end
     end
   end
 end

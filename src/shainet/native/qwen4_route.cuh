@@ -7,6 +7,7 @@ struct Qwen4ExpertPools {
     unsigned char* device[3];
     const unsigned char* host[3];
     int bytes[3];
+    bool reuse;
 };
 
 using RouteWord = unsigned long long;
@@ -20,7 +21,9 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
     auto ptrs = reinterpret_cast<unsigned char**>(meta + 3 * np);
     int* copies = reinterpret_cast<int*>(ptrs + 3 * np);
     __shared__ int selected[64], slot_of[256], owner[256];
+    __shared__ unsigned needed[8];
     __shared__ RouteWord stamp[256];
+    if (tid < 8) needed[tid] = 0;
     if (tid < ne) slot_of[tid] = -1;
     __syncthreads();
     if (tid < slots) {
@@ -37,6 +40,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
             v[j] = e < ne && !isnan(scores[e]) ? scores[e] : -CUDART_INF_F;
         }
         unsigned used = 0;
+        int pick = 0;
         double w = 0.0;
         float peak = 0.0f;
         for (int k = 0; k < 8; ++k) {
@@ -61,6 +65,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
             if (lane == id % 32) used |= 1u << (id / 32);
             if (k == 0) peak = best;
             if (lane == k) {
+                pick = id;
                 selected[row * 8 + k] = id;
                 w = exp((double)best - (double)peak);
             }
@@ -68,6 +73,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
         double sum = 0.0;
         for (int k = 0; k < 8; ++k) sum += __shfl_sync(mask, w, k);
         if (lane < 8) {
+            if (pools.reuse) atomicOr(needed + pick / 32, 1u << (pick % 32));
             const int p = row * 8 + lane;
             meta[p] = row;
             meta[np + p] = p;
@@ -76,18 +82,21 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
     }
     __syncthreads();
 
-    // A window has at most `slots` entries. Touch each in order so a later
-    // miss cannot evict a pointer already published for this window.
+    // Protect all selections before the first eviction. This also avoids
+    // copying a resident expert that happens to occur late in this window.
     if (tid < 32) {
         const RouteWord clock = state[0];
         int ncopy = 0;
         for (int p = 0; p < np; ++p) {
             const int e = selected[p];
             int s = slot_of[e];
+            const bool missed = s < 0;
             if (s < 0) {
                 RouteWord age = ~0ull;
                 int victim = 256;
                 for (int j = lane; j < slots; j += 32) {
+                    const int id = owner[j];
+                    if (pools.reuse && (needed[id / 32] & (1u << (id % 32)))) continue;
                     if (stamp[j] < age) {
                         age = stamp[j];
                         victim = j;
@@ -110,7 +119,15 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
                 }
                 ++ncopy;
             }
-            if (lane == 0) stamp[s] = clock + p + 1;
+            // A first touch may be a rejected draft. Admit it behind recent
+            // hits, but promote it immediately on reuse. At most np <= slots
+            // distinct IDs are protected; a victim exists on every miss.
+            if (lane == 0) {
+                RouteWord now = clock + p + 1;
+                const RouteWord probation = 3 * slots;
+                if (pools.reuse && missed && now > probation) now -= probation;
+                stamp[s] = now;
+            }
             if (lane < 3) ptrs[np * lane + p] = pools.device[lane] + (long long)s * pools.bytes[lane];
             __syncwarp();
         }
@@ -129,7 +146,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
 }
 
 // Read only missing experts through mapped pinned memory. No host round trip
-// for the count or addresses. All consumers are later on the same stream.
+// for the count or addresses. Consumers wait for the fill before taking a slot.
 __global__ void qwen4_fill_kernel(int* meta, int np, Qwen4ExpertPools pools) {
     auto ptrs = reinterpret_cast<unsigned char**>(meta + 3 * np);
     const int* copies = reinterpret_cast<const int*>(ptrs + 3 * np);
@@ -151,18 +168,34 @@ extern "C" int qwen4_route_available() {
            cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, dev) == cudaSuccess && mapped;
 }
 
-extern "C" int qwen4_route(const float* logits, int* meta, RouteWord* state,
-                            int rows, int ne, int slots, unsigned char* gate, unsigned char* up,
-                            unsigned char* down, const unsigned char* backing, int bg, int bu, int bd) {
+static int qwen4_plan(const float* logits, int* meta, RouteWord* state,
+                      int rows, int ne, int slots, unsigned char* gate, unsigned char* up,
+                      unsigned char* down, const unsigned char* backing, int bg, int bu, int bd,
+                      bool reuse, cudaStream_t stream) {
     if (rows < 1 || rows > 8 || slots < rows * 8 || slots > ne || ne > 256 ||
         bg <= 0 || bu <= 0 || bd <= 0 || ((bg | bu | bd) & 15) || (!backing && slots < ne)) return 0;
-    Qwen4ExpertPools pools = {{gate, up, down}, {backing, nullptr, nullptr}, {bg, bu, bd}};
+    Qwen4ExpertPools pools = {{gate, up, down}, {backing, nullptr, nullptr}, {bg, bu, bd}, reuse};
     if (backing) {
         pools.host[1] = backing + (long long)ne * bg;
         pools.host[2] = pools.host[1] + (long long)ne * bu;
     }
-    qwen4_route_kernel<<<1, 256>>>(logits, meta, state, rows, ne, slots, pools);
+    qwen4_route_kernel<<<1, 256, 0, stream>>>(logits, meta, state, rows, ne, slots, pools);
     if (cudaGetLastError() != cudaSuccess) return 0;
-    if (slots < ne) qwen4_fill_kernel<<<dim3(128, 3), 256>>>(meta, rows * 8, pools);
+    // A smaller grid can still saturate the host link while leaving SMs for
+    // the independent shared expert on the default stream.
+    if (slots < ne) qwen4_fill_kernel<<<dim3(stream ? 32 : 128, 3), 256, 0, stream>>>(meta, rows * 8, pools);
     return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" int qwen4_route(const float* logits, int* meta, RouteWord* state,
+                            int rows, int ne, int slots, unsigned char* gate, unsigned char* up,
+                            unsigned char* down, const unsigned char* backing, int bg, int bu, int bd) {
+    return qwen4_plan(logits, meta, state, rows, ne, slots, gate, up, down, backing, bg, bu, bd, false, nullptr);
+}
+
+extern "C" int qwen4_route_reuse(const float* logits, int* meta, RouteWord* state,
+                                  int rows, int ne, int slots, unsigned char* gate, unsigned char* up,
+                                  unsigned char* down, const unsigned char* backing, int bg, int bu, int bd,
+                                  cudaStream_t stream) {
+    return qwen4_plan(logits, meta, state, rows, ne, slots, gate, up, down, backing, bg, bu, bd, true, stream);
 }

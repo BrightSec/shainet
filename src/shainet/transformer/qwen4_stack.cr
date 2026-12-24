@@ -984,11 +984,18 @@ module SHAInet
       dst.mark_device_dirty!
     end
 
+    private def shared_expert(l : Layer, x : CudaMatrix) : CudaMatrix
+      sh = dbuf(:shared, x.rows, @d)
+      x.rows == 1 ? l.shared.forward_device(x, sh) : l.shared.forward_device_batch(x, sh)
+    end
+
     # Routed experts plus the sigmoid-gated shared expert, on the device.
     private def moe_device(l : Layer, x : CudaMatrix) : CudaMatrix
       t = x.rows
+      shared = nil.as(CudaMatrix?)
       moe_out = Profile.measure("qwen4.moe_routed") do
-        if pairs = l.moe.forward_device_pairs(x)
+        pairs = l.moe.forward_device_pairs(x) { shared = shared_expert(l, x) }
+        if pairs
           pairs
         elsif t == 1 && l.moe.device_row_capable?
           l.moe.forward_device_row(x)
@@ -1001,12 +1008,7 @@ module SHAInet
         end
       end
       Profile.measure("qwen4.moe_shared") do
-        sh = dbuf(:shared, t, @d)
-        if t == 1
-          l.shared.forward_device(x, sh)
-        else
-          l.shared.forward_device_batch(x, sh)
-        end
+        sh = shared || shared_expert(l, x)
         CUDA.qwen4_shared_gate_add(moe_out.device_ptr.not_nil!, sh.device_ptr.not_nil!, x.device_ptr.not_nil!,
           dconst(l.shared_gate), t, @d) || raise "qwen4_shared_gate_add failed"
       end

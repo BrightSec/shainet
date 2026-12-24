@@ -229,6 +229,15 @@ any expert can be evicted later. Partial pinning, older kernels and unsupported
 layouts keep the host router. `SHAINET_QWEN4_DEVICE_ROUTING=0` forces that path
 for comparison without changing the RAM or VRAM budget.
 
+With DFlash 2, device routing and a complete pinned mirror, the first
+prefill slice seeds each layer's GPU slots with its most frequently routed
+experts instead of the lowest IDs. Decode protects every expert needed by
+the current window, gives recent hits priority over one-off draft accesses
+and overlaps cache fills with the shared expert. The RAM and VRAM budgets
+do not change. `SHAINET_QWEN4_EXPERT_REUSE=0` restores the original LRU
+path. `SHAINET_SPEC_STATS=1` reports the MiB of expert weights loaded by
+decode misses, excluding initial seeding, prefill and PCIe protocol overhead.
+
 Rebuild with `./build_cuda_kernels.sh` and recompile the agent with
 `--release -Denable_cuda` for device-side sparse block selection and draft
 argmax. Older kernel libraries fall back to host selection. For comparison,

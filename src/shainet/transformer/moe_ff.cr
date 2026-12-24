@@ -369,6 +369,12 @@ module SHAInet
     # the launches, not the weight reads, set the time. Nil when it does not apply (types without a
     # pair kernel, a cache too small to hold the whole routing at once); the caller falls back.
     def forward_device_pairs(x : CudaMatrix) : CudaMatrix?
+      forward_device_pairs(x) { }
+    end
+
+    # The block runs only when routing uses a separate stream. It must not
+    # depend on the selected experts or modify the input.
+    def forward_device_pairs(x : CudaMatrix, &) : CudaMatrix?
       t = x.rows
       return unless @@pairs && 1 <= t <= GGUFMatrix::MULTIROW_MAX_ROWS
       return unless CUDA.moe_pairs_available? && @router.is_a?(CudaMatrix)
@@ -391,7 +397,7 @@ module SHAInet
       xmap = @pair_meta.as(Pointer(Int32))
       if cache
         Profile.measure("ffn.device_route") do
-          cache.route_pairs(device_router_logits(x, readback: false), xmap)
+          cache.route_pairs(device_router_logits(x, readback: false), xmap) { yield }
         end
         types = {cache.part_type(0), cache.part_type(1), cache.part_type(2)}
         ff = @experts.first.gate_proj.cols
@@ -650,6 +656,10 @@ module SHAInet
         rows.times do |t|
           top_k_gating(logits, t).each { |(e, w)| buckets[e] << {t, w} }
         end
+      end
+
+      if (cache = @route_cache) && cache.seed_pending?
+        cache.seed_prefill(buckets.map(&.size))
       end
 
       dst = row_workspace(@@prefill_dst, rows)

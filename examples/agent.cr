@@ -2184,7 +2184,9 @@ module AgentDemo
     end
 
     private def decode_expert_stats
-      SHAInet::HFLoader.qwen4_expert_cache_stats if @net.qwen4 && ENV["SHAINET_SPEC_STATS"]?
+      return unless @net.qwen4 && ENV["SHAINET_SPEC_STATS"]?
+      hits, misses, _ = SHAInet::HFLoader.qwen4_expert_cache_stats
+      {hits, misses, SHAInet::HFLoader.qwen4_expert_fill_bytes}
     end
 
     private def report_expert_stats(before)
@@ -2193,7 +2195,8 @@ module AgentDemo
       misses = after[1] - before[1]
       return if hits + misses == 0
       rate = (100.0 * hits / (hits + misses)).round(2)
-      STDERR.puts "  Qwen4 decode expert cache: #{rate}% hits, #{misses} misses".colorize(:dark_gray)
+      mib = ((after[2] - before[2]) / (1024 * 1024)).round(1)
+      STDERR.puts "  Qwen4 decode expert cache: #{rate}% hits, #{misses} misses, #{mib} MiB loaded".colorize(:dark_gray)
     end
 
     # generate_from with speculative decoding: per step the drafter proposes `k` tokens after
