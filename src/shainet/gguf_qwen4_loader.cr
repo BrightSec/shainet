@@ -381,6 +381,8 @@ module SHAInet
       # Same number of pinned experts per layer, including the MTP head. Round
       # down to a whole expert in every layer so we never exceed the budget.
       pin_count = (Math.min(pin_mb * 1024 * 1024, total) // (total // n_exp)).to_i32
+      device_route = ENV.fetch("SHAINET_QWEN4_DEVICE_ROUTING", "1") != "0"
+      routed = 0
       @@qwen4_caches.clear
       layers.each do |(moe, ts)|
         slots = (frac * n_exp).floor.to_i.clamp(min_slots, n_exp)
@@ -404,12 +406,14 @@ module SHAInet
           ex.up_proj = w[1]
           ex.down_proj = w[2]
         end
+        routed += 1 if device_route && moe.enable_device_routing(cache)
         @@qwen4_caches << cache
       end
       Log.info do
         "gguf: qwen4exp experts: #{cached // (1024 * 1024)} of #{total // (1024 * 1024)} MB cached on the device " \
         "(#{(100.0 * cached / total).round(1)}%, #{(frac * n_exp).floor.to_i.clamp(min_slots, n_exp)} of #{n_exp} per layer), " \
-        "#{@@qwen4_caches.sum(&.pinned_bytes) // (1024 * 1024)} MiB pinned in RAM"
+        "#{@@qwen4_caches.sum(&.pinned_bytes) // (1024 * 1024)} MiB pinned in RAM, " \
+        "#{routed}/#{layers.size} layers with device routing"
       end
     end
 

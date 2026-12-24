@@ -214,6 +214,21 @@ out. The loader logs actual allocations and falls back to mmap on allocation
 failure. Run `SHAINET_SPEC_STATS=1 ./agent /path/to/model.gguf` to see decode
 speed, draft acceptance and expert cache hits after prefill.
 
+With all experts in VRAM or a complete pinned copy of the layer's experts, CUDA
+can select the top eight, update the LRU and fetch missing weights without
+returning router logits to the CPU. The loader reports how many layers qualify.
+For example, with the 15,232 MiB UD-IQ3_S experts and enough free system RAM:
+
+```sh
+LD_LIBRARY_PATH=. SHAINET_QWEN4_EXPERT_RAM_MB=15360 SHAINET_SPEC_STATS=1 \
+  ./agent /path/to/model.gguf
+```
+
+The budget covers **all** experts, not just the ones initially outside VRAM:
+any expert can be evicted later. Partial pinning, older kernels and unsupported
+layouts keep the host router. `SHAINET_QWEN4_DEVICE_ROUTING=0` forces that path
+for comparison without changing the RAM or VRAM budget.
+
 Rebuild with `./build_cuda_kernels.sh` and recompile the agent with
 `--release -Denable_cuda` for device-side sparse block selection and draft
 argmax. Older kernel libraries fall back to host selection. For comparison,
