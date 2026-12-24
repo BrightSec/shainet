@@ -45,6 +45,11 @@ private class ScriptAgent < AgentDemo::Agent
   property reply : String = ""
   property? cancel_after_generation : Bool = false
 
+  def prompt_with(message : AgentDemo::Message, images : SHAInet::Qwen4Images)
+    @messages << message
+    build_prompt(images)
+  end
+
   private def generate : Tuple(String, Array(Int32))
     AgentDemo.cancel! if @cancel_after_generation
     {@reply, [0]}
@@ -87,6 +92,39 @@ private def streamed_response_for(pieces : Array(String), with_tool : Bool = fal
 end
 
 describe "example tool and generation regressions" do
+  it "frames image rows as vision tokens, counts them and forgets them on clear" do
+    tok = ScriptTokenizer.new([""])
+    tok.vocab["<|vision_start|>"] = 22
+    tok.vocab["<|image_pad|>"] = 23
+    tok.vocab["<|vision_end|>"] = 24
+    agent = ScriptAgent.new(ScriptNetwork.new([21]), tok, [] of AgentDemo::Tool)
+    baseline = agent.context_tokens
+    image = SHAInet::Qwen4Image.new(2, 1, SHAInet::SimpleMatrix.new(2, 3))
+    images = SHAInet::Qwen4Images.new
+    prompt = agent.prompt_with(AgentDemo::Message.new("user", "what?", image: image), images)
+    at = images.spans.keys.first
+    prompt[at - 1, 4].should eq([22, 23, 23, 24])
+    prompt.size.should eq(agent.context_tokens)
+    agent.prompt_with(AgentDemo::Message.new("tool", "screenshot", image: image), images)
+    images.spans.size.should eq(2)
+    agent.reset
+    agent.context_tokens.should eq(baseline)
+  end
+
+  it "parses quoted image paths without treating the question as command syntax" do
+    AgentDemo::ImageInput.command(%(/image "my file.png" what's shown?)).should eq({"my file.png", "what's shown?"})
+    AgentDemo::ImageInput.command("/image pic.jpg").should eq({"pic.jpg", "Describe this image."})
+    expect_raises(ArgumentError) { AgentDemo::ImageInput.command("/image") }
+  end
+
+  it "scales screenshots to a bounded grid of merged patches" do
+    AgentDemo::ImageInput.resize(640, 488).should eq({640, 480})
+    w, h = AgentDemo::ImageInput.resize(3840, 2160)
+    (w % 32 + h % 32).should eq(0)
+    (w * h // 1024).should be <= SHAInet::Qwen4Vision::MAX_TOKENS
+    (w / h).should be_close(16.0 / 9, 0.1)
+  end
+
   it "streams the thought primer once and keeps reasoning, content, and call indices aligned" do
     with_content = streamed_response_for(["plan", "</think>\n\nanswer"])
     with_content.last["response"]["output"].as_a.map(&.["type"].as_s).should eq(["reasoning", "message"])

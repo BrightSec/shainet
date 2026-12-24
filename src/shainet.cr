@@ -71,6 +71,7 @@ require "./shainet/tts/breeze_tts"
 require "./shainet/transformer/swiglu_ff"
 require "./shainet/transformer/moe_ff"
 require "./shainet/transformer/qwen4_stack"
+require "./shainet/transformer/qwen4_vision"
 require "./shainet/transformer/transformer_block"
 require "./shainet/version"
 

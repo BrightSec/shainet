@@ -28,6 +28,7 @@ module SHAInet
     # these override the default theta^(-2i/d) computation (used for LLaMA 3
     # rope_scaling). nil means use the default.
     property rope_freqs : Array(Float32)?
+    property images : Qwen4Images?
 
     # How many leading dimensions of each head RoPE rotates. nil means all of head_dim, which is
     # every architecture supported before Qwen3.5.
@@ -716,9 +717,7 @@ module SHAInet
           CUDA.head_rmsnorm(kd.device_ptr.not_nil!, @dev_k_norm.not_nil!.device_ptr.not_nil!,
             @num_kv_heads, head_dim, @qk_norm_eps.to_f32)
         end
-        ifr = dev_inv_freq_ptr
-        CUDA.rope_forward(qd.device_ptr.not_nil!, ifr, pos, @num_heads, head_dim, rot_dim)
-        CUDA.rope_forward(kd.device_ptr.not_nil!, ifr, pos, @num_kv_heads, head_dim, rot_dim)
+        rotate_device(qd, kd, pos, 1)
       end
 
       # Staging and workspace sized for a single query token, for whichever attention path is in use.
@@ -922,10 +921,11 @@ module SHAInet
           kv_col = kv_h * head_dim
           new_tokens.times do |t|
             pos = start_pos + t
-            rotated = Array(Float32).new(head_dim, 0.0_f32)
+            coords = @images.try(&.position(pos))
+            rotated = Array(Float32).new(head_dim) { |i| k_new[t, kv_col + i].to_f32 }
             half.times do |i|
               freq = inv_freq(i)
-              angle = (pos * freq).to_f32
+              angle = ((coords ? coords[i % 3] : pos) * freq).to_f32
               cos_val = Math.cos(angle).to_f32
               sin_val = Math.sin(angle).to_f32
               x0 = k_new[t, kv_col + i].to_f32
@@ -1057,9 +1057,7 @@ module SHAInet
             n, @num_kv_heads, head_dim, @qk_norm_eps.to_f32)
         end
 
-        ifr = dev_inv_freq_ptr
-        CUDA.rope_forward_rows(qd.device_ptr.not_nil!, ifr, start_pos, n, @num_heads, head_dim, rot_dim)
-        CUDA.rope_forward_rows(kd.device_ptr.not_nil!, ifr, start_pos, n, @num_kv_heads, head_dim, rot_dim)
+        rotate_device(qd, kd, start_pos, n)
         qd.mark_device_dirty!
         kd.mark_device_dirty!
         vd.mark_device_dirty!
@@ -1454,10 +1452,11 @@ module SHAInet
           qrow = i * dm + q_col
 
           # RoPE-rotate this token's Q head directly into q_rot (HF half-split).
+          coords = @images.try(&.position(pos))
           idx = 0
           while idx < half
             freq = inv_freq(idx)
-            angle = (pos * freq).to_f32
+            angle = ((coords ? coords[idx % 3] : pos) * freq).to_f32
             c = Math.cos(angle).to_f32
             s = Math.sin(angle).to_f32
             x0 = qptr[qrow + idx]
@@ -1466,6 +1465,7 @@ module SHAInet
             qrp[idx + half] = x1 * c + x0 * s
             idx += 1
           end
+          (qrp + 2 * half).copy_from(qptr + qrow + 2 * half, head_dim - 2 * half) if 2 * half < head_dim
 
           # scores[j] = scale * (q_rot · K_cache[j]); track max for stable softmax.
           visible = start_pos + i + 1
@@ -1612,8 +1612,9 @@ module SHAInet
           qst = stp + 2 * kvf
           n.times do |i|
             pos = base_pos + i
+            coords = @images.try(&.position(pos))
             half.times do |r|
-              angle = (pos * inv_freq(r)).to_f32
+              angle = ((coords ? coords[r % 3] : pos) * inv_freq(r)).to_f32
               cp[r] = Math.cos(angle).to_f32
               sp[r] = Math.sin(angle).to_f32
             end
@@ -1630,6 +1631,7 @@ module SHAInet
                 qst[db + r + half] = x1 * cp[r] + x0 * sp[r]
                 r += 1
               end
+              (qst + db + 2 * half).copy_from(qptr + sb + 2 * half, head_dim - 2 * half) if 2 * half < head_dim
             end
           end
         end
@@ -2281,6 +2283,29 @@ module SHAInet
     end
 
     # --- Helper: apply RoPE in-place (HF half-split convention) ---
+    private def rotate_device(q : CudaMatrix, k : CudaMatrix, start : Int32, rows : Int32)
+      freq = dev_inv_freq_ptr
+      qp, kp = q.device_ptr.not_nil!, k.device_ptr.not_nil!
+      if images = @images
+        images.each_span(start, rows) do |at, n, base, image, patch|
+          { {qp, @num_heads}, {kp, @num_kv_heads} }.each do |ptr, heads|
+            row = ptr + (at - start) * heads * head_dim
+            if image
+              CUDA.qwen4_image_rope(row, freq, base, patch, image.width, n, heads, head_dim, rot_dim)
+            else
+              CUDA.rope_forward_rows(row, freq, base, n, heads, head_dim, rot_dim)
+            end
+          end
+        end
+      elsif rows == 1
+        CUDA.rope_forward(qp, freq, start, @num_heads, head_dim, rot_dim)
+        CUDA.rope_forward(kp, freq, start, @num_kv_heads, head_dim, rot_dim)
+      else
+        CUDA.rope_forward_rows(qp, freq, start, rows, @num_heads, head_dim, rot_dim)
+        CUDA.rope_forward_rows(kp, freq, start, rows, @num_kv_heads, head_dim, rot_dim)
+      end
+    end
+
     private def apply_rope!(m : SimpleMatrix, start_pos : Int32)
       half = rot_dim // 2
       m.rows.times do |pos|

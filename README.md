@@ -213,7 +213,21 @@ uses a `tool` role, and its `<think>`/`<tool_call>` are control tokens.
 Settings: `SHAINET_MAX_CONTEXT` (default 32768) sizes the KV reserve.
 `SHAINET_QWEN4_RESERVE_MB` and `SHAINET_QWEN4_EXPERT_CACHE_MB` override how VRAM is
 split between the reserve and the experts. `SHAINET_PREFILL_CHUNK` sets the prefill
-slice (default 1024). The vision tower is not loaded.
+slice (default 1024).
+
+**Images in `examples/agent.cr`:** rebuild with `./build_cuda_kernels.sh` and build
+the agent with `-Denable_cuda`. Install ImageMagick 7 (`magick`) for local image
+decoding. Put the matching `mmproj-F16.gguf` from `unsloth/Qwen4-35B-A3B-GGUF`
+beside the model shards or one directory above them, or set `SHAINET_MMPROJ`
+to its path. No second text model or Ollama server is needed.
+
+```text
+/image "screenshots/build error.png" What failed here?
+```
+
+The agent can also call `view_image` on a local PNG, JPEG or WebP using the same
+workspace approvals as `read_file`. The projector runs on demand, up to 1024
+image tokens per file. Follow-up turns reuse the image without reopening the file.
 
 ### Load a HuggingFace Model (SafeTensors)
 

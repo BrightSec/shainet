@@ -26,6 +26,36 @@ private def close_to(a : Array(Float32), b : Array(Float64), tol = 1e-4)
   a.each_with_index { |v, i| v.to_f64.should be_close(b[i], tol * (1.0 + b[i].abs)) }
 end
 
+describe SHAInet::Qwen4Images do
+  it "splices only intersecting image rows and advances text positions by the longest edge" do
+    images = SHAInet::Qwen4Images.new
+    first = SHAInet::SimpleMatrix.new(6, 2)
+    first.data.size.times { |i| first.data[i] = i.to_f32 }
+    images.spans[2] = SHAInet::Qwen4Image.new(3, 2, first)
+    images.spans[10] = SHAInet::Qwen4Image.new(1, 2, SHAInet::SimpleMatrix.new(2, 2, 7_f32))
+    chunk = SHAInet::SimpleMatrix.new(5, 2, -1_f32)
+    images.inject!(chunk, 6)
+    chunk.data.should eq([8, 9, 10, 11, -1, -1, -1, -1, 7, 7])
+    images.position(1).should eq({1, 1, 1})
+    images.position(7).should eq({2, 3, 4})
+    images.position(8).should eq({5, 5, 5})
+    images.position(11).should eq({7, 8, 7})
+    images.position(12).should eq({9, 9, 9})
+  end
+
+  it "rejects a different cached image with identical pad IDs but allows new images after the prefix" do
+    cached = SHAInet::Qwen4Images.new
+    current = SHAInet::Qwen4Images.new
+    image = SHAInet::Qwen4Image.new(1, 1, SHAInet::SimpleMatrix.new(1, 2))
+    cached.spans[3] = image
+    current.spans[3] = image
+    current.spans[8] = image
+    SHAInet::Qwen4Images.same_prefix?(cached, current, 8).should be_true
+    current.spans[3] = SHAInet::Qwen4Image.new(1, 1, SHAInet::SimpleMatrix.new(1, 2, 1_f32))
+    SHAInet::Qwen4Images.same_prefix?(cached, current, 8).should be_false
+  end
+end
+
 describe SHAInet::Qwen4Stack do
   describe ".top_indices" do
     it "returns the k largest, ties to the lower index" do
@@ -55,6 +85,17 @@ describe SHAInet::Qwen4Stack do
 end
 
 describe "Qwen4 CUDA kernels" do
+  it "rotates a partial image chunk by interleaved time, row and column, preserving the tail" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    rows = upload([1, 1, 1, 0, 0, 0, 7, 8].map(&.to_f32) * 2, 2, 8)
+    freq = upload([1_f32, 1_f32, 1_f32], 1, 3)
+    SHAInet::CUDA.qwen4_image_rope(rows.device_ptr.not_nil!, freq.device_ptr.not_nil!, 5, 2, 3, 2, 1, 8, 6)
+    expected = [[5, 5, 7], [5, 6, 5]].flat_map do |positions|
+      positions.map { |p| Math.cos(p) } + positions.map { |p| Math.sin(p) } + [7.0, 8.0]
+    end
+    close_to(download(rows), expected)
+  end
+
   it "match the host arithmetic of llama.cpp's build_hc_mix / build_hc_combine" do
     pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_kernels_available?
     rng = Random.new(3)

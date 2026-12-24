@@ -90,6 +90,7 @@ module SHAInet
       getter rot : Int32
       getter theta : Float64
       getter eps : Float32
+      property images : Qwen4Images?
       # Raw (un-normed, un-rotated) indexer keys of every cached position, [positions * dim].
       getter raw = [] of Float32
       getter n_pooled = 0
@@ -180,8 +181,9 @@ module SHAInet
         inv = 1.0 / Math.sqrt(ss / @dim + @eps)
         @dim.times { |i| v[off + i] = (v[off + i] * inv * gamma[i]).to_f32 }
         half = @rot // 2
+        coords = @images.try(&.position(pos))
         half.times do |i|
-          ang = pos * (@theta ** (-2.0 * i / @rot))
+          ang = (coords ? coords[i % 3] : pos) * (@theta ** (-2.0 * i / @rot))
           c = Math.cos(ang)
           s = Math.sin(ang)
           x0 = v[off + i].to_f64
@@ -380,7 +382,22 @@ module SHAInet
       @layers.compact_map { |l| l.mixer.as?(LlamaBlock) }
     end
 
+    getter images : Qwen4Images?
+
+    def images=(images : Qwen4Images?)
+      @images = images
+      layers = @layers
+      if mtp = @mtp_layer
+        layers = layers + [mtp]
+      end
+      layers.each do |layer|
+        layer.mixer.as?(LlamaBlock).try(&.images=(images))
+        layer.qsa.try(&.images=(images))
+      end
+    end
+
     def clear_cache!
+      self.images = nil if @images
       @history.clear
       @saved_history = nil
       @layers.each do |l|
@@ -432,8 +449,9 @@ module SHAInet
       getter ple : Array(Array(Float32)?)
       getter qsa : Array({Array(Float32), Int32, Array(Float32)}?)
       getter history : Array(Int32)
+      getter images : Qwen4Images?
 
-      def initialize(@gdn, @ple, @qsa, @history)
+      def initialize(@gdn, @ple, @qsa, @history, @images = nil)
       end
 
       def bytes : Int64
@@ -444,10 +462,11 @@ module SHAInet
 
     def snapshot : Snapshot
       Snapshot.new(gdn_blocks.map(&.snapshot_state), @layers.map(&.ple.try(&.hist.dup)),
-        @layers.map { |l| l.qsa.try { |q| {q.raw.dup, q.n_pooled, q.pooled_host} } }, @history.dup)
+        @layers.map { |l| l.qsa.try { |q| {q.raw.dup, q.n_pooled, q.pooled_host} } }, @history.dup, @images)
     end
 
     def restore!(snap : Snapshot) : Nil
+      self.images = snap.images
       gdn_blocks.each_with_index { |g, i| g.restore_state!(snap.gdn[i]) }
       @layers.each_with_index do |l, i|
         if (p = l.ple) && (h = snap.ple[i])
@@ -589,6 +608,7 @@ module SHAInet
     def forward_tokens(emb : SimpleMatrix, tokens : Array(Int32)) : SimpleMatrix
       t = emb.rows
       raise ArgumentError.new("#{tokens.size} tokens for #{t} embedding rows") unless tokens.size == t
+      @images.try(&.inject!(emb, cached_length))
       return forward_device(emb, tokens) if device_capable?
       forward_host(emb, tokens)
     end
@@ -1152,6 +1172,7 @@ module SHAInet
       # [rows * hc, 2d]) and the VRAM it needs stays small and fixed.
       Profile.measure("mtp.catch_up") do
         emb = embed.embed_cpu(tokens)
+        @stack.images.try(&.inject!(emb, cached_length))
         off = 0
         while off < n
           m = Math.min(CATCH_UP_ROWS, n - off)

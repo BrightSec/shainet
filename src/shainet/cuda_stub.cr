@@ -301,6 +301,10 @@ module SHAInet
       raise "CUDA disabled"
     end
 
+    def qwen4_image_rope(*args)
+      raise "CUDA disabled"
+    end
+
     def mul_sigmoid(*args)
       raise "CUDA disabled"
     end
