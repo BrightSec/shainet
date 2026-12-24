@@ -246,6 +246,17 @@ do not change. `SHAINET_QWEN4_EXPERT_REUSE=0` restores the original LRU
 path. `SHAINET_SPEC_STATS=1` reports the MiB of expert weights loaded by
 decode misses, excluding initial seeding, prefill and PCIe protocol overhead.
 
+After the first 64 verification rows (including rejected drafts), DFlash 2
+redistributes expert slots once per loaded model. Layers that used fewer
+distinct experts lend up to 32 cold slots to busier layers with identical
+weight layouts. Each donor keeps at least 64 slots, enough for a full verify
+window. The expert weight budget stays fixed; the router stores three extra
+pointers per reassigned layer's slot. `SHAINET_QWEN4_EXPERT_BALANCE=0`
+keeps the initial per-layer split, as do older CUDA libraries.
+
+Four- and eight-row verification uses specialized Q6_K kernels at Qwen4's
+projection sizes. `SHAINET_QWEN4_Q6K_VERIFY=0` selects the generic kernel.
+
 For eight or more routed pairs, CUDA uses specialized IQ3_S, IQ3_XXS and
 IQ4_XS kernels for the 2048-to-512 and 512-to-2048 expert projections.
 Set `SHAINET_QWEN4_IQ_PAIRS=0` to compare with the generic 16-warp launch.

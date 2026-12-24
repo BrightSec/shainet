@@ -14,6 +14,57 @@ private def routed_layer(parts, experts, slots, pinned, router, reuse = false)
 end
 
 describe "Qwen4 device routing" do
+  it "lends cold slots without copying weights and keeps host and device routes coherent" do
+    pending! "no slot routing kernel" unless SHAInet::CUDA.qwen4_route_slots_available?
+    d, ne, slots = 256, 128, 80
+    rng = Random.new(351)
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    ne.times { |e| router[e // 8, e] = (e % 8 + 1).to_f32 }
+    input = ->(rows : Int32, start : Int32) do
+      x = SHAInet::SimpleMatrix.new(rows, d)
+      rows.times { |r| x[r, start + r] = 1_f32 }
+      x.to_cuda
+    end
+    layers = Array.new(2) do
+      parts = Array.new(3) do
+        w = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+        (ne * d).times { |i| w[i * 144, 4].fill(0x10_u8) }
+        SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, (d * 144).to_u64)
+      end
+      ref, _ = routed_layer(parts, ne, ne, 0, router)
+      gpu, cache = routed_layer(parts, ne, slots, ne, router, reuse: true)
+      gpu.enable_device_routing(cache).should be_true
+      cache.seed_prefill(Array.new(ne) { |e| ne - e })
+      {ref, gpu, cache}
+    end
+    check = ->(layer : Int32, rows : Int32, start : Int32) do
+      ref, gpu, _ = layers[layer]
+      x = input.call(rows, start)
+      gpu.forward_device_pairs(x).not_nil!.to_flat_array.should eq(ref.forward_device_pairs(x).not_nil!.to_flat_array)
+    end
+    check.call(0, 8, 0)
+    check.call(1, 1, 0)
+    caches = layers.map(&.[2])
+    total = caches.sum(&.device_bytes)
+    SHAInet::GGUFExpertCache.balance!(caches).should eq(16)
+    caches.map(&.n_slots).should eq([96, 64])
+    caches.sum(&.device_bytes).should eq(total)
+    caches.sum(&.misses).should eq(0)
+
+    # Fill some borrowed slots, read back with other slots still empty, then
+    # make a host admission. A full swap in the donor must not alias them.
+    check.call(0, 1, 10)
+    caches[0].misses.should eq(8)
+    caches[0].batch_ptr(80, 0).null?.should be_false
+    caches[0].view(88, 0)
+    check.call(0, 2, 10)
+    caches[0].misses.should eq(16)
+    check.call(1, 8, 8)
+    check.call(0, 2, 10)
+    caches[0].misses.should eq(16)
+    check.call(1, 8, 0)
+  end
+
   it "matches host prefill with tied routes, pinned misses and a partial final warp group" do
     pending! "no GPU route kernel" unless SHAInet::CUDA.qwen4_route_available?
     d, ne, rows = 256, 37, 19

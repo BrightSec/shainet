@@ -8,6 +8,7 @@ struct Qwen4ExpertPools {
     const unsigned char* host[3];
     int bytes[3];
     bool reuse;
+    bool indirect;
 };
 
 using RouteWord = unsigned long long;
@@ -61,7 +62,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
     __syncthreads();
     if (tid < slots) {
         owner[tid] = (int)state[3 + tid];
-        slot_of[owner[tid]] = tid;
+        if (owner[tid] < ne) slot_of[owner[tid]] = tid;
         stamp[tid] = state[3 + slots + tid];
     }
     if (row < rows) {
@@ -129,7 +130,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
                 int victim = 256;
                 for (int j = lane; j < slots; j += 32) {
                     const int id = owner[j];
-                    if (pools.reuse && (needed[id / 32] & (1u << (id % 32)))) continue;
+                    if (pools.reuse && id < ne && (needed[id / 32] & (1u << (id % 32)))) continue;
                     if (stamp[j] < age) {
                         age = stamp[j];
                         victim = j;
@@ -145,7 +146,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
                 }
                 s = victim;
                 if (lane == 0) {
-                    slot_of[owner[s]] = -1;
+                    if (owner[s] < ne) slot_of[owner[s]] = -1;
                     owner[s] = e;
                     slot_of[e] = s;
                     copies[1 + ncopy] = (p << 8) | e;
@@ -161,7 +162,7 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
                 if (pools.reuse && missed && now > probation) now -= probation;
                 stamp[s] = now;
             }
-            if (lane < 3) ptrs[np * lane + p] = pools.device[lane] + (long long)s * pools.bytes[lane];
+            if (!pools.indirect && lane < 3) ptrs[np * lane + p] = pools.device[lane] + (long long)s * pools.bytes[lane];
             __syncwarp();
         }
         if (lane == 0) {
@@ -172,6 +173,12 @@ __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* st
         }
     }
     __syncthreads();
+    // Borrowed slots are no longer contiguous. The reuse policy protects
+    // every selected ID until all three projections have consumed it.
+    if (pools.indirect && tid < 3 * np) {
+        const int s = slot_of[selected[tid % np]];
+        ptrs[tid] = reinterpret_cast<unsigned char*>(state[3 + 2 * slots + 3 * s + tid / np]);
+    }
     if (tid < slots) {
         state[3 + tid] = owner[tid];
         state[3 + slots + tid] = stamp[tid];
@@ -204,10 +211,10 @@ extern "C" int qwen4_route_available() {
 static int qwen4_plan(const float* logits, int* meta, RouteWord* state,
                       int rows, int ne, int slots, unsigned char* gate, unsigned char* up,
                       unsigned char* down, const unsigned char* backing, int bg, int bu, int bd,
-                      bool reuse, cudaStream_t stream) {
+                      bool reuse, cudaStream_t stream, bool indirect = false) {
     if (rows < 1 || rows > 8 || slots < rows * 8 || slots > ne || ne > 256 ||
         bg <= 0 || bu <= 0 || bd <= 0 || ((bg | bu | bd) & 15) || (!backing && slots < ne)) return 0;
-    Qwen4ExpertPools pools = {{gate, up, down}, {backing, nullptr, nullptr}, {bg, bu, bd}, reuse};
+    Qwen4ExpertPools pools = {{gate, up, down}, {backing, nullptr, nullptr}, {bg, bu, bd}, reuse, indirect};
     if (backing) {
         pools.host[1] = backing + (long long)ne * bg;
         pools.host[2] = pools.host[1] + (long long)ne * bu;
@@ -231,4 +238,11 @@ extern "C" int qwen4_route_reuse(const float* logits, int* meta, RouteWord* stat
                                   unsigned char* down, const unsigned char* backing, int bg, int bu, int bd,
                                   cudaStream_t stream) {
     return qwen4_plan(logits, meta, state, rows, ne, slots, gate, up, down, backing, bg, bu, bd, true, stream);
+}
+
+extern "C" int qwen4_route_slots(const float* logits, int* meta, RouteWord* state,
+                                 int rows, int ne, int slots, unsigned char* gate, unsigned char* up,
+                                 unsigned char* down, const unsigned char* backing, int bg, int bu, int bd,
+                                 cudaStream_t stream) {
+    return qwen4_plan(logits, meta, state, rows, ne, slots, gate, up, down, backing, bg, bu, bd, true, stream, true);
 }

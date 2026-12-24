@@ -488,6 +488,9 @@ module SHAInet
     @saved_history : Int32? = nil
     # Position a pending verify pass started at (see commit_verify!).
     @verify_start : Int32? = nil
+    # Count actual router inputs, including rejected drafts. Their weights
+    # must also be present during verification. Cache policy outlives KV resets.
+    @balance_rows : Int32 = ENV.fetch("SHAINET_QWEN4_EXPERT_BALANCE", "1") == "0" ? 0 : 64
 
     # Keep the wide residual of the last pass in `last_wide` ([T, hc * d], host): the MTP head reads it.
     property? keep_wide : Bool = false
@@ -640,7 +643,8 @@ module SHAInet
     def commit_verify!(keep : Int32) : Nil
       start = @verify_start
       return unless start
-      @dflash.try(&.commit(start, @history.size - start, keep))
+      rows_verified = @history.size - start
+      @dflash.try(&.commit(start, rows_verified, keep))
       @verify_start = nil
       w = @hc * @d
       @history.truncate(0, start + keep)
@@ -653,6 +657,13 @@ module SHAInet
         l.qsa.try(&.truncate!(start + keep))
       end
       gdn_blocks.each(&.commit_verify!(keep))
+      if @dflash && @balance_rows > 0
+        @balance_rows -= rows_verified
+        if @balance_rows <= 0
+          moved = GGUFExpertCache.balance!(@layers.compact_map(&.moe.route_cache))
+          Log.debug { "qwen4: reassigned #{moved} expert cache slots" }
+        end
+      end
     end
 
     def mtp? : Bool

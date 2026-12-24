@@ -51,6 +51,8 @@ module SHAInet
     @pinned_parts = [] of Pointer(UInt8)
     @first_pinned : Int32
     @route_state : CudaMatrix?
+    @indirect = false
+    @seed_stamp = 0_u64
     getter? seed_pending = false
     getter? reuse = false
 
@@ -130,7 +132,81 @@ module SHAInet
         @stamp[s] = (@n_slots - s).to_u64
       end
       @clock = 4_u64 * @n_slots
+      @seed_stamp = @n_slots.to_u64
       @seed_pending = false
+    end
+
+    # Once per model, move cold slots between layers with identical layouts.
+    # The existing allocations stay put. A donated slot has no owner in its
+    # new layer until the first miss, so balancing itself copies no weights.
+    def self.balance!(caches : Array(GGUFExpertCache)) : Int32
+      return 0 unless CUDA.qwen4_route_slots_available?
+      eligible = caches.select { |c| c.reuse? && !c.seed_pending? && !c.@indirect && c.n_slots > 64 && c.n_slots < c.n_experts - 1 }
+      moved = 0
+      eligible.group_by(&.slot_layout).each_value do |group|
+        next if group.size < 2
+        demand = group.map(&.decode_demand)
+        mean = demand.sum / demand.size
+        slots = group.first.n_slots
+        # Preserve room for an eight-row top-8 verify and keep the cache partial.
+        limit = Math.min(32, Math.min(slots - 64, group.first.n_experts - slots - 1))
+        delta = demand.map { |n| (n - mean).round.to_i.clamp(-limit, limit) }
+        order = demand.size.times.to_a.sort_by { |i| demand[i] }
+        donors = order.select { |i| delta[i] < 0 }
+        order.reverse_each do |i|
+          while delta[i] > 0 && (j = donors.first?)
+            group[i].take_slot(group[j])
+            delta[i] -= 1
+            delta[j] += 1
+            donors.shift if delta[j].zero?
+            moved += 1
+          end
+        end
+      end
+      moved
+    end
+
+    protected def slot_layout
+      {@n_experts, @n_slots, @parts.map { |p| {p.type, p.rows, p.cols, p.bytes} }}
+    end
+
+    # Even a probationary admission has a newer stamp than the prompt
+    # seeds. Count distinct resident experts, not repeated uses of one ID.
+    protected def decode_demand : Int32
+      sync_route_state
+      @stamp.count { |stamp| stamp > @seed_stamp }
+    end
+
+    protected def take_slot(donor : GGUFExpertCache)
+      @views << donor.release_slot
+      @owner << @n_experts
+      @stamp << 0_u64
+      @n_slots += 1
+      remap_slots
+    end
+
+    protected def release_slot
+      s = victim
+      @slot_of[@owner[s]] = -1
+      view = @views[s]
+      @n_slots -= 1
+      if s != @n_slots
+        @views[s] = @views.last
+        @stamp[s] = @stamp.last
+        @owner[s] = @owner.last
+        @slot_of[@owner[s]] = s
+      end
+      @views.pop
+      @stamp.pop
+      @owner.pop
+      remap_slots
+      view
+    end
+
+    private def remap_slots
+      @route_state.try(&.free!)
+      @route_state = nil
+      @indirect = true
     end
 
     def pinned_bytes : UInt64
@@ -178,13 +254,18 @@ module SHAInet
       seed_default if @seed_pending
       raise "unmapped Qwen4 expert backing" unless full? || @first_pinned == 0
       raise "invalid Qwen4 router width" unless logits.cols == @n_experts
-      state = @route_state ||= CudaMatrix.new(1, 2 * (3 + 2 * @n_slots))
+      # UInt64 words: clock/hits/misses, owners, timestamps, then (only
+      # after balancing) three device pointers per slot in projection order.
+      state = @route_state ||= CudaMatrix.new(1, 2 * (3 + (@indirect ? 5 : 2) * @n_slots))
       unless state.device_dirty?
         words = state.raw_data.to_unsafe.as(Pointer(UInt64))
         words[0], words[1], words[2] = @clock, @hits, @misses
         @n_slots.times do |s|
           words[3 + s] = @owner[s].to_u64
           words[3 + @n_slots + s] = @stamp[s]
+          if @indirect
+            3.times { |p| words[3 + 2 * @n_slots + 3 * s + p] = @views[s][p].dev_ptr.address }
+          end
         end
         state.mark_host_modified!
         state.sync_to_device!("moe_lru")
@@ -192,7 +273,7 @@ module SHAInet
       state.mark_device_dirty!
       CUDA.qwen4_route(logits.device_ptr.not_nil!, meta, state.device_ptr.not_nil!.as(Pointer(UInt64)),
         logits.rows, @n_experts, @n_slots, @pools, @pinned.try(&.ptr) || Pointer(UInt8).null,
-        @parts[0].bytes.to_i32, @parts[1].bytes.to_i32, @parts[2].bytes.to_i32, @reuse) { yield }
+        @parts[0].bytes.to_i32, @parts[1].bytes.to_i32, @parts[2].bytes.to_i32, @reuse, @indirect) { yield }
     end
 
     private def sync_route_state
@@ -205,7 +286,7 @@ module SHAInet
       @slot_of.fill(-1)
       @n_slots.times do |s|
         @owner[s] = e = words[3 + s].to_i32
-        @slot_of[e] = s
+        @slot_of[e] = s if e < @n_experts
         @stamp[s] = words[3 + @n_slots + s]
       end
     end
@@ -218,9 +299,9 @@ module SHAInet
       s = @slot_of[e]
       if s < 0
         s = victim
-        @slot_of[@owner[s]] = -1
+        @slot_of[@owner[s]] = -1 if @owner[s] < @n_experts
         @parts.each_with_index do |p, i|
-          dst = (@pools[i] + s.to_u64 * p.bytes).as(Pointer(Void))
+          dst = @views[s][i].dev_ptr.as(Pointer(Void))
           src = host_part(e, i).as(Pointer(Void))
           if e >= @first_pinned
             CUDA.memcpy_async(dst, src, p.bytes, CUDA::MemcpyKind::HostToDevice, Pointer(Void).null) ||
@@ -296,7 +377,7 @@ module SHAInet
       if (s = @slot_of[e]) >= 0
         @hits += 1 if part == 0
         @stamp[s] = (@clock += 1) unless @reuse
-        return @pools[part] + s.to_u64 * @parts[part].bytes
+        return @views[s][part].dev_ptr
       end
       @streamed += 1 if part == 0
       Pointer(UInt8).null

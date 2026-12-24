@@ -281,7 +281,7 @@ module SHAInet
     @pair_seen = Set(Int32).new
     private alias PairWeight = GGUFMatrix | GGUFCachedMatrix
     @pair_weights = [] of Tuple(PairWeight, PairWeight, PairWeight)
-    @route_cache : GGUFExpertCache?
+    getter route_cache : GGUFExpertCache?
 
     # Called once by the Qwen4 loader after binding all three projections of
     # every expert to the same immutable part-major pools.

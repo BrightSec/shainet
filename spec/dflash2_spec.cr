@@ -52,6 +52,28 @@ describe SHAInet::DFlash2 do
     end
   end
 
+  it "preserves scalar Q6_K reductions for four and eight rows at Qwen4 projection widths" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    rng = Random.new(506)
+    [{2048, 512}, {512, 2048}, {256, 8192}, {4096, 2048}, {2048, 4096}].each do |(k, n)|
+      input = SHAInet::SimpleMatrix.new(8, k)
+      input.data.map! { (rng.rand - 0.5).to_f32 }
+      blocks = n * (k // 256)
+      data = rng.random_bytes(blocks * 210)
+      blocks.times { |b| data[b * 210 + 209] = 0x21_u8 }
+      weight = SHAInet::GGUFMatrix.new(k, n, SHAInet::GGUF::GGMLType::Q6_K, data.to_unsafe, data.size)
+      want = (0...8).flat_map { |r| weight.gemv(input.slice_rows(r, 1).to_cuda).to_flat_array }
+      {4, 8}.each do |rows|
+        x = input.slice_rows(0, rows).to_cuda
+        got = SHAInet::GGUFMatrix.with_decode_rows { weight.gemv(x) }
+        got.to_flat_array.should eq(want.first(rows * n))
+        x.free!
+        got.free!
+      end
+      weight.free!
+    end
+  end
+
   it "rejects incompatible feature positions and attention layouts before loading weights" do
     config = JSON.parse(<<-JSON
       {

@@ -4380,11 +4380,12 @@ __global__ void gemv_q5k_kernel(const float* __restrict__ x,
 // ql[l], ql[l+32] and qh[l] together give values l, l+32, l+64, l+96 of that chunk. So a lane takes
 // one l and does both chunks -- six bytes, eight values, nothing fetched twice. All eight of its
 // 6-bit scale indices are fixed by l, so the scale lookups leave the inner loop as well.
-template<int Rows>
+template<int Rows, int Width = 0>
 __global__ void gemv_q6k_kernel(const float* __restrict__ x,
                                 const unsigned char* __restrict__ w,
                                 float* __restrict__ y,
-                                int M, int N, int K) {
+                                int M, int N, int width) {
+    const int K = Width ? Width : width;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int n = blockIdx.x * (blockDim.x >> 5) + warp;
@@ -4400,6 +4401,7 @@ __global__ void gemv_q6k_kernel(const float* __restrict__ x,
     const int is = l >> 4;       // 16-value scale group, fixed for this lane
 
     float acc[Rows] = {};
+    #pragma unroll (Width == 4096 || Width == 512 ? 2 : 1)
     for (int b = 0; b < nblocks; ++b) {
         const unsigned char* block = wrow + (long)b * GGUF_Q6K_BLOCK_BYTES;
         const float d = __half2float(*((const __half*)(block + 208)));
@@ -5245,9 +5247,27 @@ void gemv_q6k(const float* x, const unsigned char* w, float* y, int M, int N, in
     const int warps = 4;
     const int threads = warps * 32;
     dim3 grid((N + warps - 1) / warps, M);
-    if (M == 4 || M == 8)
-        gemv_q6k_kernel<4><<<dim3(grid.x, M / 4), threads>>>(x, w, y, M, N, K);
-    else if (M == 2)
+    if (M == 4 || M == 8) {
+        static const bool tuned = [] {
+            const char* e = getenv("SHAINET_QWEN4_Q6K_VERIFY");
+            return !(e && e[0] == '0');
+        }();
+        // A 512-output gate/up projection has too few warps when each
+        // warp handles four rows. Split the rows, not the dot product.
+        dim3 batch(grid.x, M / 4);
+        if (tuned && K == 2048 && N == 512)
+            gemv_q6k_kernel<2, 2048><<<dim3(grid.x, M / 2), threads>>>(x, w, y, M, N, K);
+        else if (tuned && K == 512 && N == 2048)
+            gemv_q6k_kernel<4, 512><<<batch, threads>>>(x, w, y, M, N, K);
+        else if (tuned && K == 256 && N == 8192)
+            gemv_q6k_kernel<4, 256><<<batch, threads>>>(x, w, y, M, N, K);
+        else if (tuned && K == 4096 && N == 2048)
+            gemv_q6k_kernel<4, 4096><<<batch, threads>>>(x, w, y, M, N, K);
+        else if (tuned && K == 2048 && N == 4096)
+            gemv_q6k_kernel<4, 2048><<<batch, threads>>>(x, w, y, M, N, K);
+        else
+            gemv_q6k_kernel<4><<<batch, threads>>>(x, w, y, M, N, K);
+    } else if (M == 2)
         gemv_q6k_kernel<2><<<grid.x, threads>>>(x, w, y, M, N, K);
     else
         gemv_q6k_kernel<1><<<grid, threads>>>(x, w, y, M, N, K);

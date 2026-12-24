@@ -8,6 +8,7 @@ module SHAInet
     alias ReuseProc = Proc(Pointer(Float32), Pointer(Int32), Pointer(UInt64), Int32, Int32, Int32,
                            Pointer(UInt8), Pointer(UInt8), Pointer(UInt8), Pointer(UInt8), Int32, Int32, Int32, Pointer(Void), Int32)
     @@route_reuse : ReuseProc?
+    @@route_slots : ReuseProc?
     @@route_stream = Pointer(Void).null
     @@route_ready = Pointer(Void).null
     @@route_done = Pointer(Void).null
@@ -22,6 +23,7 @@ module SHAInet
           @@route = load_kernel_proc("qwen4_route", RouteProc) if cap && cap.call != 0
           @@prefill_top8 = load_kernel_proc("qwen4_prefill_top8", PrefillTop8Proc) if @@route
           @@route_reuse = load_kernel_proc("qwen4_route_reuse", ReuseProc) if @@route
+          @@route_slots = load_kernel_proc("qwen4_route_slots", ReuseProc) if @@route
           @@route_checked = true
         end
       {% end %}
@@ -46,11 +48,15 @@ module SHAInet
       !@@route_stream.null? && !@@route_ready.null? && !@@route_done.null?
     end
 
+    def qwen4_route_slots_available? : Bool
+      qwen4_route_reuse_available? && !@@route_slots.nil?
+    end
+
     def qwen4_route(logits, meta, state, rows, experts, slots, pools, backing, gate, up, down)
       qwen4_route(logits, meta, state, rows, experts, slots, pools, backing, gate, up, down, false) { }
     end
 
-    def qwen4_route(logits, meta, state, rows, experts, slots, pools, backing, gate, up, down, reuse : Bool, &)
+    def qwen4_route(logits, meta, state, rows, experts, slots, pools, backing, gate, up, down, reuse : Bool, indirect : Bool = false, &)
       args = {logits, meta, state, rows, experts, slots, pools[0], pools[1], pools[2], backing, gate, up, down}
       unless reuse
         fn = @@route || raise "Qwen4 device routing unavailable"
@@ -62,7 +68,8 @@ module SHAInet
       stream = @@route_stream
       event_record(@@route_ready) && stream_wait_event(stream, @@route_ready) || raise "Qwen4 route fork failed"
       begin
-        raise "Qwen4 device routing failed" if @@route_reuse.not_nil!.call(*args, stream).zero?
+        fn = indirect ? @@route_slots : @@route_reuse
+        raise "Qwen4 device routing failed" if fn.not_nil!.call(*args, stream).zero?
         yield
       ensure
         event_record(@@route_done, stream) && stream_wait_event(Pointer(Void).null, @@route_done) ||
