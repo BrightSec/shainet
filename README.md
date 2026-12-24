@@ -221,6 +221,13 @@ argmax. Older kernel libraries fall back to host selection. For comparison,
 `SHAINET_QWEN4_PLE_DECODE=1` uses GPU reductions for short n-gram passes;
 it is off by default because the different rounding can change sampled text.
 
+`SHAINET_MOE_PAIR_GRAPHS=1` enables experimental CUDA Graph replay for the
+five routed expert kernels (gate, up, SwiGLU, down and combine). It does not
+capture routing or the whole model. A repeated workspace and shape are required;
+changing the input pointer, window or quantization invalidates the graph. Older
+kernel libraries use ordinary launches. Leave this off unless it helps your
+workload: capture costs time and the benefit is small on some GPUs.
+
 The file's MTP block drafts one token per step for speculative decoding, the agent's
 and server's default for this model (`SHAINET_SPEC_K` overrides; later drafts are
 kept far less often). Measured on an RTX 4090 Laptop at a 16K context over 256 tokens
