@@ -194,6 +194,14 @@ module SHAInet
         !@mmap_ptr.nil?
       end
 
+      # After the sequential upload, a model that still reads scattered rows from the
+      # mapping needs those pages to survive across tokens.
+      def normal_access! : Nil
+        if ptr = @mmap_ptr
+          LibC.madvise(ptr.as(Pointer(Void)), @mmap_size, LibC::POSIX_MADV_NORMAL)
+        end
+      end
+
       # Get a direct pointer to a tensor's data in the mmap'd region.
       # Returns nil if not mmap'd.
       def tensor_ptr(info : TensorInfo) : Pointer(UInt8)?

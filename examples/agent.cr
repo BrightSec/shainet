@@ -2113,6 +2113,7 @@ module AgentDemo
       generated = [] of Int32
       renderer = echo ? AgentDemo::StreamRenderer.new(STDERR) : nil
       prev = ""
+      expert_start = decode_expert_stats
       gen_started = Time.instant
       max_tokens.times do
         # Let the scheduler run the signal-handling fiber.
@@ -2173,11 +2174,25 @@ module AgentDemo
       if ENV["SHAINET_SPEC_STATS"]? && generated.size > 0
         secs = (Time.instant - gen_started).total_seconds
         STDERR.puts "  #{"decode: #{generated.size} tok in #{secs.round(1)} s = #{(generated.size / secs).round(1)} tok/s".colorize(:dark_gray)}"
+        report_expert_stats(expert_start)
       end
       # scrub: a broken model can emit tokens that decode to invalid UTF-8, which
       # would crash downstream regex/parsing. The raw ids go back too: the decoded text is
       # for humans and parsing, the ids are what the KV cache actually holds.
       {@tokenizer.decode(generated).scrub, generated}
+    end
+
+    private def decode_expert_stats
+      SHAInet::HFLoader.qwen4_expert_cache_stats if @net.qwen4 && ENV["SHAINET_SPEC_STATS"]?
+    end
+
+    private def report_expert_stats(before)
+      return unless before && (after = decode_expert_stats)
+      hits = after[0] - before[0]
+      misses = after[1] - before[1]
+      return if hits + misses == 0
+      rate = (100.0 * hits / (hits + misses)).round(2)
+      STDERR.puts "  Qwen4 decode expert cache: #{rate}% hits, #{misses} misses".colorize(:dark_gray)
     end
 
     # generate_from with MTP speculative decoding: per step the draft head proposes `k` tokens after
@@ -2194,6 +2209,7 @@ module AgentDemo
       generated = [] of Int32
       renderer = echo ? AgentDemo::StreamRenderer.new(STDERR) : nil
       prev = ""
+      expert_start = decode_expert_stats
       gen_started = Time.instant
       k = AgentDemo.spec_k
       steps = 0
@@ -2279,6 +2295,7 @@ module AgentDemo
       if steps > 0 && ENV["SHAINET_SPEC_STATS"]?
         secs = (Time.instant - gen_started).total_seconds
         STDERR.puts "  #{"spec: #{generated.size} tok in #{secs.round(1)} s = #{(generated.size / secs).round(1)} tok/s · #{steps} steps, #{(accepted.to_f / steps).round(2)} drafts kept per step (#{100 * accepted // Math.max(drafted, 1)}%)".colorize(:dark_gray)}"
+        report_expert_stats(expert_start)
       end
       {@tokenizer.decode(generated).scrub, generated}
     end

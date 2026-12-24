@@ -125,10 +125,7 @@ module SHAInet
       begin
         k.times do
           hout, h_next = head.draft_step([tok], h, emb)
-          logits = gpu_lm_head_q(hout, lq, nil, all_rows: true)
-          best = 0
-          row = logits.data
-          row.size.times { |j| best = j if row[j] > row[best] }
+          best = draft_token(hout, lq)
           drafts << best
           tok = best
           h = h_next

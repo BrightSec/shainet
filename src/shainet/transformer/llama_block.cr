@@ -1,4 +1,5 @@
 require "../basic/matrix_layer"
+require "../qwen4_qsa_decode"
 
 module SHAInet
   # LLaMA-style transformer block with KV cache for efficient generation.
@@ -396,6 +397,23 @@ module SHAInet
       true
     end
 
+    # The direct selection uses the same grouped split kernel as a compact-cache
+    # decode. Honour overrides that request a different attention implementation.
+    @@qsa_direct = ENV.fetch("SHAINET_QWEN4_QSA_DECODE", "1") != "0" &&
+                   !ENV.fetch("SHAINET_DECODE_GQA_ATTN", "1").starts_with?('0')
+
+    def qsa_decode_capable? : Bool
+      @@qsa_direct && CUDA.qwen4_qsa_decode_available? && attend_device_capable? && use_split_attn? &&
+        !kv_dtype.f32? && @num_heads % @num_kv_heads == 0 && @num_heads // @num_kv_heads <= 8 &&
+        (@head_dim == 128 || @head_dim == 256)
+    end
+
+    def attend_cached_device_selected(x : CudaMatrix, dst : CudaMatrix, sel : CUDA::QSASelection) : Bool
+      return false unless x.rows == 1 && qsa_decode_capable?
+      attention_cached_device(x, dst, sel)
+      true
+    end
+
     # Many rows at once, row r attending only to the cells in sels[r] (each must include the row's own
     # cell, `cached_length + r`): the projections, the KV append, the gate and w_o run once over all
     # rows as in prefill, and one kernel launch serves every row's selection (llama.cpp runs the
@@ -417,7 +435,6 @@ module SHAInet
     # Selected attention for query rows [off, off + c) of the slice, q at `q`, into @@gpu_attn_out.
     private def attend_rows_selected(q : Pointer(Float32), sels : Array(Array(Int32)), off : Int32, c : Int32,
                                      scale : Float32)
-      CUDA.kv_q4_rotate_q(q, c, @num_heads, @head_dim) if kv_dtype.q4?
       ld = 0
       c.times { |r| ld = sels[off + r].size if sels[off + r].size > ld }
       idx = Array(Int32).new(c * ld, 0)
@@ -445,6 +462,12 @@ module SHAInet
         CUDA::MemcpyKind::HostToDevice)
       CUDA.memcpy(@@rsel_cnt.as(Pointer(Void)), cnt.to_unsafe.as(Pointer(Void)), c.to_u64 * 4,
         CUDA::MemcpyKind::HostToDevice)
+      attend_direct_selected(q, CUDA::QSASelection.new(@@rsel_idx, @@rsel_cnt, ld), c, scale)
+    end
+
+    private def attend_direct_selected(q : Pointer(Float32), sel : CUDA::QSASelection, c : Int32, scale : Float32)
+      CUDA.kv_q4_rotate_q(q, c, @num_heads, @head_dim) if kv_dtype.q4?
+      ld = sel.ld
       kind = case kv_dtype
              in .f16? then 1
              in .fp8? then 2
@@ -461,7 +484,7 @@ module SHAInet
       while r0 < c
         g = Math.min(group, c - r0)
         CUDA.attention_selected_kv(kind, q + r0 * @q_dim, @gpu_k_cache, @gpu_v_cache, @@gpu_attn_out + r0 * @q_dim,
-          @@gpu_attn_ws, g, @@rsel_idx + r0 * ld, @@rsel_cnt + r0, ld, ld, @num_heads, @num_heads // @num_kv_heads,
+          @@gpu_attn_ws, g, sel.cells + r0 * ld, sel.counts + r0, ld, ld, @num_heads, @num_heads // @num_kv_heads,
           @head_dim, @gpu_cache_cap, scale) || raise "attention_selected_kv failed"
         r0 += g
       end
@@ -673,7 +696,8 @@ module SHAInet
     # device kernels, K/V are appended into the device cache by the existing append
     # kernel (which already read from device memory), the attention kernel consumes
     # the device Q directly, and o_proj writes a device buffer. Nothing crosses PCIe.
-    private def attention_cached_device(x : CudaMatrix, dst : CudaMatrix, sel : Array(Int32)? = nil) : Nil
+    private def attention_cached_device(x : CudaMatrix, dst : CudaMatrix,
+                                        sel : (Array(Int32) | CUDA::QSASelection)? = nil) : Nil
       head_dim = @head_dim
       scale = (1.0 / Math.sqrt(head_dim.to_f64)).to_f32
       pos = @cache_len
@@ -723,8 +747,10 @@ module SHAInet
       # Staging and workspace sized for a single query token, for whichever attention path is in use.
       @@gpu_staging, @@gpu_staging_cap = grow_dev_buf(@@gpu_staging, @@gpu_staging_cap, 2 * kv_dim + @q_dim)
       @@gpu_attn_out, @@gpu_attn_out_cap = grow_dev_buf(@@gpu_attn_out, @@gpu_attn_out_cap, @q_dim)
-      @@gpu_attn_ws, @@gpu_attn_ws_cap = grow_dev_buf(@@gpu_attn_ws, @@gpu_attn_ws_cap,
-        attn_ws_floats(1, total_len), cap_limit: ATTN_WS_BUDGET_FLOATS.to_i32)
+      unless sel.is_a?(CUDA::QSASelection)
+        @@gpu_attn_ws, @@gpu_attn_ws_cap = grow_dev_buf(@@gpu_attn_ws, @@gpu_attn_ws_cap,
+          attn_ws_floats(1, total_len), cap_limit: ATTN_WS_BUDGET_FLOATS.to_i32)
+      end
       ensure_gpu_cache!(total_len, 1)
 
       Profile.measure("attn.dev_append") do
@@ -747,8 +773,11 @@ module SHAInet
       @cache_len = total_len
 
       Profile.measure("attn.dev_kernel") do
-        if cells = sel
-          attend_selected(qd.device_ptr.not_nil!, cells, scale)
+        case sel
+        when CUDA::QSASelection
+          attend_direct_selected(qd.device_ptr.not_nil!, sel, 1, scale)
+        when Array(Int32)
+          attend_selected(qd.device_ptr.not_nil!, sel, scale)
         else
           attend_kv(qd.device_ptr.not_nil!, 1, pos, @num_heads // @num_kv_heads, scale)
         end
