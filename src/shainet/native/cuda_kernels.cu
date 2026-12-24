@@ -6117,35 +6117,40 @@ int kv_gather_rows(unsigned char* dst, const unsigned char* src, const int* idx,
 // pair p, reading x row xmap[p] with expert weight wmap[p] (same type, N and K for every pair).
 extern "C" {
 
-int moe_gemv_pairs(int ggml_type, const float* x, const int* xmap, const unsigned char* const* wmap,
-                   float* y, int P, int N, int K) {
+static int moe_pairs_on(cudaStream_t stream, int ggml_type, const float* x, const int* xmap,
+                        const unsigned char* const* wmap, float* y, int P, int N, int K) {
     if (P <= 0) return 1;
     if (K % GGUF_QK_K != 0) return 0;
     switch (ggml_type) {
     case 18: {
         dim3 grid(iq_gemv_grid(N), P);
-        gemv_iq3xxs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        gemv_iq3xxs_kernel<<<grid, IQ_GEMV_WARPS * 32, 0, stream>>>(x, nullptr, y, P, N, K, xmap, wmap);
         break;
     }
     case 21: {
         dim3 grid(iq_gemv_grid(N), P);
-        gemv_iq3s_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        gemv_iq3s_kernel<<<grid, IQ_GEMV_WARPS * 32, 0, stream>>>(x, nullptr, y, P, N, K, xmap, wmap);
         break;
     }
     case 23: {
         dim3 grid(iq_gemv_grid(N), P);
-        gemv_iq4xs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        gemv_iq4xs_kernel<<<grid, IQ_GEMV_WARPS * 32, 0, stream>>>(x, nullptr, y, P, N, K, xmap, wmap);
         break;
     }
     case 12: {
         dim3 grid((N + 3) / 4, P);
-        gemv_q4k_kernel<<<grid, 128>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        gemv_q4k_kernel<<<grid, 128, 0, stream>>>(x, nullptr, y, P, N, K, xmap, wmap);
         break;
     }
     default:
         return 0;
     }
     return cudaGetLastError() == cudaSuccess;
+}
+
+int moe_gemv_pairs(int ggml_type, const float* x, const int* xmap, const unsigned char* const* wmap,
+                   float* y, int P, int N, int K) {
+    return moe_pairs_on(nullptr, ggml_type, x, xmap, wmap, y, P, N, K);
 }
 
 // out[t, c] = sum over j < kk of wts[t * kk + j] * src[t * kk + j, c].
@@ -6164,6 +6169,8 @@ int moe_pairs_combine(float* out, const float* src, const float* wts, int T, int
     moe_pairs_combine_kernel<<<(unsigned)((n + 255) / 256), 256>>>(out, src, wts, T, kk, d);
     return cudaGetLastError() == cudaSuccess;
 }
+
+#include "moe_pair_graph.cuh"
 
 // MTP needs only the greedy id. Preserve the host scan's first-index tie break
 // and its behavior for NaN (a NaN at index zero wins; other NaNs are ignored).

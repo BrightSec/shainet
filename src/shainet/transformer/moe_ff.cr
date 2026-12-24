@@ -1,4 +1,5 @@
 require "./swiglu_ff"
+require "../moe_pair_graph"
 
 module SHAInet
   # Mixture-of-Experts feed-forward, Qwen3-MoE style.
@@ -272,6 +273,13 @@ module SHAInet
     end
 
     @@pairs : Bool = ENV.fetch("SHAINET_MOE_PAIRS", "1") != "0"
+    class_property? pair_graphs : Bool = ENV["SHAINET_MOE_PAIR_GRAPHS"]? == "1"
+    @pair_graph : CUDA::PairGraph?
+
+    def pair_graph_launches : UInt64
+      @pair_graph.try(&.launches) || 0_u64
+    end
+
     PAIR_TYPES = {GGUF::GGMLType::IQ3_XXS, GGUF::GGMLType::IQ3_S, GGUF::GGMLType::IQ4_XS, GGUF::GGMLType::Q4_K}
     @pair_meta = Pointer(UInt8).null
     @pair_meta_bytes = 0_u64
@@ -394,6 +402,15 @@ module SHAInet
       h = pair_buf(:h, np, ff)
       dn = pair_buf(:d, np, @d_model)
       res = pair_buf(:out, t, @d_model)
+      if MoEFF.pair_graphs? && (graph = @pair_graph ||= CUDA.new_pair_graph)
+        args = {x.device_ptr.not_nil!, xmap, g.device_ptr.not_nil!, u.device_ptr.not_nil!, h.device_ptr.not_nil!,
+                dn.device_ptr.not_nil!, res.device_ptr.not_nil!, t, kk, @d_model, ff, types[0].value.to_i32,
+                types[1].value.to_i32, types[2].value.to_i32}
+        if Profile.measure("ffn.pair_graph") { graph.replay(args) }
+          res.mark_device_dirty!
+          return res
+        end
+      end
       ok = Profile.measure("ffn.pair_gemv") do
         CUDA.moe_gemv_pairs(types[0].value.to_i32, x.device_ptr.not_nil!, xmap, wmap, g.device_ptr.not_nil!, np, ff, @d_model) &&
           CUDA.moe_gemv_pairs(types[1].value.to_i32, x.device_ptr.not_nil!, xmap, wmap + np, u.device_ptr.not_nil!, np, ff, @d_model) &&
