@@ -287,6 +287,13 @@ private class PLEProbe < SHAInet::Qwen4Stack
     ple_forward(p, expected, t, 0)
     history = p.hist.dup
     pending = p.verify_padded
+    if SHAInet::GatedDeltaNetBlock.verify? && device_capable?
+      before = SHAInet::CudaMatrix.sync_stats[:matrix_creation_count]
+      repeated = res.dup
+      ple_forward(p, repeated, t, 0)
+      repeated.should eq(expected)
+      SHAInet::CudaMatrix.sync_stats[:matrix_creation_count].should eq(before)
+    end
     p.hist = initial.dup
     p.verify_padded = nil
     device = SHAInet::SimpleMatrix.new(t, res.size // t)
@@ -395,8 +402,8 @@ end
 describe SHAInet::GGUFMoEGrouped do
   # A prefill slice through the grouped int8 GEMMs against one GEMM chain per expert, with resident
   # experts and with an expert cache of fewer slots (the uncached ones go through the copy buffers).
-  {false, true}.each do |cached|
-    it "matches the per-expert prefill path#{cached ? " through an expert cache" : ""}" do
+  {nil, 0, 2, 8}.each do |pinned|
+    it "matches the per-expert prefill path#{pinned ? " with #{pinned} pinned experts" : ""}" do
       pending! "no CUDA" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.mmq_grouped_available?
       d, ff, n_exp, top_k = 256, 512, 8, 2
       rng = Random.new(5)
@@ -406,11 +413,12 @@ describe SHAInet::GGUFMoEGrouped do
       moe.router = router.to_cuda
       parts = [{d, ff}, {d, ff}, {ff, d}].map { |(k, n)| {k, n, q4k_rows(n_exp * n, k, rng)} }
       cache = nil
-      if cached
+      if pinned
         list = parts.map do |(k, n, b)|
           SHAInet::GGUFExpertCache::Part.new(k, n, SHAInet::GGUF::GGMLType::Q4_K, b.to_unsafe, (b.size // n_exp).to_u64)
         end
-        cache = SHAInet::GGUFExpertCache.new(list, n_exp, 3)
+        cache = SHAInet::GGUFExpertCache.new(list, n_exp, 3, pinned)
+        cache.pinned_bytes.should be > 0 if pinned > 0
       end
       n_exp.times do |e|
         ws = parts.map_with_index do |(k, n, b), pi|
@@ -437,7 +445,7 @@ describe SHAInet::GGUFMoEGrouped do
       end
       scale = want.max_of(&.abs)
       got.each_with_index { |v, i| v.should be_close(want[i], 1e-4 * scale) }
-      cache.try(&.misses).should eq(0) if cached # the batched paths stream misses, never admit them
+      cache.try(&.misses).should eq(0) if pinned # the batched paths stream misses, never admit them
     end
   end
 end

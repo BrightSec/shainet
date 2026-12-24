@@ -278,9 +278,13 @@ module SHAInet
       @parts[part].bytes
     end
 
+    def pinned?(e : Int32) : Bool
+      @first_pinned <= e < @n_experts
+    end
+
     # Expert e's bytes of `part` in host memory.
     def host_part(e : Int32, part : Int32) : Pointer(UInt8)
-      return @pinned_parts[part] + (e - @first_pinned).to_u64 * @parts[part].bytes if e >= @first_pinned
+      return @pinned_parts[part] + (e - @first_pinned).to_u64 * @parts[part].bytes if pinned?(e)
       @parts[part].host + e.to_u64 * @parts[part].bytes
     end
 

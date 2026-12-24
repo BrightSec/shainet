@@ -115,6 +115,26 @@ describe "Qwen4 sparse decode" do
     end
   end
 
+  it "matches host prefill selections across a score scratch boundary with a nonzero row offset" do
+    rows = 1025
+    pending! "no batched QSA kernel" if SHAInet::CUDA.qwen4_qsa_max_rows < rows
+    rng = Random.new(117)
+    dim, heads, pool, blocks = 8, 2, 4, 32
+    gamma = qsa_matrix(1, dim, rng)
+    gd = gamma.to_cuda
+    w = SHAInet::DenseCudaWeight.new(gd)
+    qsa = SHAInet::Qwen4Stack::QSA.new(w, w, gamma.data, gamma.data, heads, dim, pool, blocks, 8, 1e6, 1e-6_f32)
+    start = 4096 * pool - rows - 1
+    qsa.append!(qsa_matrix(start + rows + 1, dim, rng))
+    q = qsa_matrix(rows + 1, heads * dim, rng)
+    qd = q.to_cuda
+    sel = qsa.select_device(qd, 1, start, gd.device_ptr.not_nil!).not_nil!
+    {0, 1, 1023, 1024}.each do |r|
+      query = q.data[(r + 1) * q.cols, q.cols]
+      qsa_read_cells(sel.row(r)).should eq(qsa.select(query, start + 1 + r))
+    end
+  end
+
   {"f16", "fp8", "q4"}.each do |dtype|
     it "matches gathered #{dtype} cache decode exactly for a speculative window" do
       pending! "no QSA decode kernels" unless SHAInet::CUDA.qwen4_qsa_decode_available?

@@ -229,6 +229,14 @@ any expert can be evicted later. Partial pinning, older kernels and unsupported
 layouts keep the host router. `SHAINET_QWEN4_DEVICE_ROUTING=0` forces that path
 for comparison without changing the RAM or VRAM budget.
 
+During prefill, device routing returns just the eight selected logits and IDs
+per token. The host still normalizes them and groups tokens by expert. Grouped
+MoE uploads uncached pinned weights directly; mmap weights still use staging
+buffers. `SHAINET_MOE_DIRECT_PREFILL=0` restores packed host copies.
+Text-only sparse prefill selects attention blocks on the GPU for up to 4096
+query rows at a time. `SHAINET_QWEN4_QSA_PREFILL=0` forces host selection.
+Older CUDA libraries fall back to host selection for both operations.
+
 With DFlash 2, device routing and a complete pinned mirror, the first
 prefill slice seeds each layer's GPU slots with its most frequently routed
 experts instead of the lowest IDs. Decode protects every expert needed by
@@ -304,7 +312,7 @@ uses a `tool` role, and its `<think>`/`<tool_call>` are control tokens.
 Settings: `SHAINET_MAX_CONTEXT` (default 32768) sizes the KV reserve.
 `SHAINET_QWEN4_RESERVE_MB` and `SHAINET_QWEN4_EXPERT_CACHE_MB` override how VRAM is
 split between the reserve and the experts. `SHAINET_PREFILL_CHUNK` sets the prefill
-slice (default 1024).
+slice (Qwen4 default 2048).
 
 **Images in `examples/agent.cr`:** rebuild with `./build_cuda_kernels.sh` and build
 the agent with `-Denable_cuda`. Install ImageMagick 7 (`magick`) for local image

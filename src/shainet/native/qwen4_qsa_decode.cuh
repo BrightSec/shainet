@@ -112,9 +112,12 @@ __global__ void qwen4_qsa_select_kernel(const float* scores, int* cells, int* co
 }
 } // extern "C++"
 
+// Older builds only accept verify windows. Query before mutating the queries in place.
+extern "C" int qwen4_qsa_max_rows() { return 4096; }
+
 extern "C" int qwen4_qsa_norm(float* q, const float* gamma, const double* angles,
                                int rows, int heads, int dim, int rot, float eps) {
-    if (rows < 1 || rows > 8 || heads <= 0 || dim <= 0 || dim > 256 ||
+    if (rows < 1 || rows > qwen4_qsa_max_rows() || heads <= 0 || dim <= 0 || dim > 256 ||
         rot < 0 || rot > dim || rot % 2) return 0;
     qwen4_qsa_norm_kernel<false><<<rows * heads, 256>>>(q, gamma, angles, heads, dim, rot, eps);
     return cudaGetLastError() == cudaSuccess;
@@ -130,7 +133,7 @@ extern "C" int qwen4_qsa_pool(const float* raw, float* dst, const float* gamma, 
 
 extern "C" int qwen4_qsa_select(const float* scores, int* cells, int* counts, int stride,
                                  int rows, int start, int pool, int k, int ld) {
-    if (rows < 1 || rows > 8 || start < 0 || pool < 1 || k < 1 ||
+    if (rows < 1 || rows > qwen4_qsa_max_rows() || start < 0 || pool < 1 || k < 1 ||
         (start + 1) / pool < k || (start + rows) / pool > stride ||
         ld < (long long)k * pool + pool - 1) return 0;
     qwen4_qsa_select_kernel<<<rows, 256>>>(scores, cells, counts, stride, start, pool, k, ld);

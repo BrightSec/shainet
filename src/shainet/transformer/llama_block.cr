@@ -419,8 +419,9 @@ module SHAInet
     # rows as in prefill, and one kernel launch serves every row's selection (llama.cpp runs the
     # slice's selections as one masked attention). False (nothing consumed) when the device path
     # does not apply.
-    def attend_cached_device_rows_selected(x : CudaMatrix, dst : CudaMatrix, sels : Array(Array(Int32))) : Bool
-      return false unless sels.size == x.rows && CUDA.qwen4_selected_attention_available?
+    def attend_cached_device_rows_selected(x : CudaMatrix, dst : CudaMatrix, sels : Array(Array(Int32)) | CUDA::QSASelection) : Bool
+      return false unless CUDA.qwen4_selected_attention_available?
+      return false if sels.is_a?(Array) && sels.size != x.rows
       return false if kv_dtype.f32? || @num_heads // @num_kv_heads > 8 || !(@head_dim == 128 || @head_dim == 256)
       attention_prefill_device_into(x, dst, sels)
     end

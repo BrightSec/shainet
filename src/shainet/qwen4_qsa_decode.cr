@@ -14,6 +14,7 @@ module SHAInet
     @@qsa_norm : QsaNormProc?
     @@qsa_pool : QsaPoolProc?
     @@qsa_select : QsaSelectProc?
+    @@qsa_max_rows = 8
 
     def qwen4_qsa_decode_available? : Bool
       return false unless qwen4_selected_attention_available?
@@ -23,6 +24,9 @@ module SHAInet
           @@qsa_norm = load_kernel_proc("qwen4_qsa_norm", QsaNormProc)
           @@qsa_pool = load_kernel_proc("qwen4_qsa_pool", QsaPoolProc)
           @@qsa_select = load_kernel_proc("qwen4_qsa_select", QsaSelectProc)
+          if max_rows = load_kernel_proc("qwen4_qsa_max_rows", Proc(Int32))
+            @@qsa_max_rows = max_rows.call
+          end
         end
       {% end %}
       !!(@@qsa_norm && @@qsa_select)
@@ -30,6 +34,10 @@ module SHAInet
 
     def qwen4_qsa_pool_available? : Bool
       qwen4_qsa_decode_available? && !@@qsa_pool.nil?
+    end
+
+    def qwen4_qsa_max_rows : Int32
+      qwen4_qsa_decode_available? ? @@qsa_max_rows : 0
     end
 
     def qwen4_qsa_pool(raw, dst, gamma, angles, groups, pool, dim, rot, eps) : Bool

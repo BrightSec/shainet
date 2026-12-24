@@ -12,6 +12,39 @@ struct Qwen4ExpertPools {
 
 using RouteWord = unsigned long long;
 
+// Prefill still builds expert runs on the host. Return only the eight winning
+// logits and indices per token, in host order, for the original Float64 softmax.
+__global__ void qwen4_prefill_top8_kernel(const float* logits, float* out, int rows, int ne) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) return;
+    const float* x = logits + row * ne;
+    dflash2::Candidate items[8];
+    bool invalid = false;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int id = lane + 32 * j;
+        const unsigned key = id < ne ? dflash2::finite_key(x[id]) : 0;
+        invalid |= id < ne && !key;
+        items[j] = {key, id};
+    }
+    // Preserve the host route for non-finite inputs rather than silently dropping them.
+    if (__any_sync(0xffffffffu, invalid)) {
+        if (lane == 0) reinterpret_cast<int*>(out)[row * 16] = -1;
+        return;
+    }
+    const auto pick = dflash2::warp_top(items, 8);
+    if (lane < 8) {
+        reinterpret_cast<int*>(out)[row * 16 + lane] = pick.id;
+        out[row * 16 + lane + 8] = x[pick.id];
+    }
+}
+
+extern "C" int qwen4_prefill_top8(const float* logits, float* out, int rows, int ne) {
+    if (rows < 1 || ne < 8 || ne > 256) return 0;
+    qwen4_prefill_top8_kernel<<<(rows + 7) / 8, 256>>>(logits, out, rows, ne);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 __global__ void qwen4_route_kernel(const float* logits, int* meta, RouteWord* state,
                                    int rows, int ne, int slots, Qwen4ExpertPools pools) {
     constexpr unsigned mask = 0xffffffffu;

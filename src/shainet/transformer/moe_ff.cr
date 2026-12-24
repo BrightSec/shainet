@@ -629,9 +629,31 @@ module SHAInet
       forward_device_prefill(x)
     end
 
+    # Borrow the output workspace before zeroing it. Device routing requires
+    # normalized top-8, so scores outside the shortlist do not affect the weights.
+    private def prefill_top8(logits : CudaMatrix, dst : CudaMatrix, buckets) : Bool
+      return false unless @route_cache && dst.cols >= 16 &&
+                          CUDA.qwen4_prefill_top8(logits.device_ptr.not_nil!, dst.device_ptr.not_nil!, logits.rows, @num_experts)
+      data = dst.raw_data.to_unsafe
+      CUDA.memcpy(data.as(Pointer(Void)), dst.device_ptr.not_nil!.as(Pointer(Void)), logits.rows.to_u64 * 16 * 4,
+        CUDA::MemcpyKind::DeviceToHost) == 0 || raise "Qwen4 prefill selection readback failed"
+      ids = data.as(Pointer(Int32))
+      return false if logits.rows.times.any? { |r| ids[r * 16] < 0 }
+      weights = uninitialized Float64[8]
+      logits.rows.times do |t|
+        row = t * 16
+        maxl = data[row + 8].to_f64
+        sum = 0.0
+        8.times do |j|
+          weights[j] = Math.exp(data[row + 8 + j].to_f64 - maxl)
+          sum += weights[j]
+        end
+        8.times { |j| buckets[ids[row + j]] << {t, weights[j] / sum} }
+      end
+      true
+    end
+
     # Device-resident PREFILL: activations stay on the device across every expert.
-    # The only transfer is the router logits, one [tokens, num_experts] readback per
-    # layer, because top-k is a host decision.
     private def forward_device_prefill(x : CudaMatrix) : CudaMatrix?
       return unless x.rows > 1 # decode has its own tuned path
       return unless self.class.device_decode_enabled?
@@ -644,17 +666,19 @@ module SHAInet
       rows = x.rows
       x.sync_to_device!("moe_prefill_in") unless x.device_dirty?
 
-      # One router GEMM for every token, and its logits are the ONLY thing read
-      # back: [tokens, num_experts], not per expert.
-      logits = Profile.measure("ffn.router") { device_router_logits(x) }
+      dst = row_workspace(@@prefill_dst, rows)
+      logits = Profile.measure("ffn.router") { device_router_logits(x, readback: false) }
 
       # Invert the routing: instead of "which experts does this token want", ask
       # "which tokens want this expert". A token's top-k choice is unchanged, so the
       # arithmetic is identical -- only the order the work is issued in differs.
       buckets = Array(Array(Tuple(Int32, Float64))).new(@num_experts) { [] of Tuple(Int32, Float64) }
       Profile.measure("ffn.topk") do
-        rows.times do |t|
-          top_k_gating(logits, t).each { |(e, w)| buckets[e] << {t, w} }
+        unless prefill_top8(logits, dst, buckets)
+          logits.sync_from_device!("moe_router")
+          rows.times do |t|
+            top_k_gating(logits, t).each { |(e, w)| buckets[e] << {t, w} }
+          end
         end
       end
 
@@ -662,7 +686,6 @@ module SHAInet
         cache.seed_prefill(buckets.map(&.size))
       end
 
-      dst = row_workspace(@@prefill_dst, rows)
       dst.zero!
 
       if rows > GGUFMatrix::MULTIROW_MAX_ROWS && GGUFMoEGrouped.enabled? && grouped_capable?

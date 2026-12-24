@@ -6259,6 +6259,6 @@ int draft_argmax(const float* logits, int n, int* out) {
 } // extern "C"
 
 #include "qwen4_qsa_decode.cuh"
+#include "dflash2_select.cuh"
 #include "qwen4_route.cuh"
 #include "dflash2_backbone.cuh"
-#include "dflash2_select.cuh"

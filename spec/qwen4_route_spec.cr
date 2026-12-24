@@ -14,6 +14,28 @@ private def routed_layer(parts, experts, slots, pinned, router, reuse = false)
 end
 
 describe "Qwen4 device routing" do
+  it "matches host prefill with tied routes, pinned misses and a partial final warp group" do
+    pending! "no GPU route kernel" unless SHAInet::CUDA.qwen4_route_available?
+    d, ne, rows = 256, 37, 19
+    rng = Random.new(267)
+    parts = Array.new(3) do
+      w = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+      (ne * d).times { |i| w[i * 144, 4].fill(0x10_u8) }
+      SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, (d * 144).to_u64)
+    end
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    router.data.map! { rng.rand(4).to_f32 }
+    x = SHAInet::SimpleMatrix.new(rows, d)
+    rows.times { |r| x[r, r] = 1_f32 }
+    host, _ = routed_layer(parts, ne, ne, 0, router)
+    gpu, cache = routed_layer(parts, ne, 8, ne, router)
+    gpu.enable_device_routing(cache).should be_true
+    input = x.to_cuda
+    expected = host.forward_device_batch(input).not_nil!.to_flat_array
+    gpu.forward_device_batch(input).not_nil!.to_flat_array.should eq(expected)
+    cache.streamed.should be > 0
+  end
+
   it "seeds the first prefill by demand, preserving the chosen projections across later prefills" do
     pending! "no reuse kernel" unless SHAInet::CUDA.qwen4_route_reuse_available?
     d, ne, slots = 256, 16, 8

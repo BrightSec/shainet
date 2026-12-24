@@ -294,7 +294,7 @@ module SHAInet
         end
         unless buf && buf.cols >= rows * @rot * 2
           buf.try(&.free!)
-          buf = @@angles[stride] = CudaMatrix.new(1, GGUFMatrix::MULTIROW_MAX_ROWS * @rot * 2)
+          buf = @@angles[stride] = CudaMatrix.new(1, Math.max(rows, GGUFMatrix::MULTIROW_MAX_ROWS) * @rot * 2)
         end
         host = buf.raw_data.to_unsafe.as(Pointer(Float64))
         half = @rot // 2
@@ -321,20 +321,22 @@ module SHAInet
         {% end %}
         rows = q.rows - r0
         first = start + r0
-        return unless r0 >= 0 && rows.in?(1..GGUFMatrix::MULTIROW_MAX_ROWS) && q.cols == @heads * @dim
+        return unless r0 >= 0 && rows.in?(1..CUDA.qwen4_qsa_max_rows) && q.cols == @heads * @dim
         return unless @dim.in?(1..256) && @rot.in?(0..@dim) && @rot.even? && @blocks > 0 && sparse?(first)
         stride = (first + rows) // @kpool
-        return unless stride <= @n_pooled && CUDA.qwen4_qsa_decode_available?
+        return unless stride <= @n_pooled
+        # Keep score scratch bounded even when a full prefill slice follows a long history.
+        tile = Math.min(rows, Math.max(1, (4 * 1024 * 1024) // stride))
         sc = @@rscores
-        unless sc && sc.cols >= rows * stride
+        unless sc && sc.cols >= tile * stride
           sc.try(&.free!)
-          sc = @@rscores = CudaMatrix.new(1, Math.max(2048, rows * stride * 2))
+          sc = @@rscores = CudaMatrix.new(1, Math.max(2048, tile * stride * 2))
         end
         ld = @blocks * @kpool + @kpool - 1
         buf = @@selection
         unless buf && buf.cols >= rows * (ld + 1)
           buf.try(&.free!)
-          buf = @@selection = CudaMatrix.new(1, GGUFMatrix::MULTIROW_MAX_ROWS * (ld + 1))
+          buf = @@selection = CudaMatrix.new(1, Math.max(rows, GGUFMatrix::MULTIROW_MAX_ROWS) * (ld + 1))
         end
         counts = buf.device_ptr.not_nil!.as(Pointer(Int32))
         sel = CUDA::QSASelection.new(counts + rows, counts, ld)
@@ -342,10 +344,15 @@ module SHAInet
         CUDA.qwen4_qsa_norm(src, gamma, decode_angles(first, rows), rows, @heads, @dim, @rot, @eps) ||
           raise "qwen4_qsa_norm failed"
         q.mark_device_dirty!
-        CUDA.qwen4_qsa_scores_rows(@pooled.not_nil!.device_ptr.not_nil!, src, sc.device_ptr.not_nil!,
-          stride, @heads, @dim, (1.0 / Math.sqrt(@dim)).to_f32, rows, stride) || raise "qwen4_qsa_scores_rows failed"
-        CUDA.qwen4_qsa_select(sc.device_ptr.not_nil!, sel, stride, rows, first, @kpool, @blocks) ||
-          raise "qwen4_qsa_select failed"
+        off = 0
+        while off < rows
+          n = Math.min(rows - off, tile)
+          CUDA.qwen4_qsa_scores_rows(@pooled.not_nil!.device_ptr.not_nil!, src + off * q.cols, sc.device_ptr.not_nil!,
+            stride, @heads, @dim, (1.0 / Math.sqrt(@dim)).to_f32, n, stride) || raise "qwen4_qsa_scores_rows failed"
+          CUDA.qwen4_qsa_select(sc.device_ptr.not_nil!, sel.row(off), stride, n, first + off, @kpool, @blocks) ||
+            raise "qwen4_qsa_select failed"
+          off += n
+        end
         sel
       end
 
@@ -869,7 +876,9 @@ module SHAInet
       CUDA.qwen4_hc_norm(res.device_ptr.not_nil!, dconst(m.norm), xn.device_ptr.not_nil!, t * @hc, @d, @hc, @eps) ||
         raise "qwen4_hc_norm failed"
       xn.mark_device_dirty!
-      li = dbuf(:li, t, m.down.cols)
+      # The output head has no injection columns. Sharing its buffer with
+      # the layers would free and reallocate both shapes on every step.
+      li = dbuf(m.inject? ? :li : :head_li, t, m.down.cols)
       m.down.gemv_into(xn, li)
       lo = dbuf(:lo, t, m.lo)
       wts = dbuf(:wts, t, @hc)
@@ -917,8 +926,9 @@ module SHAInet
       dst
     end
 
-    # Attention with the QSA selection: rows still in the dense range in one call, the rest one row at
-    # a time over their selected cells. False when the device path declines (nothing consumed).
+    @@qsa_prefill : Bool = ENV.fetch("SHAINET_QWEN4_QSA_PREFILL", "1") != "0"
+
+    # Dense prefix, then the sparse suffix over each row's selected cells.
     private def attend_qsa(block : LlamaBlock, qsa : QSA, x : CudaMatrix, dst : CudaMatrix) : Bool
       t = x.rows
       start = block.cached_length
@@ -945,7 +955,8 @@ module SHAInet
       qsa.q_proj.gemv_into(x, qd)
       sparse = t - split
       if sparse > GGUFMatrix::MULTIROW_MAX_ROWS && CUDA.qwen4_selected_attention_available?
-        sels = qsa.select_rows(to_host(qd), split, t, start)
+        sels = qsa.select_device(qd, split, start, dconst(qsa.q_norm)) if @@qsa_prefill
+        sels ||= qsa.select_rows(to_host(qd), split, t, start)
         xs = split == 0 ? x : dbuf(:qsa_xsp, sparse, @d)
         copy_rows(xs, 0, x, split, sparse) unless split == 0
         ds = split == 0 ? dst : dbuf(:qsa_dsp, sparse, @d)
@@ -1177,6 +1188,18 @@ module SHAInet
     # normalization for small rows unless explicitly requested.
     @@ple_decode : Bool = ENV["SHAINET_QWEN4_PLE_DECODE"]? == "1"
 
+    private def ple_projections(p : PLE, emb : SimpleMatrix) : {CudaMatrix, CudaMatrix}
+      emb_d = dbuf(:ple_emb, emb.rows, emb.cols)
+      upload(emb_d, emb.data.to_unsafe)
+      key = dbuf(:ple_key, emb.rows, @hc * @d)
+      value = dbuf(:ple_value, emb.rows, @d)
+      GGUFMatrix.with_shared_input(emb_d) do
+        p.key.gemv_into(emb_d, key)
+        p.value.gemv_into(emb_d, value)
+      end
+      {key, value}
+    end
+
     # Keep the residual on the device; only the n-gram lookup and history live on the host.
     private def ple_forward_device(p : PLE, res : CudaMatrix, t : Int32, start : Int32, decode : Bool = @@ple_decode) : Bool
       n_hist = (p.kernel - 1) * p.dilation
@@ -1203,14 +1226,7 @@ module SHAInet
             (emb.data.to_unsafe + r * emb_w + h * hd).copy_from(buf, hd)
           end
         end
-        emb_d = dbuf(:ple_emb, n, emb_w)
-        upload(emb_d, emb.data.to_unsafe)
-        key = dbuf(:ple_key, n, w)
-        value = dbuf(:ple_value, n, @d)
-        GGUFMatrix.with_shared_input(emb_d) do
-          p.key.gemv_into(emb_d, key)
-          p.value.gemv_into(emb_d, value)
-        end
+        key, value = ple_projections(p, emb)
         qn = dbuf(:ple_qn, n, w)
         gated = dbuf(:ple_gated, n, w)
         rp = res.device_ptr.not_nil! + r0.to_i64 * w
@@ -1264,9 +1280,18 @@ module SHAInet
         end
       end
 
-      key = gpu_matmul(emb, p.key)     # [T, hc * d]
-      value = gpu_matmul(emb, p.value) # [T, d]
-      kn = stream_norm(key.data, t, p.norm_key)
+      # Reuse the projection buffers even when the reductions must stay
+      # on the host for decode precision. Both products read the same input.
+      if t <= GGUFMatrix::MULTIROW_MAX_ROWS && device_capable?
+        kd, vd = ple_projections(p, emb)
+        kd.sync_from_device!("qwen4_ple_key")
+        vd.sync_from_device!("qwen4_ple_value")
+        key, value = kd.raw_data, vd.raw_data
+      else
+        key = gpu_matmul(emb, p.key).data
+        value = gpu_matmul(emb, p.value).data
+      end
+      kn = stream_norm(key, t, p.norm_key)
       qn = stream_norm(res, t, p.norm_query)
       inv_sqrt = 1.0 / Math.sqrt(@d.to_f64)
 
@@ -1280,7 +1305,7 @@ module SHAInet
           mag = Math.sqrt(Math.max(sc.abs, 1e-6))
           sg = sc > 0 ? 1.0 : (sc < 0 ? -1.0 : 0.0)
           gate = (1.0 / (1.0 + Math.exp(-sg * mag))).to_f32
-          @d.times { |i| gated[base + i] = value.data[r * @d + i] * gate }
+          @d.times { |i| gated[base + i] = value[r * @d + i] * gate }
         end
       end
 
