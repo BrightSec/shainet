@@ -281,6 +281,29 @@ module SHAInet
     @pair_seen = Set(Int32).new
     private alias PairWeight = GGUFMatrix | GGUFCachedMatrix
     @pair_weights = [] of Tuple(PairWeight, PairWeight, PairWeight)
+    @route_cache : GGUFExpertCache?
+
+    # Called once by the Qwen4 loader after binding all three projections of
+    # every expert to the same immutable part-major pools.
+    def enable_device_routing(cache : GGUFExpertCache) : Bool
+      return false unless @@pairs && @top_k == 8 && norm_topk_prob? && cache.n_experts == @num_experts &&
+                          cache.n_slots >= @top_k && cache.device_routable?(@d_model, @experts.first.gate_proj.cols) &&
+                          (0...3).all? { |i| PAIR_TYPES.includes?(cache.part_type(i)) }
+      @experts.each_with_index do |ex, e|
+        {ex.gate_proj, ex.up_proj, ex.down_proj}.each_with_index do |w, part|
+          case w
+          when GGUFCachedMatrix
+            return false unless w.cache.same?(cache) && w.expert == e && w.part == part
+          when GGUFMatrix
+            return false unless cache.full? && cache.view_resident(e, part).same?(w)
+          else
+            return false
+          end
+        end
+      end
+      @route_cache = cache
+      true
+    end
 
     private def pair_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
       if m = @pair_bufs[role]?
@@ -349,42 +372,33 @@ module SHAInet
       t = x.rows
       return unless @@pairs && 1 <= t <= GGUFMatrix::MULTIROW_MAX_ROWS
       return unless CUDA.moe_pairs_available? && @router.is_a?(CudaMatrix)
-      logits = Profile.measure("ffn.router") { device_router_logits(x) }
       kk = @top_k
       np = t * kk
-      Profile.measure("ffn.topk") do
-        @pair_gating.clear
-        t.times { |r| top_k_gating(logits, r, @pair_gating) }
-      end
-
-      # One upload: xmap[P] | identity[P] | weights[P] (4 bytes each), then 3 * P pointers.
+      # xmap[P] | identity[P] | weights[P] | 3 * P pointers | optional miss list.
       ints = 3 * np * 4
       ptr_off = (ints + 7) & ~7
       bytes = (ptr_off + 3 * np * 8).to_u64
-      @pair_host = Bytes.new(bytes) if @pair_host.size < bytes
-      hp = @pair_host.to_unsafe
-      types = Profile.measure("ffn.pair_resolve") do
-        @pair_seen.clear if t > 1
-        @pair_gating.each_with_index do |(e, wgt), i|
-          @pair_seen << e if t > 1
-          hp.as(Pointer(Int32))[i] = i // kk
-          hp.as(Pointer(Int32))[np + i] = i
-          hp.as(Pointer(Float32))[2 * np + i] = wgt.to_f32
-        end
-        plan = plan_pairs(t == 1 ? kk : @pair_seen.size) || return
-        pair_pointers((hp + ptr_off).as(Pointer(Pointer(UInt8))), np)
-        plan
-      end
-      ff = @pair_weights.first[0].cols
-      if bytes > @pair_meta_bytes
+      cache = @route_cache
+      cache = nil if cache && np > cache.n_slots
+      need = cache ? bytes + (np + 1).to_u64 * 4 : bytes
+      if need > @pair_meta_bytes
         pm = Pointer(Void).null
-        return unless CUDA.malloc(pointerof(pm), bytes) == 0
+        return unless CUDA.malloc(pointerof(pm), need) == 0
         CUDA.free(@pair_meta.as(Pointer(Void))) unless @pair_meta.null?
         @pair_meta = pm.as(Pointer(UInt8))
-        @pair_meta_bytes = bytes
+        @pair_meta_bytes = need
       end
-      return unless CUDA.memcpy(@pair_meta.as(Pointer(Void)), hp.as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice) == 0
       xmap = @pair_meta.as(Pointer(Int32))
+      if cache
+        Profile.measure("ffn.device_route") do
+          cache.route_pairs(device_router_logits(x, readback: false), xmap)
+        end
+        types = {cache.part_type(0), cache.part_type(1), cache.part_type(2)}
+        ff = @experts.first.gate_proj.cols
+      else
+        types = host_pair_plan(x, np, ptr_off, bytes) || return
+        ff = @pair_weights.first[0].cols
+      end
       ident = xmap + np
       wts = (@pair_meta + 2 * np * 4).as(Pointer(Float32))
       wmap = (@pair_meta + ptr_off).as(Pointer(Pointer(UInt8)))
@@ -407,6 +421,32 @@ module SHAInet
       return unless ok
       res.mark_device_dirty!
       res
+    end
+
+    private def host_pair_plan(x : CudaMatrix, np : Int32, ptr_off : Int32, bytes : UInt64)
+      t = x.rows
+      kk = @top_k
+      logits = Profile.measure("ffn.router") { device_router_logits(x) }
+      Profile.measure("ffn.topk") do
+        @pair_gating.clear
+        t.times { |r| top_k_gating(logits, r, @pair_gating) }
+      end
+      @pair_host = Bytes.new(bytes) if @pair_host.size < bytes
+      hp = @pair_host.to_unsafe
+      types = Profile.measure("ffn.pair_resolve") do
+        @pair_seen.clear if t > 1
+        @pair_gating.each_with_index do |(e, wgt), i|
+          @pair_seen << e if t > 1
+          hp.as(Pointer(Int32))[i] = i // kk
+          hp.as(Pointer(Int32))[np + i] = i
+          hp.as(Pointer(Float32))[2 * np + i] = wgt.to_f32
+        end
+        plan = plan_pairs(t == 1 ? kk : @pair_seen.size) || return
+        pair_pointers((hp + ptr_off).as(Pointer(Pointer(UInt8))), np)
+        plan
+      end
+      return unless CUDA.memcpy(@pair_meta.as(Pointer(Void)), hp.as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice) == 0
+      types
     end
 
     # Device row in, device row out, with NO readback. This is the variant the block
@@ -699,9 +739,9 @@ module SHAInet
       dst
     end
 
-    # The cache LRU needs host decisions. The blocking default-stream readback already
-    # waits for cuBLAS, and top-k can consume the product's host mirror directly.
-    private def device_router_logits(m : CudaMatrix) : CudaMatrix
+    # The host path consumes the product's mirror. Device routing instead queues
+    # selection on the same stream, with no intermediate readback.
+    private def device_router_logits(m : CudaMatrix, readback : Bool = true) : CudaMatrix
       r = @router.as(CudaMatrix)
       # One product buffer per layer, reallocated only when the row count changes: decode reuses it
       # every token instead of a cudaMalloc/cudaFree pair per layer per token.
@@ -711,7 +751,7 @@ module SHAInet
         prod = @router_out = CudaMatrix.new(m.rows, r.cols)
       end
       prod.gemm!(m, r, synchronize: false)
-      prod.sync_from_device!("moe_router")
+      prod.sync_from_device!("moe_router") if readback
       prod
     end
 

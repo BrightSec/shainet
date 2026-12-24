@@ -1,4 +1,5 @@
 require "./gguf_matrix"
+require "../qwen4_route"
 
 module SHAInet
   # Owned separately from the mmap: CUDA cannot reliably register read-only file pages.
@@ -37,8 +38,8 @@ module SHAInet
 
     getter n_experts : Int32
     getter n_slots : Int32
-    getter hits : UInt64 = 0_u64
-    getter misses : UInt64 = 0_u64
+    @hits = 0_u64
+    @misses = 0_u64
 
     @pools : Array(Pointer(UInt8))
     @views : Array(Array(GGUFMatrix)) # [slot][part]
@@ -49,6 +50,7 @@ module SHAInet
     @pinned : PinnedWeights?
     @pinned_parts = [] of Pointer(UInt8)
     @first_pinned : Int32
+    @route_state : CudaMatrix?
 
     def initialize(@parts : Array(Part), @n_experts : Int32, @n_slots : Int32, pin_count : Int32 = 0)
       raise ArgumentError.new("expert cache needs 1..#{@n_experts} slots, got #{@n_slots}") unless 1 <= @n_slots <= @n_experts
@@ -96,9 +98,70 @@ module SHAInet
       @n_slots == @n_experts
     end
 
+    def hits : UInt64
+      sync_route_state
+      @hits
+    end
+
+    def misses : UInt64
+      sync_route_state
+      @misses
+    end
+
+    # A device miss must be resolvable without dereferencing an ordinary file mapping.
+    def device_routable?(d : Int32, ff : Int32) : Bool
+      return false unless (full? || @first_pinned == 0) && @n_experts <= 256 && @parts.size == 3
+      return false unless d > 0 && ff > 0 && d % 256 == 0 && ff % 256 == 0
+      @parts.each_with_index do |p, part|
+        return false unless p.rows == (part == 2 ? ff : d) && p.cols == (part == 2 ? d : ff)
+        block, values = GGUF::BLOCK_SIZE[p.type]
+        return false unless p.bytes == p.rows.to_u64 // values * block * p.cols &&
+                            p.bytes <= Int32::MAX && p.bytes % 16 == 0
+      end
+      CUDA.qwen4_route_available?
+    end
+
+    # While decoding the device owns the LRU. Transfer it only at host/device
+    # transitions, e.g. prefill after a tool call or an explicit statistics query.
+    def route_pairs(logits : CudaMatrix, meta : Pointer(Int32))
+      raise "unmapped Qwen4 expert backing" unless full? || @first_pinned == 0
+      raise "invalid Qwen4 router width" unless logits.cols == @n_experts
+      state = @route_state ||= CudaMatrix.new(1, 2 * (3 + 2 * @n_slots))
+      unless state.device_dirty?
+        words = state.raw_data.to_unsafe.as(Pointer(UInt64))
+        words[0], words[1], words[2] = @clock, @hits, @misses
+        @n_slots.times do |s|
+          words[3 + s] = @owner[s].to_u64
+          words[3 + @n_slots + s] = @stamp[s]
+        end
+        state.mark_host_modified!
+        state.sync_to_device!("moe_lru")
+      end
+      CUDA.qwen4_route(logits.device_ptr.not_nil!, meta, state.device_ptr.not_nil!.as(Pointer(UInt64)),
+        logits.rows, @n_experts, @n_slots, @pools, @pinned.try(&.ptr) || Pointer(UInt8).null,
+        @parts[0].bytes.to_i32, @parts[1].bytes.to_i32, @parts[2].bytes.to_i32)
+      state.mark_device_dirty!
+    end
+
+    private def sync_route_state
+      state = @route_state
+      return unless state && state.device_dirty?
+      state.sync_from_device!("moe_lru")
+      raise "Qwen4 routing state readback failed" if state.device_dirty?
+      words = state.raw_data.to_unsafe.as(Pointer(UInt64))
+      @clock, @hits, @misses = words[0], words[1], words[2]
+      @slot_of.fill(-1)
+      @n_slots.times do |s|
+        @owner[s] = e = words[3 + s].to_i32
+        @slot_of[e] = s
+        @stamp[s] = words[3 + @n_slots + s]
+      end
+    end
+
     # The default stream orders the replacement after prior readers and before the new GEMVs.
     # A pinned source lets the CPU queue every part without waiting for each copy.
     def view(e : Int32, part : Int32) : GGUFMatrix
+      sync_route_state
       s = @slot_of[e]
       if s < 0
         s = victim
@@ -124,6 +187,7 @@ module SHAInet
     end
 
     def view_resident(e : Int32, part : Int32) : GGUFMatrix
+      sync_route_state
       s = @slot_of[e]
       raise "expert #{e} is not resident" if s < 0
       @views[s][part]
@@ -134,6 +198,7 @@ module SHAInet
     # expert once, in index order, and admitting them all would cycle the LRU and evict exactly the
     # experts decode is about to need.
     def view_or_stage(e : Int32, part : Int32) : GGUFMatrix
+      sync_route_state
       if (s = @slot_of[e]) >= 0
         @hits += 1 if part == 0
         @stamp[s] = (@clock += 1)
@@ -166,6 +231,7 @@ module SHAInet
     # For a batched product that copies the uncached experts itself: the device bytes of part `part`
     # of expert e when it is cached (counted as a hit), else null (counted as streamed, not admitted).
     def batch_ptr(e : Int32, part : Int32) : Pointer(UInt8)
+      sync_route_state
       if (s = @slot_of[e]) >= 0
         @hits += 1 if part == 0
         @stamp[s] = (@clock += 1)

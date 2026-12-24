@@ -1,5 +1,61 @@
 require "./spec_helper"
 
+private def routed_layer(parts, experts, slots, pinned, router)
+  d = 256
+  moe = SHAInet::MoEFF.new(d, d, experts, 8, true)
+  moe.router = router.to_cuda
+  cache = SHAInet::GGUFExpertCache.new(parts, experts, slots, pinned)
+  moe.experts.each_with_index do |ex, e|
+    ex.gate_proj = SHAInet::GGUFCachedMatrix.new(cache, e, 0, d, d)
+    ex.up_proj = SHAInet::GGUFCachedMatrix.new(cache, e, 1, d, d)
+    ex.down_proj = SHAInet::GGUFCachedMatrix.new(cache, e, 2, d, d)
+  end
+  {moe, cache}
+end
+
+describe "Qwen4 device routing" do
+  it "matches host top-8, expert order, eviction and counters across decode, verify and host transitions" do
+    pending! "no GPU route kernel" unless SHAInet::CUDA.qwen4_route_available?
+    d, ne = 256, 256
+    rng = Random.new(17)
+    parts = Array.new(3) do
+      weights = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+      (ne * d).times do |i|
+        weights[i * 144, 4].fill(0x10_u8)
+      end
+      SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, weights.to_unsafe, (d * 144).to_u64)
+    end
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    router.data.map! { (rng.rand - 0.5).to_f32 }
+    ne.times { |e| router[0, e] = e >= 243 ? 1.0_f32 : 0.0_f32 }
+    {64, ne}.each do |slots|
+      host, reference = routed_layer(parts, ne, slots, 0, router)
+      gpu, cache = routed_layer(parts, ne, slots, ne, router)
+      gpu.enable_device_routing(cache).should be_true
+      {1, 2, 8, 8, 1}.each_with_index do |rows, step|
+        x = SHAInet::SimpleMatrix.new(rows, d)
+        rows.times { |r| x[r, r == 0 ? 0 : step * 8 + r] = 1.0_f32 }
+        input = x.to_cuda
+        want = host.forward_device_pairs(input).not_nil!.to_flat_array
+        before = SHAInet::CudaMatrix.sync_sources_stats["from_device:moe_router"]? || 0
+        gpu.forward_device_pairs(input).not_nil!.to_flat_array.should eq(want)
+        (SHAInet::CudaMatrix.sync_sources_stats["from_device:moe_router"]? || 0).should eq(before)
+        next unless step == 2
+        # A prefill-style lookup, followed by a host decode admission, must see
+        # the current device-resident weights and update the next device LRU.
+        ne.times { |e| cache.batch_ptr(e, 0).null?.should eq(reference.batch_ptr(e, 0).null?) }
+        cache.view(155, 0)
+        reference.view(155, 0)
+      end
+      cache.hits.should eq(reference.hits)
+      cache.misses.should eq(reference.misses)
+      ne.times { |e| cache.batch_ptr(e, 0).null?.should eq(reference.batch_ptr(e, 0).null?) }
+    end
+    partial, cache = routed_layer(parts, ne, 16, 16, router)
+    partial.enable_device_routing(cache).should be_false
+  end
+end
+
 describe "Qwen4 cached MoE pair routing" do
   {true, false}.each do |normalize|
     it "keeps selected slots valid and counts each pair once (normalized: #{normalize})" do

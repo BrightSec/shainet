@@ -6196,3 +6196,4 @@ int draft_argmax(const float* logits, int n, int* out) {
 } // extern "C"
 
 #include "qwen4_qsa_decode.cuh"
+#include "qwen4_route.cuh"
