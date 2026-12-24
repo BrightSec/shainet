@@ -238,6 +238,10 @@ do not change. `SHAINET_QWEN4_EXPERT_REUSE=0` restores the original LRU
 path. `SHAINET_SPEC_STATS=1` reports the MiB of expert weights loaded by
 decode misses, excluding initial seeding, prefill and PCIe protocol overhead.
 
+For eight or more routed pairs, CUDA uses specialized IQ3_S, IQ3_XXS and
+IQ4_XS kernels for the 2048-to-512 and 512-to-2048 expert projections.
+Set `SHAINET_QWEN4_IQ_PAIRS=0` to compare with the generic 16-warp launch.
+
 Rebuild with `./build_cuda_kernels.sh` and recompile the agent with
 `--release -Denable_cuda` for device-side sparse block selection and draft
 argmax. Older kernel libraries fall back to host selection. For comparison,

@@ -45,6 +45,49 @@ private def gemv_mr_weight(type : SHAInet::GGUF::GGMLType, bs : Int32, scales : 
   w
 end
 
+describe "routed expert GEMV", tags: "cuda" do
+  {SHAInet::GGUF::GGMLType::IQ3_S, SHAInet::GGUF::GGMLType::IQ3_XXS, SHAInet::GGUF::GGMLType::IQ4_XS}.each do |type|
+    it "matches scalar #{type} projections for repeated routes and both Qwen4 shapes" do
+      pending! "no pair kernels" unless SHAInet::CUDA.moe_pairs_available?
+      bs, scales = GEMV_MR_TYPES[type]
+      rng = Random.new(235)
+      [{2048, 512}, {512, 2048}, {768, 37}].each do |(k, n)|
+        # Two overlapping n-row weight views; neither is tied to the input row.
+        bytes = gemv_mr_weight(type, bs, scales, n + 1, k)
+        weight = SHAInet::GGUFMatrix.new(k, n + 1, type, bytes.to_unsafe, bytes.size)
+        inputs = SHAInet::SimpleMatrix.new(4, k)
+        inputs.data.map! { (rng.rand - 0.5).to_f32 }
+        x = inputs.to_cuda
+        reference = SHAInet::GGUFMatrix.with_decode_rows { weight.gemv(x) }
+        reference.sync_from_device!
+        pairs = 32
+        meta = SHAInet::CudaMatrix.new(1, 3 * pairs)
+        xmap = meta.raw_data.to_unsafe.as(Pointer(Int32))
+        wmap = (xmap + pairs).as(Pointer(Pointer(UInt8)))
+        pairs.times do |p|
+          xmap[p] = (p * 3) % 4
+          wmap[p] = weight.dev_ptr + (p // 4 % 2) * bs * (k // 256)
+        end
+        meta.mark_host_modified!
+        meta.sync_to_device!("spec")
+        indices = meta.device_ptr.not_nil!.as(Pointer(Int32))
+        pointers = (indices + pairs).as(Pointer(Pointer(UInt8)))
+        out_dev = SHAInet::CudaMatrix.new(pairs, n)
+        SHAInet::CUDA.moe_gemv_pairs(type.value.to_i32, x.device_ptr.not_nil!, indices, pointers,
+          out_dev.device_ptr.not_nil!, pairs, n, k).should be_true
+        out_dev.mark_device_dirty!
+        out_dev.sync_from_device!
+        pairs.times do |p|
+          offset = xmap[p] * (n + 1) + (p // 4 % 2)
+          out_dev.raw_data[p * n, n].should eq(reference.raw_data[offset, n])
+        end
+        {x, reference, meta, out_dev}.each(&.free!)
+        weight.free!
+      end
+    end
+  end
+end
+
 describe "multi-row GEMV" do
   GEMV_MR_TYPES.each do |type, (bs, scales)|
     it "matches the single-row GEMV for #{type}", tags: "cuda" do

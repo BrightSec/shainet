@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
-#include "iq_tables.cuh"  // i-quant codebook grids in constant memory
+#include "iq_tables.cuh"
 #include "qwen4_vision.cuh"
 
 // Device kernels
@@ -3918,6 +3918,9 @@ __device__ __forceinline__ float iq3_dot8(unsigned int g1, unsigned int g2, unsi
     return s;
 }
 
+// Blocks is the number of 256-value blocks in a weight row, or zero for runtime K.
+extern "C++" {
+template <int Blocks = 0>
 __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
                                    const unsigned char* __restrict__ w,
                                    float* __restrict__ y,
@@ -3940,7 +3943,7 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
     const int m = blockIdx.y;
     if (m >= M) return;
 
-    const int nblocks = K / GGUF_QK_K;
+    const int nblocks = Blocks ? Blocks : K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ3XXS_BLOCK_BYTES;
     // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
     const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
@@ -3974,6 +3977,7 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
     }
 }
 
+template <int Blocks = 0>
 __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
                                  const unsigned char* __restrict__ w,
                                  float* __restrict__ y,
@@ -3991,7 +3995,7 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
     const int m = blockIdx.y;
     if (m >= M) return;
 
-    const int nblocks = K / GGUF_QK_K;
+    const int nblocks = Blocks ? Blocks : K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ3S_BLOCK_BYTES;
     // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
     const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
@@ -4033,6 +4037,7 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
 
 // Persistent grid with a grid-stride over rows and an unrolled block loop, like the IQ3 kernels
 // (see iq_gemv_grid): more loads in flight per lane for a loop whose body is short.
+template <int Blocks = 0>
 __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
                                   const unsigned char* __restrict__ w,
                                   float* __restrict__ y,
@@ -4044,7 +4049,14 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
     const int m = blockIdx.y;
     if (m >= M) return;
 
-    const int nblocks = K / GGUF_QK_K;
+    // Sixteen float entries use distinct banks. For the short pair kernels
+    // this is cheaper than shifting a 64-bit literal for every nibble.
+    __shared__ float values[16];
+    if (Blocks) {
+        if (threadIdx.x < 16) values[threadIdx.x] = iq4nl_val(threadIdx.x);
+        __syncthreads();
+    }
+    const int nblocks = Blocks ? Blocks : K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_IQ4XS_BLOCK_BYTES;
     // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
     const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
@@ -4074,14 +4086,15 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
             const float4 xlo = *((const float4*)(xrow + b * GGUF_QK_K + vlo));
             const float4 xhi = *((const float4*)(xrow + b * GGUF_QK_K + vhi));
 
-            float s = iq4nl_val(q.x & 0xF) * xlo.x;
-            s += iq4nl_val(q.y & 0xF) * xlo.y;
-            s += iq4nl_val(q.z & 0xF) * xlo.z;
-            s += iq4nl_val(q.w & 0xF) * xlo.w;
-            s += iq4nl_val(q.x >> 4) * xhi.x;
-            s += iq4nl_val(q.y >> 4) * xhi.y;
-            s += iq4nl_val(q.z >> 4) * xhi.z;
-            s += iq4nl_val(q.w >> 4) * xhi.w;
+            auto value = [&](int i) { return Blocks ? values[i] : iq4nl_val(i); };
+            float s = value(q.x & 0xF) * xlo.x;
+            s += value(q.y & 0xF) * xlo.y;
+            s += value(q.z & 0xF) * xlo.z;
+            s += value(q.w & 0xF) * xlo.w;
+            s += value(q.x >> 4) * xhi.x;
+            s += value(q.y >> 4) * xhi.y;
+            s += value(q.z >> 4) * xhi.z;
+            s += value(q.w >> 4) * xhi.w;
             acc += dl * s;
         }
         #pragma unroll
@@ -4089,6 +4102,8 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
         if (lane == 0) y[(long)m * N + n] = acc;
     }
 }
+
+} // extern "C++"
 
 // Dequantize IQ4_XS rows to fp32 for the batched GEMM path.
 extern "C++" {
@@ -6150,37 +6165,50 @@ int kv_gather_rows(unsigned char* dst, const unsigned char* src, const int* idx,
 // A few tokens (decode, a speculative verify pass) route to up to tokens * top_k experts. Running
 // each as its own GEMV costs a launch per expert per projection; here row p of the grid computes
 // pair p, reading x row xmap[p] with expert weight wmap[p] (same type, N and K for every pair).
+// With many pairs there is already parallelism along grid.y. On the Qwen4
+// shapes each warp can reuse its staged table across four down-projection
+// outputs, while the longer gate/up projections get one output per warp.
+template <int Blocks>
+static int iq_pairs(int ggml_type, const float* x, const int* xmap, const unsigned char* const* wmap,
+                    float* y, int P, int N, int K) {
+    constexpr int threads = Blocks ? 256 : IQ_GEMV_WARPS * 32;
+    dim3 grid(Blocks ? 64 : iq_gemv_grid(N), P);
+    switch (ggml_type) {
+    case 18:
+        gemv_iq3xxs_kernel<Blocks><<<grid, threads>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    case 21:
+        gemv_iq3s_kernel<Blocks><<<grid, threads>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    case 23:
+        gemv_iq4xs_kernel<Blocks><<<grid, threads>>>(x, nullptr, y, P, N, K, xmap, wmap);
+        break;
+    default:
+        return 0;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 extern "C" {
 
 int moe_gemv_pairs(int ggml_type, const float* x, const int* xmap, const unsigned char* const* wmap,
                    float* y, int P, int N, int K) {
     if (P <= 0) return 1;
     if (K % GGUF_QK_K != 0) return 0;
-    switch (ggml_type) {
-    case 18: {
-        dim3 grid(iq_gemv_grid(N), P);
-        gemv_iq3xxs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
-        break;
-    }
-    case 21: {
-        dim3 grid(iq_gemv_grid(N), P);
-        gemv_iq3s_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
-        break;
-    }
-    case 23: {
-        dim3 grid(iq_gemv_grid(N), P);
-        gemv_iq4xs_kernel<<<grid, IQ_GEMV_WARPS * 32>>>(x, nullptr, y, P, N, K, xmap, wmap);
-        break;
-    }
-    case 12: {
+    if (ggml_type == 12) {
         dim3 grid((N + 3) / 4, P);
         gemv_q4k_kernel<<<grid, 128>>>(x, nullptr, y, P, N, K, xmap, wmap);
-        break;
+        return cudaGetLastError() == cudaSuccess;
     }
-    default:
-        return 0;
+    static const bool tuned = [] {
+        const char* e = getenv("SHAINET_QWEN4_IQ_PAIRS");
+        return !(e && e[0] == '0');
+    }();
+    if (tuned && P >= 8) {
+        if (K == 2048 && N == 512) return iq_pairs<2048 / GGUF_QK_K>(ggml_type, x, xmap, wmap, y, P, N, K);
+        if (K == 512 && N == 2048) return iq_pairs<512 / GGUF_QK_K>(ggml_type, x, xmap, wmap, y, P, N, K);
     }
-    return cudaGetLastError() == cudaSuccess;
+    return iq_pairs<0>(ggml_type, x, xmap, wmap, y, P, N, K);
 }
 
 // out[t, c] = sum over j < kk of wts[t * kk + j] * src[t * kk + j, c].
