@@ -111,6 +111,7 @@ module SHAInet
     @emb : CudaMatrix
     @hidden : CudaMatrix
     @logits : CudaMatrix
+    @mask_ready = false
     getter length = 0
     @captured = 0
     @capture_rows = 0
@@ -175,22 +176,50 @@ module SHAInet
     def draft(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight) : Array(Int32)
       raise ArgumentError.new("DFlash2 draft needs one anchor and 1..7 proposals") unless 0 <= anchor < VOCAB && 1 <= k < BLOCK
       raise "uncommitted DFlash2 verify window" unless @captured.zero?
-      ids = Array.new(BLOCK, MASK)
-      ids[0] = anchor
-      emb = embed.embed_cpu(ids)
-      raise "DFlash2 embedding shape mismatch" unless emb.rows == BLOCK && emb.cols == WIDTH
-      @emb.raw_data.to_unsafe.copy_from(emb.data.to_unsafe, BLOCK * WIDTH)
-      @emb.mark_host_modified!
-      @emb.sync_to_device!("dflash2_anchor")
+      # Only the anchor changes between blocks. Prediction reads but never
+      # modifies the embeddings; the other seven rows can stay on the card.
+      unless @mask_ready
+        mask = embed.embed_cpu([MASK])
+        raise "DFlash2 embedding shape mismatch" unless mask.cols == WIDTH
+        (1...BLOCK).each { |i| (@emb.raw_data.to_unsafe + i * WIDTH).copy_from(mask.data.to_unsafe, WIDTH) }
+        @emb.mark_host_modified!
+        @emb.sync_to_device!("dflash2_mask")
+        @mask_ready = true
+      end
+      emb = embed.embed_cpu([anchor])
+      raise "DFlash2 embedding shape mismatch" unless emb.cols == WIDTH
+      transfer(@emb.device_ptr.not_nil!, emb.data.to_unsafe, WIDTH * 4, CUDA::MemcpyKind::HostToDevice)
       CUDA.dflash2_predict(@weights.to_unsafe, @emb.device_ptr.not_nil!, @kv, @scratch, @hidden.device_ptr.not_nil!,
         @selector, @length)
       @hidden.mark_device_dirty!
-      lm.gemv_into(@hidden, @logits)
+      # Use the same multi-row head, including for a one-proposal tail, but
+      # don't score masked rows beyond the requested verification width.
+      unless lm.is_a?(GGUFMatrix) && lm.gemv_prefix(@hidden, @logits, k)
+        lm.gemv_into(@hidden, @logits)
+      end
       CUDA.dflash2_select(@logits.device_ptr.not_nil!, @selector, @weights[1], @weights[2], @scratch, @ids, anchor, VOCAB, k) ||
         raise "DFlash2 candidate selection failed"
       result = Array.new(k, 0)
       transfer(result.to_unsafe, @ids, k * 4, CUDA::MemcpyKind::DeviceToHost)
       result
+    end
+
+    # Draft selection has finished using the scratch and logits buffers.
+    # Transfer only the target scores and original token IDs needed by top-k.
+    def shortlist(logits : CudaMatrix, count : Int32)
+      rows = logits.rows
+      raise ArgumentError.new("invalid target shortlist") unless logits.cols == VOCAB && rows.in?(1..BLOCK) && count.in?(1..20)
+      dst = @logits.device_ptr.not_nil!
+      CUDA.dflash2_shortlist(logits.device_ptr.not_nil!, @scratch, dst, VOCAB, rows, count) ||
+        raise "DFlash2 target shortlist failed"
+      n = rows * count
+      packed = Bytes.new(n * 8)
+      transfer(packed.to_unsafe, dst, packed.size, CUDA::MemcpyKind::DeviceToHost)
+      scores = SimpleMatrix.new(rows, count)
+      scores.data.to_unsafe.copy_from(packed.to_unsafe.as(Pointer(Float32)), n)
+      ids = Array(Int32).new(n, 0)
+      ids.to_unsafe.copy_from((packed.to_unsafe + n * 4).as(Pointer(Int32)), n)
+      {scores, ids}
     end
 
     def clear!

@@ -1,10 +1,11 @@
 #pragma once
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 namespace dflash2 {
 
-constexpr int k = 16, rank = 256, tile = 2048;
+constexpr int k = 16, rank = 256, tile = 2048, max_shortlist = 20;
 constexpr unsigned mask = 0xffffffffu;
 
 struct Candidate {
@@ -18,6 +19,15 @@ __device__ __forceinline__ unsigned key(float x) {
     if (isnan(x)) return mask;
     if (x == 0.0f) return 0x80000000u;
     unsigned bits = __float_as_uint(x);
+    return bits ^ ((bits >> 31) ? mask : 0x80000000u);
+}
+
+// Target verification skips all non-finite values, unlike the draft walk.
+__device__ __forceinline__ unsigned finite_key(float x) {
+    const unsigned bits = __float_as_uint(x);
+    const unsigned magnitude = bits & 0x7fffffffu;
+    if (magnitude >= 0x7f800000u) return 0;
+    if (!magnitude) return 0x80000000u;
     return bits ^ ((bits >> 31) ? mask : 0x80000000u);
 }
 
@@ -40,11 +50,11 @@ __device__ __forceinline__ int warp_min(int value) {
 }
 
 template<int N>
-__device__ __forceinline__ void warp_top16(Candidate (&items)[N], Candidate* dst) {
+__device__ __forceinline__ Candidate warp_top(Candidate (&items)[N], int count) {
     const int lane = threadIdx.x % 32;
     Candidate result = {};
     #pragma unroll 1
-    for (int i = 0; i < k; ++i) {
+    for (int i = 0; i < count; ++i) {
         unsigned best = 0;
         #pragma unroll
         for (int j = 0; j < N; ++j) best = max(best, items[j].key);
@@ -59,30 +69,44 @@ __device__ __forceinline__ void warp_top16(Candidate (&items)[N], Candidate* dst
         for (int j = 0; j < N; ++j)
             if (items[j].id == id) items[j].key = 0;
     }
-    if (lane < k) dst[lane] = result;
+    return result;
 }
 
-// A tile's discarded entries already have 16 better competitors. At maximum
-// vocabulary the 122 tile lists fit in one more tile per row (1952 entries).
-__global__ void top16(const float* logits, const Candidate* lists, Candidate* dst, int width) {
-    __shared__ Candidate partial[8 * k];
-    const int tid = threadIdx.x, warp = tid / 32;
-    Candidate items[8];
+// Each discarded entry already has count better competitors in its tile.
+// The draft always selects 16; verification can request up to 20 per row.
+template<bool Verify, int N = 8>
+__global__ void tile_top(const float* logits, const Candidate* lists, Candidate* dst, int width,
+                         int requested = k, float* out = nullptr, int vocab = 0) {
+    constexpr int capacity = Verify ? max_shortlist : k;
+    const int count = Verify ? requested : k;
+    __shared__ Candidate partial[8 * capacity];
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    Candidate items[N];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int id = blockIdx.x * tile + tid + j * 256;
+    for (int j = 0; j < N; ++j) {
+        const int id = blockIdx.x * (N * 256) + tid + j * 256;
         const int offset = blockIdx.y * width + id;
         if (id >= width) items[j] = {};
         else if (lists) items[j] = lists[offset];
-        else items[j] = {key(logits[offset]), id};
+        else items[j] = {Verify ? finite_key(logits[offset]) : key(logits[offset]), id};
     }
-    warp_top16(items, partial + warp * k);
+    const Candidate local = warp_top(items, count);
+    if (lane < capacity) partial[warp * capacity + lane] = local;
     __syncthreads();
     if (warp == 0) {
-        Candidate merge[4];
+        Candidate merge[capacity / 4];
         #pragma unroll
-        for (int j = 0; j < 4; ++j) merge[j] = partial[tid + j * 32];
-        warp_top16(merge, dst + (blockIdx.y * gridDim.x + blockIdx.x) * k);
+        for (int j = 0; j < capacity / 4; ++j) merge[j] = partial[tid + j * 32];
+        const Candidate best = warp_top(merge, count);
+        if (lane < count) {
+            const int index = (blockIdx.y * gridDim.x + blockIdx.x) * count + lane;
+            if (Verify && out) {
+                out[index] = best.key ? logits[blockIdx.y * vocab + best.id] : -CUDART_INF_F;
+                reinterpret_cast<int*>(out + gridDim.y * count)[index] = best.key ? best.id : 0;
+            } else {
+                dst[index] = best;
+            }
+        }
     }
 }
 
@@ -122,6 +146,22 @@ __global__ void walk(const float* logits, const float* hidden, const __nv_bfloat
 
 } // namespace dflash2
 
+extern "C" int dflash2_shortlist(const float* logits, void* scratch, float* out,
+                                 int vocab, int rows, int count) {
+    using namespace dflash2;
+    if (!logits || !scratch || !out || rows < 1 || rows > 8 || vocab < 20 || vocab > 248320 ||
+        count < 1 || count > max_shortlist) return 0;
+    const int tiles = (vocab + tile - 1) / tile;
+    auto lists = static_cast<Candidate*>(scratch);
+    tile_top<true><<<dim3(tiles, rows), 256>>>(logits, nullptr, lists, vocab, count,
+                                               tiles == 1 ? out : nullptr, vocab);
+    if (cudaGetLastError() != cudaSuccess) return 0;
+    if (tiles == 1) return 1;
+    // 122 lists of 20 candidates fit in one 256-thread block with 10 items per thread.
+    tile_top<true, 10><<<dim3(1, rows), 256>>>(logits, lists, nullptr, tiles * count, count, out, vocab);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 extern "C" int dflash2_select(const float* logits, const float* hidden, const void* pred,
                               const void* succ, void* scratch, int* out, int anchor,
                               int vocab, int rows) {
@@ -130,11 +170,11 @@ extern "C" int dflash2_select(const float* logits, const float* hidden, const vo
         vocab < k || vocab > 248320 || anchor < 0 || anchor >= vocab) return 0;
     const int tiles = (vocab + tile - 1) / tile;
     auto lists = static_cast<Candidate*>(scratch);
-    top16<<<dim3(tiles, rows), 256>>>(logits, nullptr, lists, vocab);
+    tile_top<false><<<dim3(tiles, rows), 256>>>(logits, nullptr, lists, vocab);
     if (cudaGetLastError() != cudaSuccess) return 0;
     if (tiles > 1) {
         auto merged = lists + rows * tiles * k;
-        top16<<<dim3(1, rows), 256>>>(nullptr, lists, merged, tiles * k);
+        tile_top<false><<<dim3(1, rows), 256>>>(nullptr, lists, merged, tiles * k);
         if (cudaGetLastError() != cudaSuccess) return 0;
         lists = merged;
     }

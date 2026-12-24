@@ -2264,13 +2264,12 @@ module AgentDemo
         base = @net.cached_positions
         drafts = @net.draft_tokens(x, kk)
         toks = [x] + drafts
-        rows = @net.verify(toks)
+        rows = @net.verify_for_sampling(toks, @sampler.top_k)
         a = 0
         stop = false
         y = -1
         loop do
-          s = @sampler.sample(rows, a)
-          s = -1 unless rows[a, s].finite?
+          s = rows.sample(@sampler, a) || -1
           if a < kk && s == drafts[a]
             # An accepted draft that is a stop token ends the turn: it is neither fed nor shown.
             if @stop_ids.includes?(s)

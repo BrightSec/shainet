@@ -109,6 +109,18 @@ module SHAInet
       end
     end
 
+    # The draft head scores a prefix of its fixed-size block. A one-row
+    # prefix must still use the same int8 activation path as the full block.
+    def gemv_prefix(x : CudaMatrix, result : CudaMatrix, rows : Int32) : Bool
+      return false unless rows.in?(1...x.rows) && multirow?(x.rows) && !@@decode_rows
+      return false unless x.cols == @rows && result.rows >= rows && result.cols == @cols && !@dev_ptr.null?
+      x.sync_to_device!("gguf_prefix_in") unless x.device_dirty?
+      return false unless CUDA.gemv_mr(@ggml_type.value.to_i32, x.device_ptr.not_nil!, @dev_ptr,
+                            result.device_ptr.not_nil!, rows, @cols, @rows)
+      result.mark_device_dirty!
+      true
+    end
+
     # y[M,N] = x[M,K] * dequant(W[N,K]) into a caller-provided result buffer.
     # result must be [x.rows, cols].
     def gemv_into(x : CudaMatrix, result : CudaMatrix) : CudaMatrix

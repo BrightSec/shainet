@@ -1857,6 +1857,15 @@ module SHAInet
     # Qwen3) once per token, which the profiler showed at 0.25 ms/step.
     private def gpu_lm_head_q(matrix : SimpleMatrix, weights : QuantizedWeight,
                               bias : SimpleMatrix? = nil, all_rows : Bool = false) : SimpleMatrix
+      r_gpu = gpu_lm_head_q_device(matrix, weights, bias, all_rows)
+      r_gpu.sync_from_device!("lm_head_q_out") if r_gpu.device_dirty?
+      result = SimpleMatrix.new(r_gpu.rows, r_gpu.cols)
+      result.data.to_unsafe.copy_from(r_gpu.raw_data.to_unsafe, r_gpu.rows * r_gpu.cols)
+      result
+    end
+
+    private def gpu_lm_head_q_device(matrix : SimpleMatrix, weights : QuantizedWeight,
+                                     bias : SimpleMatrix?, all_rows : Bool) : CudaMatrix
       # Extract last token for transformer architectures (language modeling), unless every row's
       # logits are wanted (a speculative verify pass).
       last = if matrix.rows > 1 && !all_rows
@@ -1898,11 +1907,7 @@ module SHAInet
         r_gpu.mark_device_dirty!
       end
 
-      r_gpu.sync_from_device!("lm_head_q_out") if r_gpu.device_dirty?
-
-      result = SimpleMatrix.new(r_gpu.rows, r_gpu.cols)
-      result.data.to_unsafe.copy_from(r_gpu.raw_data.to_unsafe, r_gpu.rows * r_gpu.cols)
-      result
+      r_gpu
     end
 
     # Optimized helper to extract tokens from GPU matrix without elementwise access

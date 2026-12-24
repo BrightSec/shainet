@@ -5,12 +5,24 @@ extern "C++" {
 
 // Match QSA.norm_rope!: ordered double sum, round to float before NeoX rotation,
 // and use the host's double sin/cos (shared across heads and attention layers).
+template<bool Pool>
 __global__ void qwen4_qsa_norm_kernel(float* q, const float* gamma, const double* angles,
-                                      int heads, int dim, int rot, float eps) {
+                                      int heads, int dim, int rot, float eps,
+                                      const float* raw = nullptr, int pool = 0) {
     __shared__ double squares[256], inv;
     float* x = q + blockIdx.x * dim;
     const int i = threadIdx.x;
-    const double v = i < dim ? x[i] : 0.0;
+    float value = 0.f;
+    if (i < dim) {
+        if (Pool) {
+            const float* src = raw + blockIdx.x * pool * dim + i;
+            for (int m = 0; m < pool; ++m) value += src[m * dim];
+            value /= pool;
+        } else {
+            value = x[i];
+        }
+    }
+    const double v = value;
     squares[i] = v * v;
     __syncthreads();
     if (i == 0) {
@@ -104,7 +116,15 @@ extern "C" int qwen4_qsa_norm(float* q, const float* gamma, const double* angles
                                int rows, int heads, int dim, int rot, float eps) {
     if (rows < 1 || rows > 8 || heads <= 0 || dim <= 0 || dim > 256 ||
         rot < 0 || rot > dim || rot % 2) return 0;
-    qwen4_qsa_norm_kernel<<<rows * heads, 256>>>(q, gamma, angles, heads, dim, rot, eps);
+    qwen4_qsa_norm_kernel<false><<<rows * heads, 256>>>(q, gamma, angles, heads, dim, rot, eps);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" int qwen4_qsa_pool(const float* raw, float* dst, const float* gamma, const double* angles,
+                               int groups, int pool, int dim, int rot, float eps) {
+    if (groups < 1 || groups > 8 || pool < 1 || dim <= 0 || dim > 256 ||
+        rot < 0 || rot > dim || rot % 2) return 0;
+    qwen4_qsa_norm_kernel<true><<<groups, 256>>>(dst, gamma, angles, 1, dim, rot, eps, raw, pool);
     return cudaGetLastError() == cudaSuccess;
 }
 

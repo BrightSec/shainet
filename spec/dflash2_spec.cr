@@ -128,7 +128,7 @@ describe SHAInet::DFlash2 do
       snap = net.snapshot_cache
       drafts = net.draft_tokens(anchor, 7)
       drafts.size.should eq(7)
-      net.draft_tokens(anchor, 3).should eq(drafts.first(3))
+      {1, 3, 6}.each { |k| net.draft_tokens(anchor, k).should eq(drafts.first(k)) }
       net.cached_positions.should eq(prompt.size)
       tokens = [anchor] + drafts
       rows = net.verify(tokens)
@@ -139,6 +139,25 @@ describe SHAInet::DFlash2 do
       net.qwen4.not_nil!.dflash.not_nil!.length.should eq(net.cached_positions)
       net.restore_cache!.should eq(prompt.size)
       net.draft_tokens(anchor, 7).should eq(drafts)
+      if SHAInet::CUDA.dflash2_shortlist_available?
+        {1, 20}.each do |k|
+          compact = net.verify_for_sampling(tokens, k)
+          compact.logits.cols.should eq(k)
+          actual = SHAInet::Sampler.new(temperature: 0.8, top_p: 0.95, top_k: k, rng: Random.new(42))
+          reference = SHAInet::Sampler.new(temperature: 0.8, top_p: 0.95, top_k: k, rng: Random.new(42))
+          tokens.size.times do |r|
+            compact.sample(actual, r).should eq(reference.sample(rows, r))
+          end
+          actual.rng.rand.should eq(reference.rng.rand)
+          net.commit_verify!(prompt.size, tokens, 1)
+          net.restore_cache!.should eq(prompt.size)
+        end
+      end
+      # Penalties need the full vocabulary before top-k selection.
+      full = net.verify_for_sampling(tokens, 0)
+      full.ids.should be_nil
+      full.logits.cols.should eq(rows.cols)
+      net.commit_verify!(prompt.size, tokens, 1)
       net.clear_cache!
       net.restore_cache_snapshot!(snap).should be_true
       net.draft_tokens(anchor, 7).should eq(drafts)

@@ -8,9 +8,11 @@ module SHAInet
     end
 
     alias QsaNormProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float64), Int32, Int32, Int32, Int32, Float32, Int32)
+    alias QsaPoolProc = Proc(Pointer(Float32), Pointer(Float32), Pointer(Float32), Pointer(Float64), Int32, Int32, Int32, Int32, Float32, Int32)
     alias QsaSelectProc = Proc(Pointer(Float32), Pointer(Int32), Pointer(Int32), Int32, Int32, Int32, Int32, Int32, Int32, Int32)
     @@qsa_decode_checked = false
     @@qsa_norm : QsaNormProc?
+    @@qsa_pool : QsaPoolProc?
     @@qsa_select : QsaSelectProc?
 
     def qwen4_qsa_decode_available? : Bool
@@ -19,10 +21,19 @@ module SHAInet
         unless @@qsa_decode_checked
           @@qsa_decode_checked = true
           @@qsa_norm = load_kernel_proc("qwen4_qsa_norm", QsaNormProc)
+          @@qsa_pool = load_kernel_proc("qwen4_qsa_pool", QsaPoolProc)
           @@qsa_select = load_kernel_proc("qwen4_qsa_select", QsaSelectProc)
         end
       {% end %}
       !!(@@qsa_norm && @@qsa_select)
+    end
+
+    def qwen4_qsa_pool_available? : Bool
+      qwen4_qsa_decode_available? && !@@qsa_pool.nil?
+    end
+
+    def qwen4_qsa_pool(raw, dst, gamma, angles, groups, pool, dim, rot, eps) : Bool
+      (fn = @@qsa_pool) ? fn.call(raw, dst, gamma, angles, groups, pool, dim, rot, eps) != 0 : false
     end
 
     def qwen4_qsa_norm(q : Pointer(Float32), gamma : Pointer(Float32), angles : Pointer(Float64),

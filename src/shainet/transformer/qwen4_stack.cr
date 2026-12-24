@@ -97,8 +97,12 @@ module SHAInet
       getter theta : Float64
       getter eps : Float32
       property images : Qwen4Images?
-      # Raw (un-normed, un-rotated) indexer keys of every cached position, [positions * dim].
-      getter raw = [] of Float32
+      # Raw keys are needed for rewind. Keep a bounded suffix on the device
+      # rather than synchronizing every attention layer on every verify step.
+      TAIL_ROWS = 256
+      @raw = [] of Float32
+      @tail : CudaMatrix?
+      @tail_rows = 0
       getter n_pooled = 0
       @pooled : CudaMatrix? = nil
       @scores : CudaMatrix? = nil
@@ -107,14 +111,27 @@ module SHAInet
       @@qrows : CudaMatrix? = nil
       @@rscores : CudaMatrix? = nil
       @@selection : CudaMatrix? = nil
-      @@angles : CudaMatrix? = nil
-      @@angles_key : {Int32, Int32, Int32, Float64}? = nil
+      # Queries advance one token at a time, pooled keys one block at a time.
+      @@angles = {} of Int32 => CudaMatrix
+      @@angles_key = {} of Int32 => {Int32, Int32, Int32, Float64}
 
       def initialize(@q_proj, @k_proj, @q_norm, @k_norm, @heads, @dim, @kpool, @blocks, @rot, @theta, @eps)
       end
 
       def positions : Int32
-        @raw.size // @dim
+        @raw.size // @dim + @tail_rows
+      end
+
+      def raw : Array(Float32)
+        if @tail_rows > 0
+          tail = @tail.not_nil!
+          count = @tail_rows * @dim
+          CUDA.memcpy(tail.raw_data.to_unsafe.as(Pointer(Void)), tail.device_ptr.not_nil!.as(Pointer(Void)),
+            count.to_u64 * 4, CUDA::MemcpyKind::DeviceToHost) == 0 || raise "QSA: key readback failed"
+          @raw.concat(Slice.new(tail.raw_data.to_unsafe, count))
+          @tail_rows = 0
+        end
+        @raw
       end
 
       # Whether the token at position p attends to a selection rather than to every earlier cell.
@@ -128,12 +145,14 @@ module SHAInet
       end
 
       def truncate!(n : Int32)
+        @tail_rows = (n - @raw.size // @dim).clamp(0, @tail_rows)
         @raw.truncate(0, n * @dim) if n * @dim < @raw.size
         @n_pooled = Math.min(@n_pooled, n // @kpool)
       end
 
       def clear!
         @raw.clear
+        @tail_rows = 0
         @n_pooled = 0
       end
 
@@ -150,6 +169,7 @@ module SHAInet
 
       def restore!(raw : Array(Float32), n_pooled : Int32, pooled : Array(Float32))
         @raw = raw.dup
+        @tail_rows = 0
         @n_pooled = 0
         return if n_pooled == 0
         b = pooled_buf(n_pooled)
@@ -166,7 +186,7 @@ module SHAInet
       end
 
       def append!(keys : Array(Float32))
-        @raw.concat(keys)
+        raw.concat(keys)
         done = positions // @kpool
         return if done <= @n_pooled
         pooled = pooled_buf(done)
@@ -185,6 +205,37 @@ module SHAInet
         CUDA.memcpy((pooled.device_ptr.not_nil! + @n_pooled * @dim).as(Pointer(Void)),
           (pooled.raw_data.to_unsafe + @n_pooled * @dim).as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice)
         @n_pooled = done
+      end
+
+      def append_device!(keys : CudaMatrix, gamma : Pointer(Float32)) : Bool
+        return false unless keys.rows.in?(1..GGUFMatrix::MULTIROW_MAX_ROWS) && keys.cols == @dim &&
+                            @dim.in?(1..256) && @rot.in?(0..@dim) && @rot.even? && @kpool == 4 &&
+                            !@images && CUDA.qwen4_qsa_pool_available?
+        tail = @tail ||= CudaMatrix.new(TAIL_ROWS, @dim)
+        buf = tail.device_ptr.not_nil!
+        raw if @tail_rows + keys.rows > TAIL_ROWS
+        # Keep the boundary between host and device aligned to a complete pool.
+        if @tail_rows.zero? && (partial = positions % @kpool) > 0
+          base = @raw.size - partial * @dim
+          CUDA.memcpy(buf.as(Pointer(Void)), (@raw.to_unsafe + base).as(Pointer(Void)), partial.to_u64 * @dim * 4,
+            CUDA::MemcpyKind::HostToDevice) == 0 || raise "QSA: incomplete block upload failed"
+          @raw.truncate(0, base)
+          @tail_rows = partial
+        end
+        CUDA.memcpy_async((buf + @tail_rows * @dim).as(Pointer(Void)), keys.device_ptr.not_nil!.as(Pointer(Void)),
+          keys.rows.to_u64 * @dim * 4, CUDA::MemcpyKind::DeviceToDevice, Pointer(Void).null) || raise "QSA: key append failed"
+        @tail_rows += keys.rows
+        done = positions // @kpool
+        if done > @n_pooled
+          dst = pooled_buf(done).device_ptr.not_nil! + @n_pooled * @dim
+          start = @n_pooled * @kpool
+          groups = done - @n_pooled
+          src = buf + (start * @dim - @raw.size)
+          CUDA.qwen4_qsa_pool(src, dst, gamma, decode_angles(start, groups, @kpool), groups,
+            @kpool, @dim, @rot, @eps) || raise "QSA: key pooling failed"
+          @n_pooled = done
+        end
+        true
       end
 
       # RMSNorm with `gamma`, then NeoX RoPE over the first `rot` dims, of v[off, dim] in place.
@@ -234,30 +285,30 @@ module SHAInet
 
       # All indexers in a pass normally share these angles. Computing them on the host once
       # keeps the exact libm convention without reading queries or scores back from the GPU.
-      private def decode_angles(start : Int32, rows : Int32) : Pointer(Float64)
+      private def decode_angles(start : Int32, rows : Int32, stride : Int32 = 1) : Pointer(Float64)
         return Pointer(Float64).null if @rot == 0
         key = {start, rows, @rot, @theta}
-        buf = @@angles
-        if buf && @@angles_key == key
+        buf = @@angles[stride]?
+        if buf && @@angles_key[stride]? == key
           return buf.device_ptr.not_nil!.as(Pointer(Float64))
         end
         unless buf && buf.cols >= rows * @rot * 2
           buf.try(&.free!)
-          buf = @@angles = CudaMatrix.new(1, GGUFMatrix::MULTIROW_MAX_ROWS * @rot * 2)
+          buf = @@angles[stride] = CudaMatrix.new(1, GGUFMatrix::MULTIROW_MAX_ROWS * @rot * 2)
         end
         host = buf.raw_data.to_unsafe.as(Pointer(Float64))
         half = @rot // 2
         half.times do |i|
           freq = @theta ** (-2.0 * i / @rot)
           rows.times do |r|
-            angle = (start + r) * freq
+            angle = (start + r * stride) * freq
             host[r * @rot + i] = Math.cos(angle)
             host[r * @rot + i + half] = Math.sin(angle)
           end
         end
         CUDA.memcpy(buf.device_ptr.not_nil!.as(Pointer(Void)), host.as(Pointer(Void)), rows.to_u64 * @rot * 8,
           CUDA::MemcpyKind::HostToDevice) == 0 || raise "QSA: angle upload failed"
-        @@angles_key = key
+        @@angles_key[stride] = key
         buf.device_ptr.not_nil!.as(Pointer(Float64))
       end
 
@@ -878,8 +929,10 @@ module SHAInet
       while split < t && !qsa.sparse?(start + split)
         split += 1
       end
-      kr.sync_from_device!("qsa_k") if kr.device_dirty?
-      qsa.append!(kr.raw_data)
+      unless @dflash && GatedDeltaNetBlock.verify? && qsa.append_device!(kr, dconst(qsa.k_norm))
+        kr.sync_from_device!("qsa_k") if kr.device_dirty?
+        qsa.append!(kr.raw_data)
+      end
       return block.attend_cached_device(x, dst) if split == t
       if split > 0
         xs = dbuf(:qsa_xs, split, @d)

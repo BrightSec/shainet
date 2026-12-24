@@ -95,6 +95,39 @@ module SHAInet
       end
     end
 
+    # Keep sampling on the host so top-p, temperature and the RNG advance
+    # exactly as before, and only for rows that are actually consumed.
+    record VerifyScores, logits : SimpleMatrix, ids : Array(Int32)? = nil do
+      def sample(sampler : Sampler, row : Int32) : Int32?
+        index = sampler.sample(logits, row)
+        return unless logits[row, index].finite?
+        (map = ids) ? map[row * logits.cols + index] : index
+      end
+    end
+
+    # A zero limit requests full scores, e.g. for server-side logit penalties
+    # which can promote a token that was outside the original top-k.
+    def verify_for_sampling(tokens : Array(Int32), top_k : Int32) : VerifyScores
+      flash = @qwen4.try(&.dflash)
+      weights = @lm_head_q
+      unless flash && weights && top_k.in?(1..20) && !@hidden_only &&
+             @output_layers.last.activation_function == SHAInet.identity && CUDA.dflash2_shortlist_available?
+        return VerifyScores.new(verify(tokens))
+      end
+      @hidden_only = true
+      begin
+        hidden = verify(tokens)
+      ensure
+        @hidden_only = false
+      end
+      Profile.measure("net.lm_head") do
+        bias = @output_layers.last.biases.as(SimpleMatrix)
+        logits = GGUFMatrix.with_decode_rows { gpu_lm_head_q_device(hidden, weights, bias, true) }
+        scores, ids = flash.shortlist(logits, top_k)
+        VerifyScores.new(scores, ids)
+      end
+    end
+
     # Keep the first `keep` rows of the last verify pass, which started at cache position `base`:
     # attention caches are cut back to base + keep, the recurrent blocks fold in those rows, and the
     # MTP head catches up over them.

@@ -276,6 +276,12 @@ sidecar is experimental; it can be slower than MTP. For a greedy comparison,
 set `SHAINET_AGENT_GREEDY=1` (top-k 1) or use `temperature: 0` on the server.
 The agent's normal sampling settings are unchanged unless you opt in.
 
+During verification the agent and server transfer only the target's top-k
+scores and token IDs for k up to 20. Larger k and server presence/frequency
+penalties use the full vocabulary. Temperature, top-p and random draws stay
+on the host. `Network#verify` still returns all logits. Rebuild the kernels
+to enable the shortlist and device-side QSA key pooling.
+
 The attention layers use QSA: past 2051 tokens, each token attends only to the
 top 512 blocks of 4 keys chosen by the indexer, plus its own unfinished block.
 Shorter contexts are dense, which is exact. The agent and the OpenAI server switch

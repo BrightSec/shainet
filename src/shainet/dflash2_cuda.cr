@@ -12,6 +12,24 @@ module SHAInet
     @@dflash_commit : DFlashCommit?
     @@dflash_predict : DFlashPredict?
     @@dflash_select : DFlashSelect?
+    alias DFlashShortlist = Proc(Pointer(Float32), Pointer(UInt8), Pointer(Float32), Int32, Int32, Int32, Int32)
+    @@dflash_shortlist : DFlashShortlist?
+    @@shortlist_checked = false
+
+    def dflash2_shortlist_available? : Bool
+      {% if flag?(:enable_cuda) %}
+        unless @@shortlist_checked
+          return false unless dflash2_available?
+          @@dflash_shortlist = load_kernel_proc("dflash2_shortlist", DFlashShortlist)
+          @@shortlist_checked = true
+        end
+      {% end %}
+      !@@dflash_shortlist.nil?
+    end
+
+    def dflash2_shortlist(logits, scratch, out_ptr, vocab, rows, count) : Bool
+      (fn = @@dflash_shortlist) ? fn.call(logits, scratch, out_ptr, vocab, rows, count) != 0 : false
+    end
 
     def dflash2_available? : Bool
       {% if flag?(:enable_cuda) %}

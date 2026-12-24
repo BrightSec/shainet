@@ -648,11 +648,11 @@ module OpenAIServer
         base = @net.cached_positions
         drafts = @net.draft_tokens(x, kk)
         toks = [x] + drafts
-        rows = @net.verify(toks)
+        limit_k = sampling.presence.zero? && sampling.frequency.zero? ? sampler.top_k : 0
+        scores = @net.verify_for_sampling(toks, limit_k)
         sample_row = ->(r : Int32) : Int32 do
-          sampler.apply_presence_frequency!(rows, counts, sampling.presence, sampling.frequency, row: r)
-          s = sampler.sample(rows, r)
-          s >= 0 && !rows[r, s].finite? ? OpenAIServer::NONFINITE : s
+          sampler.apply_presence_frequency!(scores.logits, counts, sampling.presence, sampling.frequency, row: r)
+          scores.sample(sampler, r) || OpenAIServer::NONFINITE
         end
         a, y, outcome = OpenAIServer.accept_drafts(drafts, sample_row, accept)
         produced += a
