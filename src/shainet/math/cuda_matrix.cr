@@ -976,7 +976,9 @@ module SHAInet
     end
 
     # In-place matrix multiplication with accumulation: self = alpha * A * B + beta * self
-    def gemm!(a : CudaMatrix, b : CudaMatrix, alpha : Float32 = 1.0_f32, beta : Float32 = 0.0_f32)
+    # With synchronize: false, the caller must order consumption on the default stream.
+    def gemm!(a : CudaMatrix, b : CudaMatrix, alpha : Float32 = 1.0_f32, beta : Float32 = 0.0_f32,
+              *, synchronize : Bool = true)
       raise ArgumentError.new("size mismatch for in-place GEMM") unless a.cols == b.rows && @rows == a.rows && @cols == b.cols
       ptr_a = a.device_ptr
       ptr_b = b.device_ptr
@@ -1003,7 +1005,7 @@ module SHAInet
       ensure
         CUDA.destroy_handle(handle)
       end
-      CUDA.device_synchronize
+      CUDA.device_synchronize if synchronize
 
       # Mark self as having newer GPU data
       mark_device_dirty!

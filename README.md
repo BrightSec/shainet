@@ -198,6 +198,29 @@ for that one product rather than entering the cache, so a long prompt does not e
 what decode needs. For up to 8 tokens, the routed experts run as one GEMV launch per
 projection over every (token, expert) pair rather than three launches per expert.
 
+After the initial upload, SHAInet switches the GGUF mappings from sequential to
+normal paging. To trade more host RAM and load time for fewer disk reads during
+decode, there are two independent, **opt-in** settings:
+
+- `SHAINET_QWEN4_EXPERT_RAM_MB` caps page-locked copies of the routed experts
+  in MiB, shared across layers. High expert IDs are copied first because the
+  initial VRAM fill holds the low ones. These copies support asynchronous
+  uploads on a miss. An evicted expert outside the budget still uses the mmap.
+- `SHAINET_QWEN4_PLE_RAM=1` pins the entire n-gram table **in addition** to
+  the expert budget. Its size depends on the GGUF and can exceed 10 GiB.
+
+Leave headroom for the OS and other applications: pinned RAM cannot be paged
+out. The loader logs actual allocations and falls back to mmap on allocation
+failure. Run `SHAINET_SPEC_STATS=1 ./agent /path/to/model.gguf` to see decode
+speed, draft acceptance and expert cache hits after prefill.
+
+Rebuild with `./build_cuda_kernels.sh` and recompile the agent with
+`--release -Denable_cuda` for device-side sparse block selection and draft
+argmax. Older kernel libraries fall back to host selection. For comparison,
+`SHAINET_QWEN4_QSA_DECODE=0` keeps host block selection. The separate
+`SHAINET_QWEN4_PLE_DECODE=1` uses GPU reductions for short n-gram passes;
+it is off by default because the different rounding can change sampled text.
+
 The file's MTP block drafts one token per step for speculative decoding, the agent's
 and server's default for this model (`SHAINET_SPEC_K` overrides; later drafts are
 kept far less often). Measured on an RTX 4090 Laptop at a 16K context over 256 tokens

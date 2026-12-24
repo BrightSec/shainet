@@ -1,0 +1,125 @@
+require "./spec_helper"
+
+private def qsa_read_cells(sel : SHAInet::CUDA::QSASelection)
+  count = 0
+  kind = SHAInet::CUDA::MemcpyKind::DeviceToHost
+  SHAInet::CUDA.memcpy(pointerof(count).as(Pointer(Void)), sel.counts.as(Pointer(Void)), 4_u64, kind).should eq(0)
+  count.should be <= sel.ld
+  cells = Array(Int32).new(count, 0)
+  SHAInet::CUDA.memcpy(cells.to_unsafe.as(Pointer(Void)), sel.cells.as(Pointer(Void)), count.to_u64 * 4, kind).should eq(0)
+  cells
+end
+
+private def qsa_matrix(rows, cols, rng)
+  m = SHAInet::SimpleMatrix.new(rows, cols)
+  m.data.map! { (rng.rand - 0.5).to_f32 }
+  m
+end
+
+describe "Qwen4 sparse decode" do
+  it "keeps tied blocks in index order, ignores invisible blocks and reverses only the partial tail" do
+    pending! "no QSA decode kernels" unless SHAInet::CUDA.qwen4_qsa_decode_available?
+    rows, stride, start, pool, k = 8, 1030, 4099, 4, 512
+    rng = Random.new(513)
+    scores = qsa_matrix(rows, stride, rng)
+    rows.times do |r|
+      stride.times do |j|
+        scores[r, j] = if j >= (start + r + 1) // pool
+                         999.0
+                       elsif r == 0
+                         0.0
+                       elsif r.even?
+                         rng.rand(4).to_f64
+                       else
+                         rng.rand
+                       end
+      end
+    end
+    sd = scores.to_cuda
+    ld = k * pool + pool - 1
+    buf = SHAInet::CudaMatrix.new(rows, ld + 1)
+    ptr = buf.device_ptr.not_nil!.as(Pointer(Int32))
+    sel = SHAInet::CUDA::QSASelection.new(ptr + rows, ptr, ld)
+    SHAInet::CUDA.qwen4_qsa_select(sd.device_ptr.not_nil!, sel, stride, rows, start, pool, k).should be_true
+    rows.times do |r|
+      p = start + r
+      visible = scores.data[r * stride, (p + 1) // pool]
+      blocks = SHAInet::Qwen4Stack.top_indices(visible, k)
+      want = blocks.flat_map { |j| Array.new(pool) { |i| j * pool + i } }
+      ((p + 1) % pool).times { |i| want << p - i }
+      qsa_read_cells(sel.row(r)).should eq(want)
+    end
+  end
+
+  it "matches host normalization and selection across the dense boundary and after a verify rewind" do
+    pending! "no QSA decode kernels" unless SHAInet::CUDA.qwen4_qsa_decode_available?
+    rng = Random.new(17)
+    dim, heads, dense = 128, 3, 2051
+    gamma = qsa_matrix(1, dim, rng)
+    gd = gamma.to_cuda
+    w = SHAInet::DenseCudaWeight.new(gd)
+    qsa = SHAInet::Qwen4Stack::QSA.new(w, w, gamma.data, gamma.data, heads, dim, 4, 512, 64, 1e6, 1e-6_f32)
+    qsa.append!(qsa_matrix(dense, dim, rng))
+    {8, 1}.each do |rows|
+      first = qsa.positions
+      qsa.append!(qsa_matrix(rows, dim, rng))
+      width = heads * dim
+      q = qsa_matrix(rows + 1, width, rng)
+      qd = q.to_cuda
+      sel = qsa.select_device(qd, 1, first - 1, gd.device_ptr.not_nil!).not_nil!
+      qd.sync_from_device!("spec")
+      qd.raw_data[0, width].should eq(q.data[0, width])
+      rows.times do |r|
+        query = q.data[(r + 1) * width, width]
+        want = qsa.select(query, first + r)
+        qd.raw_data[(r + 1) * width, width].should eq(query)
+        qsa_read_cells(sel.row(r)).should eq(want)
+      end
+      qsa.truncate!(dense + 4) if rows == 8
+    end
+  end
+
+  {"f16", "fp8", "q4"}.each do |dtype|
+    it "matches gathered #{dtype} cache decode exactly for a speculative window" do
+      pending! "no QSA decode kernels" unless SHAInet::CUDA.qwen4_qsa_decode_available?
+      prev = ENV["SHAINET_KV_DTYPE"]?
+      ENV["SHAINET_KV_DTYPE"] = dtype
+      begin
+        rng = Random.new(23)
+        d, dense, rows = 256, 515, 8
+        blk = SHAInet::LlamaBlock.new(d, 2, 1, 1e-6, 10000.0, 1, 128, allocate: false)
+        w = ->(n : Int32) { SHAInet::DenseCudaWeight.from_simple(qsa_matrix(d, n, rng)) }
+        blk.w_q = w.call(d)
+        blk.w_k = w.call(128)
+        blk.w_v = w.call(128)
+        blk.w_o = w.call(d)
+        blk.w_gate_attn = w.call(d)
+        blk.kv_max_context = 1024
+        pending! "unsupported cache" unless blk.kv_dtype.to_s.downcase == dtype && blk.qsa_decode_capable?
+        blk.attend_cached_device(qsa_matrix(dense, d, rng).to_cuda, SHAInet::CudaMatrix.new(dense, d)).should be_true
+        stride, ld = (dense + rows) // 4, 515
+        scores = qsa_matrix(rows, stride, rng)
+        scores.data.map!(&.abs)
+        sd = scores.to_cuda
+        buf = SHAInet::CudaMatrix.new(rows, ld + 1)
+        ptr = buf.device_ptr.not_nil!.as(Pointer(Int32))
+        sel = SHAInet::CUDA::QSASelection.new(ptr + rows, ptr, ld)
+        SHAInet::CUDA.qwen4_qsa_select(sd.device_ptr.not_nil!, sel, stride, rows, dense, 4, 128).should be_true
+        xs = Array.new(rows) { qsa_matrix(1, d, rng).to_cuda }
+        dst = SHAInet::CudaMatrix.new(1, d)
+        want = Array.new(rows) do |r|
+          blk.attend_cached_device_selected(xs[r], dst, qsa_read_cells(sel.row(r))).should be_true
+          dst.to_flat_array
+        end
+        blk.truncate_cache!(dense)
+        rows.times do |r|
+          blk.attend_cached_device_selected(xs[r], dst, sel.row(r)).should be_true
+          dst.to_flat_array.should eq(want[r])
+        end
+        blk.cached_length.should eq(dense + rows)
+      ensure
+        prev ? (ENV["SHAINET_KV_DTYPE"] = prev) : ENV.delete("SHAINET_KV_DTYPE")
+      end
+    end
+  end
+end

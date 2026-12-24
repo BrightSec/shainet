@@ -1820,6 +1820,38 @@ module SHAInet
     # Returns [1, vocab] logits.
     @lm_head_b : CudaMatrix? = nil
 
+    # A one-row draft alternates with a multi-row verify. Reusing the verify
+    # buffers here used to free and reallocate both matrices on every step.
+    @draft_x : CudaMatrix?
+    @draft_logits : CudaMatrix?
+    @draft_id : CudaMatrix?
+
+    private def draft_token(hidden : SimpleMatrix, weights : QuantizedWeight) : Int32
+      x = @draft_x
+      unless x && x.cols == hidden.cols
+        x.try(&.free!)
+        @draft_x = x = CudaMatrix.new(1, hidden.cols)
+      end
+      logits = @draft_logits
+      unless logits && logits.cols == weights.cols
+        logits.try(&.free!)
+        @draft_logits = logits = CudaMatrix.new(1, weights.cols)
+      end
+      x.raw_data.to_unsafe.copy_from(hidden.data.to_unsafe, hidden.cols)
+      x.mark_host_modified!
+      x.sync_to_device!("draft_in")
+      weights.gemv_into(x, logits)
+      id = @draft_id ||= CudaMatrix.new(1, 1)
+      if best = CUDA.draft_argmax(logits.device_ptr.not_nil!, logits.cols, id.device_ptr.not_nil!.as(Pointer(Int32)))
+        return best
+      end
+      logits.sync_from_device!("draft_out") if logits.device_dirty?
+      row = logits.raw_data
+      best = 0
+      row.size.times { |j| best = j if row[j] > row[best] }
+      best
+    end
+
     # `bias` is added ON THE DEVICE before the readback when supplied, so the caller
     # can skip its host loop. That loop walked the full vocab row (151936 wide on
     # Qwen3) once per token, which the profiler showed at 0.25 ms/step.

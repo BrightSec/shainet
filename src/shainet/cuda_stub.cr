@@ -62,6 +62,14 @@ module SHAInet
     def free_host(*args)
     end
 
+    def try_malloc_host(bytes : UInt64) : Pointer(UInt8)?
+      nil
+    end
+
+    def draft_argmax(*args) : Int32?
+      nil
+    end
+
     def stream_create_non_blocking : Pointer(Void)
       Pointer(Void).null
     end

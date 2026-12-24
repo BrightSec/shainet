@@ -103,6 +103,18 @@ module SHAInet
       end
 
       expert_tensors = [] of {MoEFF, Array(Qwen4Tensor)}
+      ple_ram = nil.as(PinnedWeights?)
+      if !ple_layers.empty? && ENV["SHAINET_QWEN4_PLE_RAM"]? == "1"
+        table = t.call("per_layer_token_embd.weight")
+        src = table.file.tensor_ptr(table.info).not_nil!
+        if pin = PinnedWeights.allocate_bytes(table.info.byte_size)
+          pin.ptr.copy_from(src, pin.bytes)
+          ple_ram = pin
+          Log.info { "gguf: qwen4exp PLE pinned #{pin.bytes // (1024 * 1024)} MiB" }
+        else
+          Log.warn { "gguf: could not pin Qwen4 PLE table; using mmap" }
+        end
+      end
       build_layer = ->(il : Int32) do
         p = "blk.#{il}"
         mixer = if recurrent[il]
@@ -119,7 +131,7 @@ module SHAInet
         shared.down_proj = dev.call("#{p}.ffn_down_shexp.weight")
         layer = Qwen4Stack::Layer.new(hc_mixer.call("#{p}.hc_attn", true), hc_mixer.call("#{p}.hc_ffn", true),
           mixer, moe, shared, f32.call("#{p}.ffn_gate_inp_shexp.weight"))
-        layer.ple = qwen4_ple(gf, tensors, p, d, hc) if ple_layers.includes?(il)
+        layer.ple = qwen4_ple(gf, tensors, p, d, hc, ple_ram) if ple_layers.includes?(il)
         # SHAINET_QWEN4_QSA=0 attends densely at every length, for A/B runs.
         if (kpool = ratios[il]? || 0) > 0 && tensors.has_key?("#{p}.indexer.k_proj.weight") && ENV["SHAINET_QWEN4_QSA"]? != "0"
           layer.qsa = Qwen4Stack::QSA.new(dev.call("#{p}.indexer.q_proj.weight"), dev.call("#{p}.indexer.k_proj.weight"),
@@ -172,6 +184,7 @@ module SHAInet
       Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
 
       qwen4_place_experts(expert_tensors, n_exp, reserve)
+      files.each(&.normal_access!)
 
       stack = Qwen4Stack.new(d, hc, eps, layers, head)
       @@qwen4_mtp = nil
@@ -326,7 +339,7 @@ module SHAInet
     end
 
     private def self.qwen4_ple(gf : GGUF::File, tensors : Hash(String, Qwen4Tensor), p : String,
-                               d : Int32, hc : Int32) : Qwen4Stack::PLE
+                               d : Int32, hc : Int32, ple_ram : PinnedWeights?) : Qwen4Stack::PLE
       a = "qwen4exp"
       table = tensors["per_layer_token_embd.weight"]
       raise "PLE table scale (FP8) is not supported" if tensors.has_key?("per_layer_token_embd.scale")
@@ -345,7 +358,7 @@ module SHAInet
         table.file.tensor_ptr(table.info).not_nil!, table.info.type, row_bytes, head_dim,
         gf.meta_u32("#{a}.ple.heads_per_ngram").not_nil!.to_i32, ngram,
         gf.meta_u32("#{a}.ple.eos_token_id").not_nil!.to_i32,
-        u64s.call("layer_multipliers"), u64s.call("head_offsets"), u64s.call("head_vocab_sizes"), hc * d)
+        u64s.call("layer_multipliers"), u64s.call("head_offsets"), u64s.call("head_vocab_sizes"), hc * d, ple_ram)
     end
 
     # Give every layer a device cache of its routed experts, all of the same share of the free VRAM:
@@ -363,13 +376,23 @@ module SHAInet
       frac = budget <= 0 ? 0.0 : Math.min(1.0, budget.to_f64 / total)
       min_slots = 16
       cached = 0_i64
+      pin_mb = ENV.fetch("SHAINET_QWEN4_EXPERT_RAM_MB", "0").to_i64
+      raise ArgumentError.new("SHAINET_QWEN4_EXPERT_RAM_MB must be nonnegative") if pin_mb < 0
+      # Same number of pinned experts per layer, including the MTP head. Round
+      # down to a whole expert in every layer so we never exceed the budget.
+      pin_count = (Math.min(pin_mb * 1024 * 1024, total) // (total // n_exp)).to_i32
+      @@qwen4_caches.clear
       layers.each do |(moe, ts)|
         slots = (frac * n_exp).floor.to_i.clamp(min_slots, n_exp)
         parts = ts.map do |x|
           GGUFExpertCache::Part.new(x.info.shape[0].to_i32, x.info.shape[1].to_i32, x.info.type,
             x.file.tensor_ptr(x.info).not_nil!, x.info.byte_size // n_exp.to_u64)
         end
-        cache = GGUFExpertCache.new(parts, n_exp, slots)
+        cache = GGUFExpertCache.new(parts, n_exp, slots, pin_count)
+        if pin_count > 0 && !cache.full? && cache.pinned_bytes.zero?
+          Log.warn { "gguf: could not pin Qwen4 experts; using mmap for remaining layers" }
+          pin_count = 0
+        end
         cached += cache.device_bytes.to_i64
         n_exp.times do |e|
           ex = moe.experts[e]
@@ -385,7 +408,8 @@ module SHAInet
       end
       Log.info do
         "gguf: qwen4exp experts: #{cached // (1024 * 1024)} of #{total // (1024 * 1024)} MB cached on the device " \
-        "(#{(100.0 * cached / total).round(1)}%, #{(frac * n_exp).floor.to_i.clamp(min_slots, n_exp)} of #{n_exp} per layer)"
+        "(#{(100.0 * cached / total).round(1)}%, #{(frac * n_exp).floor.to_i.clamp(min_slots, n_exp)} of #{n_exp} per layer), " \
+        "#{@@qwen4_caches.sum(&.pinned_bytes) // (1024 * 1024)} MiB pinned in RAM"
       end
     end
 
@@ -406,7 +430,7 @@ module SHAInet
       @@qwen4_mtp
     end
 
-    # {hits, misses, streamed} over every Qwen4 expert cache, for profiling.
+    # {hits, misses, streamed} for the last Qwen4 model loaded.
     def self.qwen4_expert_cache_stats : {UInt64, UInt64, UInt64}
       {@@qwen4_caches.sum(&.hits), @@qwen4_caches.sum(&.misses), @@qwen4_caches.sum(&.streamed)}
     end

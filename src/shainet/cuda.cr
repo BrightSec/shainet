@@ -13,6 +13,7 @@ module SHAInet
       fun cudaFree(ptr : Pointer(Void)) : Int32
       fun cudaMemcpy(dst : Pointer(Void), src : Pointer(Void), count : LibC::SizeT, kind : Int32) : Int32
       fun cudaMallocHost(ptr : Pointer(Pointer(Void)), size : LibC::SizeT) : Int32
+      fun cudaGetLastError : Int32
       fun cudaFreeHost(ptr : Pointer(Void)) : Int32
       fun cudaMemGetInfo(free : Pointer(LibC::SizeT), total : Pointer(LibC::SizeT)) : Int32
       fun cudaDeviceSynchronize : Int32
@@ -181,6 +182,16 @@ module SHAInet
 
     def free_host(ptr : Pointer(Void))
       LibCUDARuntime.cudaFreeHost(ptr)
+    end
+
+    # Optional host caches can fall back to the file mapping on allocation failure.
+    def try_malloc_host(bytes : UInt64) : Pointer(UInt8)?
+      ptr = Pointer(Void).null
+      status = LibCUDARuntime.cudaMallocHost(pointerof(ptr), bytes)
+      return ptr.as(Pointer(UInt8)) if status.zero?
+      raise "cudaMallocHost failed (CUDA #{status})" unless status == 2 # cudaErrorMemoryAllocation
+      LibCUDARuntime.cudaGetLastError
+      nil
     end
 
     # A stream that does not synchronize with the legacy default stream (cudaStreamNonBlocking), for
@@ -1408,6 +1419,24 @@ module SHAInet
       sym = LibC.dlsym(@@kernels_handle, name)
       return if sym.null?
       T.new(sym, Pointer(Void).null)
+    end
+
+    alias DraftArgmaxProc = Proc(Pointer(Float32), Int32, Pointer(Int32), Int32)
+    @@draft_argmax : DraftArgmaxProc?
+    @@draft_argmax_checked = false
+
+    def draft_argmax(logits : Pointer(Float32), n : Int32, dst : Pointer(Int32)) : Int32?
+      unless @@draft_argmax_checked
+        @@draft_argmax = load_kernel_proc("draft_argmax", DraftArgmaxProc)
+        @@draft_argmax_checked = true
+      end
+      fn = @@draft_argmax
+      return unless fn
+      raise "draft argmax kernel failed" if fn.call(logits, n, dst).zero?
+      id = 0
+      status = memcpy(pointerof(id).as(Pointer(Void)), dst.as(Pointer(Void)), 4_u64, MemcpyKind::DeviceToHost)
+      raise "draft argmax readback failed (CUDA #{status})" unless status.zero?
+      id
     end
 
     # False when the loaded .so predates the multi-row prefill kernels, so the caller

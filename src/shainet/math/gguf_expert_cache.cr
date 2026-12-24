@@ -1,6 +1,26 @@
 require "./gguf_matrix"
 
 module SHAInet
+  # Owned separately from the mmap: CUDA cannot reliably register read-only file pages.
+  class PinnedWeights
+    getter ptr : Pointer(UInt8)
+    getter bytes : UInt64
+
+    def self.allocate_bytes(bytes : UInt64) : PinnedWeights?
+      return if bytes.zero?
+      if ptr = CUDA.try_malloc_host(bytes)
+        new(ptr, bytes)
+      end
+    end
+
+    private def initialize(@ptr, @bytes)
+    end
+
+    def finalize
+      CUDA.free_host(@ptr.as(Pointer(Void)))
+    end
+  end
+
   # The routed experts of one MoE layer, held in a fixed number of device slots with the least
   # recently used one replaced on a miss.
   #
@@ -26,9 +46,14 @@ module SHAInet
     @owner : Array(Int32)             # slot -> expert
     @stamp : Array(UInt64)
     @clock = 0_u64
+    @pinned : PinnedWeights?
+    @pinned_parts = [] of Pointer(UInt8)
+    @first_pinned : Int32
 
-    def initialize(@parts : Array(Part), @n_experts : Int32, @n_slots : Int32)
+    def initialize(@parts : Array(Part), @n_experts : Int32, @n_slots : Int32, pin_count : Int32 = 0)
       raise ArgumentError.new("expert cache needs 1..#{@n_experts} slots, got #{@n_slots}") unless 1 <= @n_slots <= @n_experts
+      raise ArgumentError.new("invalid pinned expert count") unless 0 <= pin_count <= @n_experts
+      @first_pinned = @n_experts
       @pools = @parts.map do |p|
         ptr = Pointer(Void).null
         CUDA.malloc(pointerof(ptr), p.bytes * @n_slots)
@@ -45,6 +70,22 @@ module SHAInet
       @slot_of = Array(Int32).new(@n_experts) { |e| e < @n_slots ? e : -1 }
       @owner = Array(Int32).new(@n_slots) { |s| s }
       @stamp = Array(UInt64).new(@n_slots, 0_u64)
+      # Pin the high IDs first: the initial VRAM fill holds the low IDs. Both copies
+      # are immutable, so a later LRU eviction never needs a device-to-host copy.
+      if !full? && pin_count > 0 && (pin = PinnedWeights.allocate_bytes(@parts.sum(&.bytes) * pin_count))
+        @pinned = pin
+        @first_pinned -= pin_count
+        dst = pin.ptr
+        @parts.each do |p|
+          @pinned_parts << dst
+          dst.copy_from(p.host + @first_pinned.to_u64 * p.bytes, p.bytes * pin_count)
+          dst += p.bytes * pin_count
+        end
+      end
+    end
+
+    def pinned_bytes : UInt64
+      @pinned.try(&.bytes) || 0_u64
     end
 
     def device_bytes : UInt64
@@ -55,19 +96,22 @@ module SHAInet
       @n_slots == @n_experts
     end
 
-    # The device view of part `part` of expert `e`, loading the expert first on a miss. A replaced slot
-    # is overwritten by cudaMemcpy on the legacy default stream, which waits for the kernels that read
-    # it, so an eviction never races a pending product.
+    # The default stream orders the replacement after prior readers and before the new GEMVs.
+    # A pinned source lets the CPU queue every part without waiting for each copy.
     def view(e : Int32, part : Int32) : GGUFMatrix
       s = @slot_of[e]
       if s < 0
         s = victim
-        if (old = @owner[s]) >= 0
-          @slot_of[old] = -1
-        end
+        @slot_of[@owner[s]] = -1
         @parts.each_with_index do |p, i|
-          CUDA.memcpy((@pools[i] + s.to_u64 * p.bytes).as(Pointer(Void)), (p.host + e.to_u64 * p.bytes).as(Pointer(Void)),
-            p.bytes, CUDA::MemcpyKind::HostToDevice)
+          dst = (@pools[i] + s.to_u64 * p.bytes).as(Pointer(Void))
+          src = host_part(e, i).as(Pointer(Void))
+          if e >= @first_pinned
+            CUDA.memcpy_async(dst, src, p.bytes, CUDA::MemcpyKind::HostToDevice, Pointer(Void).null) ||
+              raise "expert cache: asynchronous upload failed"
+          else
+            CUDA.memcpy(dst, src, p.bytes, CUDA::MemcpyKind::HostToDevice)
+          end
         end
         @owner[s] = e
         @slot_of[e] = s
@@ -76,6 +120,12 @@ module SHAInet
         @hits += 1
       end
       @stamp[s] = (@clock += 1)
+      @views[s][part]
+    end
+
+    def view_resident(e : Int32, part : Int32) : GGUFMatrix
+      s = @slot_of[e]
+      raise "expert #{e} is not resident" if s < 0
       @views[s][part]
     end
 
@@ -92,7 +142,7 @@ module SHAInet
       @streamed += 1 if part == 0
       p = @parts[part]
       Profile.measure("ffn.expert_stage") do
-        GGUFMatrix.stage_host(p.rows, p.cols, p.type, p.host + e.to_u64 * p.bytes, p.bytes) ||
+        GGUFMatrix.stage_host(p.rows, p.cols, p.type, host_part(e, part), p.bytes) ||
           raise "expert cache: could not stage #{p.bytes} bytes"
       end
     end
@@ -109,6 +159,7 @@ module SHAInet
 
     # Expert e's bytes of `part` in host memory.
     def host_part(e : Int32, part : Int32) : Pointer(UInt8)
+      return @pinned_parts[part] + (e - @first_pinned).to_u64 * @parts[part].bytes if e >= @first_pinned
       @parts[part].host + e.to_u64 * @parts[part].bytes
     end
 

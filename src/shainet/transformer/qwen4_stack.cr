@@ -1,4 +1,5 @@
 require "./quantized_projection"
+require "../qwen4_qsa_decode"
 
 module SHAInet
   # The decoder trunk of Qwen4-35B-A3B (GGUF architecture `qwen4exp`), ported from llama.cpp's
@@ -13,8 +14,8 @@ module SHAInet
   #   * MoE FFN (256 experts, top 8, softmax gating) plus a shared expert with a sigmoid gate.
   #   * Gated DeltaNet with a SIGMOID output gate (Qwen3.5 uses SiLU).
   #   * PLE on one layer: an n-gram hash embedding gated into the streams, with a dilated causal conv.
-  #   * QSA on the attention layers: an indexer picks the top 512 blocks of 4 keys. With 2048 or fewer
-  #     tokens every block is kept, so attention here is dense; longer contexts are not supported yet.
+  #   * QSA on the attention layers: an indexer picks the top 512 blocks of 4 keys, plus the current
+  #     incomplete block. Attention stays dense until the 513th complete block.
   #
   # Input is the token embedding rows [T, d] plus the token ids (PLE hashes them); output is the head
   # mixer's [T, d], which goes straight to the LM head.
@@ -44,6 +45,7 @@ module SHAInet
       getter kernel : Int32
       getter dilation : Int32
       getter table : Pointer(UInt8)
+      @table_ram : PinnedWeights?
       getter table_type : GGUF::GGMLType
       getter table_row_bytes : Int64
       getter head_dim : Int32
@@ -61,7 +63,10 @@ module SHAInet
 
       def initialize(@key, @value, @norm_key, @norm_query, @norm_conv, @conv, @kernel, @dilation,
                      @table, @table_type, @table_row_bytes, @head_dim, @heads_per_ngram, @ngram, @eos,
-                     @multipliers, @offsets, @vocab_sizes, width : Int32)
+                     @multipliers, @offsets, @vocab_sizes, width : Int32, @table_ram : PinnedWeights? = nil)
+        if pin = @table_ram
+          @table = pin.ptr
+        end
         @hist = Array(Float32).new((@kernel - 1) * @dilation * width, 0.0_f32)
       end
 
@@ -99,6 +104,9 @@ module SHAInet
       # select_rows workspaces, shared by every layer (one runs at a time).
       @@qrows : CudaMatrix? = nil
       @@rscores : CudaMatrix? = nil
+      @@selection : CudaMatrix? = nil
+      @@angles : CudaMatrix? = nil
+      @@angles_key : {Int32, Int32, Int32, Float64}? = nil
 
       def initialize(@q_proj, @k_proj, @q_norm, @k_norm, @heads, @dim, @kpool, @blocks, @rot, @theta, @eps)
       end
@@ -118,7 +126,7 @@ module SHAInet
       end
 
       def truncate!(n : Int32)
-        @raw = @raw[0, n * @dim] if n * @dim < @raw.size
+        @raw.truncate(0, n * @dim) if n * @dim < @raw.size
         @n_pooled = Math.min(@n_pooled, n // @kpool)
       end
 
@@ -152,7 +160,11 @@ module SHAInet
       # Append the raw keys [T, dim] of the next positions and pool every block they complete: mean,
       # RMSNorm, then RoPE at the block's first position (the reference pools before norm and rotation).
       def append!(k_raw : SimpleMatrix)
-        @raw.concat(k_raw.data)
+        append!(k_raw.data)
+      end
+
+      def append!(keys : Array(Float32))
+        @raw.concat(keys)
         done = positions // @kpool
         return if done <= @n_pooled
         pooled = pooled_buf(done)
@@ -215,6 +227,72 @@ module SHAInet
         picked.each { |j| @kpool.times { |m| cells << j * @kpool + m } }
         ((p + 1) % @kpool).times { |k| cells << p - k }
         cells
+      end
+
+      # All indexers in a pass normally share these angles. Computing them on the host once
+      # keeps the exact libm convention without reading queries or scores back from the GPU.
+      private def decode_angles(start : Int32, rows : Int32) : Pointer(Float64)
+        return Pointer(Float64).null if @rot == 0
+        key = {start, rows, @rot, @theta}
+        buf = @@angles
+        if buf && @@angles_key == key
+          return buf.device_ptr.not_nil!.as(Pointer(Float64))
+        end
+        unless buf && buf.cols >= rows * @rot * 2
+          buf.try(&.free!)
+          buf = @@angles = CudaMatrix.new(1, GGUFMatrix::MULTIROW_MAX_ROWS * @rot * 2)
+        end
+        host = buf.raw_data.to_unsafe.as(Pointer(Float64))
+        half = @rot // 2
+        half.times do |i|
+          freq = @theta ** (-2.0 * i / @rot)
+          rows.times do |r|
+            angle = (start + r) * freq
+            host[r * @rot + i] = Math.cos(angle)
+            host[r * @rot + i + half] = Math.sin(angle)
+          end
+        end
+        CUDA.memcpy(buf.device_ptr.not_nil!.as(Pointer(Void)), host.as(Pointer(Void)), rows.to_u64 * @rot * 8,
+          CUDA::MemcpyKind::HostToDevice) == 0 || raise "QSA: angle upload failed"
+        @@angles_key = key
+        buf.device_ptr.not_nil!.as(Pointer(Float64))
+      end
+
+      # Consume the sparse suffix of q in place. The returned row lists live in shared
+      # scratch until the next selection. A capability miss leaves q intact for `select`.
+      def select_device(q : CudaMatrix, r0 : Int32, start : Int32, gamma : Pointer(Float32)) : CUDA::QSASelection?
+        # Multimodal stacks need per-axis rotary positions, not text angles.
+        {% if @type.has_method?(:images) %}
+          return if images
+        {% end %}
+        rows = q.rows - r0
+        first = start + r0
+        return unless r0 >= 0 && rows.in?(1..GGUFMatrix::MULTIROW_MAX_ROWS) && q.cols == @heads * @dim
+        return unless @dim.in?(1..256) && @rot.in?(0..@dim) && @rot.even? && @blocks > 0 && sparse?(first)
+        stride = (first + rows) // @kpool
+        return unless stride <= @n_pooled && CUDA.qwen4_qsa_decode_available?
+        sc = @@rscores
+        unless sc && sc.cols >= rows * stride
+          sc.try(&.free!)
+          sc = @@rscores = CudaMatrix.new(1, Math.max(2048, rows * stride * 2))
+        end
+        ld = @blocks * @kpool + @kpool - 1
+        buf = @@selection
+        unless buf && buf.cols >= rows * (ld + 1)
+          buf.try(&.free!)
+          buf = @@selection = CudaMatrix.new(1, GGUFMatrix::MULTIROW_MAX_ROWS * (ld + 1))
+        end
+        counts = buf.device_ptr.not_nil!.as(Pointer(Int32))
+        sel = CUDA::QSASelection.new(counts + rows, counts, ld)
+        src = q.device_ptr.not_nil! + r0 * q.cols
+        CUDA.qwen4_qsa_norm(src, gamma, decode_angles(first, rows), rows, @heads, @dim, @rot, @eps) ||
+          raise "qwen4_qsa_norm failed"
+        q.mark_device_dirty!
+        CUDA.qwen4_qsa_scores_rows(@pooled.not_nil!.device_ptr.not_nil!, src, sc.device_ptr.not_nil!,
+          stride, @heads, @dim, (1.0 / Math.sqrt(@dim)).to_f32, rows, stride) || raise "qwen4_qsa_scores_rows failed"
+        CUDA.qwen4_qsa_select(sc.device_ptr.not_nil!, sel, stride, rows, first, @kpool, @blocks) ||
+          raise "qwen4_qsa_select failed"
+        sel
       end
 
       # `select` for rows [r0, r1) of the indexer queries q_all [T, heads * dim], row r at position
@@ -469,7 +547,7 @@ module SHAInet
       return unless start
       @verify_start = nil
       w = @hc * @d
-      @history = @history[0, start + keep]
+      @history.truncate(0, start + keep)
       @layers.each do |l|
         if (p = l.ple) && (pad = p.verify_padded)
           rows = (p.kernel - 1) * p.dilation
@@ -601,14 +679,17 @@ module SHAInet
       @@device && CUDA.fully_available? && CUDA.qwen4_kernels_available?
     end
 
-    @dbufs = {} of Symbol => CudaMatrix
+    @dbufs = {} of {Symbol, Int32} => CudaMatrix
 
     private def dbuf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
-      if m = @dbufs[role]?
+      # Draft and verify alternate small row counts on every step. Do not free
+      # their buffers back and forth, or retain a workspace per prefill length.
+      key = {role, rows <= GGUFMatrix::MULTIROW_MAX_ROWS ? rows : 0}
+      if m = @dbufs[key]?
         return m if m.rows == rows && m.cols == cols
         m.free!
       end
-      @dbufs[role] = CudaMatrix.new(rows, cols)
+      @dbufs[key] = CudaMatrix.new(rows, cols)
     end
 
     @dev_consts = {} of UInt64 => CudaMatrix
@@ -755,7 +836,8 @@ module SHAInet
       while split < t && !qsa.sparse?(start + split)
         split += 1
       end
-      qsa.append!(to_host(kr))
+      kr.sync_from_device!("qsa_k") if kr.device_dirty?
+      qsa.append!(kr.raw_data)
       return block.attend_cached_device(x, dst) if split == t
       if split > 0
         xs = dbuf(:qsa_xs, split, @d)
@@ -766,12 +848,9 @@ module SHAInet
       end
       qd = dbuf(:qsa_q, t, qsa.heads * qsa.dim)
       qsa.q_proj.gemv_into(x, qd)
-      q_all = to_host(qd)
       sparse = t - split
-      # A prefill slice: every sparse row in one batched pass. A few rows (decode, a speculative
-      # verify) keep the per-row decode kernel, so they match plain decode exactly.
       if sparse > GGUFMatrix::MULTIROW_MAX_ROWS && CUDA.qwen4_selected_attention_available?
-        sels = qsa.select_rows(q_all, split, t, start)
+        sels = qsa.select_rows(to_host(qd), split, t, start)
         xs = split == 0 ? x : dbuf(:qsa_xsp, sparse, @d)
         copy_rows(xs, 0, x, split, sparse) unless split == 0
         ds = split == 0 ? dst : dbuf(:qsa_dsp, sparse, @d)
@@ -780,15 +859,21 @@ module SHAInet
         dst.mark_device_dirty!
         return true
       end
-      xr = dbuf(:qsa_xr, 1, @d)
-      dr = dbuf(:qsa_dr, 1, @d)
+
+      # Score the whole verify suffix together but keep the decoder projections single-row:
+      # batched GEMV would quantize the activations and change the verified cache and logits.
+      sel = if sparse <= GGUFMatrix::MULTIROW_MAX_ROWS && block.qsa_decode_capable?
+              qsa.select_device(qd, split, start, dconst(qsa.q_norm))
+            end
+      qd.sync_from_device!("qsa_q") if !sel && qd.device_dirty?
+      xr = t == 1 ? x : dbuf(:qsa_xr, 1, @d)
+      dr = t == 1 ? dst : dbuf(:qsa_dr, 1, @d)
       w = qsa.heads * qsa.dim
       (split...t).each do |r|
-        q = Array(Float32).new(w) { |i| q_all.data[r * w + i] }
-        cells = qsa.select(q, start + r)
-        copy_rows(xr, 0, x, r, 1)
+        cells = sel ? sel.row(r - split) : qsa.select(qd.raw_data[r * w, w], start + r)
+        copy_rows(xr, 0, x, r, 1) unless t == 1
         raise "QSA: sparse attention declined" unless block.attend_cached_device_selected(xr, dr, cells)
-        copy_rows(dst, r, dr, 0, 1)
+        copy_rows(dst, r, dr, 0, 1) unless t == 1
       end
       dst.mark_device_dirty!
       true
@@ -988,13 +1073,17 @@ module SHAInet
 
     # Rows per device PLE pass: its buffers are [rows, hc * d] (8 MB each at 256 rows of Qwen4's 8192).
     PLE_DEVICE_ROWS = 256
+    # The device reductions use FP32; keep the original mixed-precision
+    # normalization for small rows unless explicitly requested.
+    @@ple_decode : Bool = ENV["SHAINET_QWEN4_PLE_DECODE"]? == "1"
 
-    # ple_forward on the device residual, for a prefill slice: the [T, hc * d] residual no longer
-    # crosses PCIe twice. Only the n-gram embedding rows are gathered on the host. False (nothing
-    # done) for a verify pass, a slice shorter than the conv history, or missing kernels.
-    private def ple_forward_device(p : PLE, res : CudaMatrix, t : Int32, start : Int32) : Bool
+    # Keep the residual on the device; only the n-gram lookup and history live on the host.
+    private def ple_forward_device(p : PLE, res : CudaMatrix, t : Int32, start : Int32, decode : Bool = @@ple_decode) : Bool
       n_hist = (p.kernel - 1) * p.dilation
-      return false if n_hist == 0 || t < Math.max(n_hist, GGUFMatrix::MULTIROW_MAX_ROWS + 1) || GatedDeltaNetBlock.verify?
+      return false if n_hist == 0 || t == 0
+      short = t < n_hist || GatedDeltaNetBlock.verify?
+      return false if !decode && (short || t <= GGUFMatrix::MULTIROW_MAX_ROWS)
+      return false if short && t > PLE_DEVICE_ROWS
       return false unless CUDA.qwen4_ple_device_available?
       w = @hc * @d
       hd = p.head_dim
@@ -1034,6 +1123,21 @@ module SHAInet
              CUDA.qwen4_ple_conv(hist.device_ptr.not_nil!, kp, dconst(p.conv), gated.device_ptr.not_nil!, rp, n, w,
                p.kernel, p.dilation, n_hist)
         raise "PLE: device kernels failed" unless ok
+        if short
+          # A verify window may commit any prefix. Keep the new rows after the
+          # previous history, just as the host path does, until commit_verify!.
+          padded = Array(Float32).new((n_hist + t) * w, 0.0_f32)
+          padded.to_unsafe.copy_from(p.hist.to_unsafe, n_hist * w)
+          CUDA.memcpy((padded.to_unsafe + n_hist * w).as(Pointer(Void)), kp.as(Pointer(Void)),
+            t.to_u64 * w * 4, CUDA::MemcpyKind::DeviceToHost)
+          if GatedDeltaNetBlock.verify?
+            p.verify_padded = padded
+          else
+            p.hist.to_unsafe.copy_from(padded.to_unsafe + t * w, n_hist * w)
+          end
+          res.mark_device_dirty!
+          return true
+        end
         # The history for the next pass: the last n_hist conv inputs (n >= n_hist).
         CUDA.memcpy(hist.device_ptr.not_nil!.as(Pointer(Void)), (kp + (n - n_hist).to_i64 * w).as(Pointer(Void)),
           n_hist.to_u64 * w * 4, CUDA::MemcpyKind::DeviceToDevice)

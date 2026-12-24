@@ -174,6 +174,33 @@ describe "Qwen4 CUDA kernels" do
 end
 
 describe SHAInet::GGUFExpertCache do
+  it "reads pinned and mapped projections correctly after alternating evictions" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    parts = [144, 288, 432].map_with_index do |n, part|
+      data = Bytes.new(4 * n) { |i| (part * 10 + i // n).to_u8 }
+      SHAInet::GGUFExpertCache::Part.new(256, n // 144, SHAInet::GGUF::GGMLType::Q4_K, data.to_unsafe, n.to_u64)
+    end
+    cache = SHAInet::GGUFExpertCache.new(parts, 4, 1, pin_count: 2)
+    cache.pinned_bytes.should eq(2 * (144 + 288 + 432))
+    parts.each_with_index do |p, i|
+      cache.host_part(1, i).should eq(p.host + p.bytes)
+      cache.host_part(2, i).should_not eq(p.host + 2 * p.bytes)
+    end
+    [2, 1, 3, 0, 2].each do |e|
+      cache.view(e, 0)
+      parts.each_with_index do |p, i|
+        device = cache.view_resident(e, i).dev_ptr
+        got = Bytes.new(p.bytes.to_i)
+        SHAInet::CUDA.memcpy(got.to_unsafe.as(Pointer(Void)), device.as(Pointer(Void)), p.bytes,
+          SHAInet::CUDA::MemcpyKind::DeviceToHost)
+        got.should eq(Bytes.new(p.bytes.to_i, (10 * i + e).to_u8))
+      end
+    end
+    cache.hits.should eq(0)
+    cache.misses.should eq(5)
+    expect_raises(Exception, /not resident/) { cache.view_resident(1, 0) }
+  end
+
   it "serves every expert's bytes through an LRU of fewer slots" do
     pending! "no CUDA" unless SHAInet::CUDA.fully_available?
     n_exp = 6
@@ -193,6 +220,80 @@ describe SHAInet::GGUFExpertCache do
     # 4 hits, 3 misses (evicts 0), 1 misses.
     cache.misses.should eq(5)
     cache.hits.should eq(4)
+  end
+end
+
+describe "MTP draft argmax" do
+  it "matches first-maximum selection across thread boundaries, including NaNs" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    dst = SHAInet::CudaMatrix.new(1, 1)
+    row = Array(Float32).new(1031, -10_f32)
+    row[12] = Float32::NAN
+    row[255] = row[1024] = -1_f32
+    {255, 0}.each do |expected|
+      row[0] = Float32::NAN if expected == 0
+      logits = upload(row, 1, row.size)
+      SHAInet::CUDA.draft_argmax(logits.device_ptr.not_nil!, row.size,
+        dst.device_ptr.not_nil!.as(Pointer(Int32))).should eq(expected)
+    end
+  end
+end
+
+private class PLEProbe < SHAInet::Qwen4Stack
+  def compare_ple(p : PLE, res : Array(Float32), t : Int32)
+    initial = p.hist.dup
+    expected = res.dup
+    ple_forward(p, expected, t, 0)
+    history = p.hist.dup
+    pending = p.verify_padded
+    p.hist = initial.dup
+    p.verify_padded = nil
+    device = SHAInet::SimpleMatrix.new(t, res.size // t)
+    device.data.to_unsafe.copy_from(res.to_unsafe, res.size)
+    out_dev = device.to_cuda
+    ple_forward_device(p, out_dev, t, 0, decode: true).should be_true
+    out_dev.sync_from_device!("spec")
+    expected.each_with_index { |v, i| out_dev.raw_data[i].should be_close(v, 1e-4) }
+    history.each_with_index { |v, i| p.hist[i].should be_close(v, 1e-4) }
+    if pending
+      got = p.verify_padded.not_nil!
+      pending.each_with_index { |v, i| got[i].should be_close(v, 1e-4) }
+    else
+      p.verify_padded.should be_nil
+    end
+  end
+end
+
+describe "Qwen4 short PLE" do
+  it "matches the host residual and pending history for decode and speculative rows" do
+    pending! "no PLE kernels" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_ple_device_available? && SHAInet::CPUKernels.available?
+    rng = Random.new(43)
+    d, hc = 32, 2
+    w = d * hc
+    weight = ->(cols : Int32) do
+      m = SHAInet::SimpleMatrix.new(32, cols)
+      m.data.map! { (rng.rand - 0.5).to_f32 }
+      SHAInet::DenseCudaWeight.from_simple(m)
+    end
+    gamma = Array.new(w, 1_f32)
+    conv = Array.new(w * 3) { (rng.rand - 0.5).to_f32 }
+    table = Bytes.new(18 * 4) { rng.rand(256).to_u8 }
+    4.times { |i| table[i * 18] = 0_u8; table[i * 18 + 1] = 0x20_u8 }
+    key, value = weight.call(w), weight.call(d)
+    p = SHAInet::Qwen4Stack::PLE.new(key, value, gamma, gamma, gamma, conv, 3, 2,
+      table.to_unsafe, SHAInet::GGUF::GGMLType::IQ4_NL, 18_i64, 32, 1, 2, 0, [1_u64, 3_u64], [0_u64], [4_u64], w)
+    head = SHAInet::Qwen4Stack::HC.new(gamma, key, value, 1, false)
+    stack = PLEProbe.new(d, hc, 1e-6_f32, [] of SHAInet::Qwen4Stack::Layer, head)
+    stack.history.concat([1, 2])
+    prev = SHAInet::GatedDeltaNetBlock.verify?
+    begin
+      {1, 2}.each do |t|
+        SHAInet::GatedDeltaNetBlock.verify = t == 2
+        stack.compare_ple(p, Array.new(t * w) { rng.rand.to_f32 }, t)
+      end
+    ensure
+      SHAInet::GatedDeltaNetBlock.verify = prev
+    end
   end
 end
 

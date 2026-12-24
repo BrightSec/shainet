@@ -6164,4 +6164,34 @@ int moe_pairs_combine(float* out, const float* src, const float* wts, int T, int
     return cudaGetLastError() == cudaSuccess;
 }
 
+// MTP needs only the greedy id. Preserve the host scan's first-index tie break
+// and its behavior for NaN (a NaN at index zero wins; other NaNs are ignored).
+__global__ void draft_argmax_kernel(const float* logits, int n, int* out) {
+    __shared__ int ids[256];
+    const int tid = threadIdx.x;
+    int best = 0;
+    for (int j = tid; j < n; j += 256)
+        if (logits[j] > logits[best]) best = j;
+    ids[tid] = best;
+    __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {
+        if (tid < stride) {
+            int other = ids[tid + stride];
+            if (logits[other] > logits[best] || (logits[other] == logits[best] && other < best))
+                best = other;
+            ids[tid] = best;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *out = best;
+}
+
+int draft_argmax(const float* logits, int n, int* out) {
+    if (n < 1) return 0;
+    draft_argmax_kernel<<<1, 256>>>(logits, n, out);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 } // extern "C"
+
+#include "qwen4_qsa_decode.cuh"
