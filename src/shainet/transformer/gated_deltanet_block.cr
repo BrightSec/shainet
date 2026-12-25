@@ -1,3 +1,5 @@
+require "../qwen4_graph"
+
 module SHAInet
   # A Gated DeltaNet token-mixer block: the linear-attention layer type in a qwen3_5 hybrid
   # stack, standing in for LlamaBlock wherever layer_types says "linear_attention".
@@ -292,15 +294,17 @@ module SHAInet
     # Rows the last verify pass left uncommitted (0 when there is nothing pending).
     getter verify_rows : Int32 = 0
     @verify_bufs = {} of Symbol => CudaMatrix
+    @verify_pair = {} of Symbol => CudaMatrix
+    @verify_graph : CUDA::GDNGraph?
+    @verify_pair_graph : CUDA::GDNGraph?
 
     # This block's own buffer for `role` during a verify pass (the shared resident buffers are
     # overwritten by the next block).
     private def verify_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
-      if existing = @verify_bufs[role]?
-        return existing if existing.rows == rows && existing.cols == cols
-        existing.free!
-      end
-      @verify_bufs[role] = CudaMatrix.new(rows, cols)
+      # Adaptive verification alternates between two and four rows. Keep
+      # exactly one short slot so the wide graph's bindings remain stable.
+      store = rows == 2 ? @verify_pair : @verify_bufs
+      CudaMatrix.scratch(store, role, rows, cols)
     end
 
     # Fold the first `rows` rows of the pending verify pass into the recurrent state and conv
@@ -313,19 +317,21 @@ module SHAInet
       return if rows <= 0
       k_dim = @num_k_heads * @head_k
       v_dim = @num_v_heads * @head_v
-      qd = @verify_bufs[:qd]
-      kd = @verify_bufs[:kd]
-      vd = @verify_bufs[:vd]
+      # The pending width, not the accepted prefix, owns the stashed inputs.
+      store = pending == 2 ? @verify_pair : @verify_bufs
+      qd = store[:qd]
+      kd = store[:kd]
+      vd = store[:vd]
       ok = CUDA.short_conv_state3(conv_state_dev(:q, k_dim), qd.device_ptr.not_nil!,
         conv_state_dev(:k, k_dim), kd.device_ptr.not_nil!,
         conv_state_dev(:v, v_dim), vd.device_ptr.not_nil!,
         rows, k_dim, k_dim, v_dim, @conv_kernel)
       raise "short_conv_state3 unavailable" unless ok
       CUDA.gated_delta_rule(
-        @verify_bufs[:qc].device_ptr.not_nil!, @verify_bufs[:kc].device_ptr.not_nil!,
-        @verify_bufs[:vc].device_ptr.not_nil!,
-        @verify_bufs[:ad].device_ptr.not_nil!, @verify_bufs[:bd].device_ptr.not_nil!,
-        device_state.device_ptr.not_nil!, @verify_bufs[:od].device_ptr.not_nil!,
+        store[:qc].device_ptr.not_nil!, store[:kc].device_ptr.not_nil!,
+        store[:vc].device_ptr.not_nil!,
+        store[:ad].device_ptr.not_nil!, store[:bd].device_ptr.not_nil!,
+        device_state.device_ptr.not_nil!, store[:od].device_ptr.not_nil!,
         rows, @num_v_heads, @num_k_heads, @head_k, @head_v, @num_v_heads // @num_k_heads,
         (1.0 / Math.sqrt(@head_k.to_f64)).to_f32, @k_head_tiled)
     end
@@ -446,6 +452,64 @@ module SHAInet
         @w_alpha.is_a?(CudaMatrix) && @w_beta.is_a?(CudaMatrix)
     end
 
+    private def q5_weight?(weight, rows, cols)
+      weight.is_a?(GGUFMatrix) && weight.ggml_type.q5_k? && weight.rows == rows && weight.cols == cols && !weight.dev_ptr.null?
+    end
+
+    private def q5_inputs?
+      q5_weight?(@w_q, 2048, 2048) && q5_weight?(@w_k, 2048, 2048) &&
+        q5_weight?(@w_v, 2048, 4096) && q5_weight?(@w_gate, 2048, 4096)
+    end
+
+    private def project_q5(x, q, k, v, gate) : Bool
+      return false unless (x.rows == 1 || GGUFMatrix.decode_rows?) &&
+                          x.cols == 2048 && q.cols == 2048 && v.cols == 4096 && q5_inputs?
+      x.sync_to_device!("gdn_q5") unless x.device_dirty?
+      return false unless CUDA.qwen4_gdn_q5(x.device_ptr.not_nil!, @w_q.as(GGUFMatrix).dev_ptr,
+                            @w_k.as(GGUFMatrix).dev_ptr, @w_v.as(GGUFMatrix).dev_ptr, @w_gate.as(GGUFMatrix).dev_ptr,
+                            q.device_ptr.not_nil!, k.device_ptr.not_nil!, v.device_ptr.not_nil!, gate.device_ptr.not_nil!, x.rows)
+      {q, k, v, gate}.each(&.mark_device_dirty!)
+      true
+    end
+
+    private def verify_graph(x : CudaMatrix, wa : CudaMatrix, wb : CudaMatrix) : CudaMatrix?
+      rows = x.rows
+      return unless (rows == 2 || rows == 4 || rows == 8) && @sigmoid_out_gate && @k_head_tiled && @conv_kernel == 4 &&
+                    x.cols == 2048 && @d_model == 2048 && @num_k_heads == 16 && @num_v_heads == 32 &&
+                    @head_k == 128 && @head_v == 128 && wa.rows == 2048 && wb.rows == 2048 && wa.cols == 32 && wb.cols == 32
+      return unless q5_inputs? && q5_weight?(@w_o, 4096, 2048)
+
+      x.sync_to_device!("gdn_graph") unless x.device_dirty?
+      result = resident_buf(:rd, rows, 2048)
+      # Matches the slot order in qwen4_gdn_capture. Only verify buffers are
+      # needed by commit_verify!; gate and result can use the shared scratch.
+      pointers = StaticArray[
+        x.device_ptr.not_nil!.address,
+        @w_q.as(GGUFMatrix).dev_ptr.address, @w_k.as(GGUFMatrix).dev_ptr.address,
+        @w_v.as(GGUFMatrix).dev_ptr.address, @w_gate.as(GGUFMatrix).dev_ptr.address, @w_o.as(GGUFMatrix).dev_ptr.address,
+        wa.device_ptr.not_nil!.address, wb.device_ptr.not_nil!.address,
+        conv_state_dev(:q, 2048).address, conv_state_dev(:k, 2048).address, conv_state_dev(:v, 4096).address,
+        conv_weight_dev(:q, @conv_q).address, conv_weight_dev(:k, @conv_k).address, conv_weight_dev(:v, @conv_v).address,
+        gate_param_dev(:a_log, @a_log).address, gate_param_dev(:dt_bias, @dt_bias).address,
+        ssm_gamma_dev.address, device_state.device_ptr.not_nil!.address,
+        verify_buf(:qd, rows, 2048).device_ptr.not_nil!.address, verify_buf(:kd, rows, 2048).device_ptr.not_nil!.address,
+        verify_buf(:vd, rows, 4096).device_ptr.not_nil!.address, resident_buf(:gd, rows, 4096).device_ptr.not_nil!.address,
+        verify_buf(:qc, rows, 2048).device_ptr.not_nil!.address, verify_buf(:kc, rows, 2048).device_ptr.not_nil!.address,
+        verify_buf(:vc, rows, 4096).device_ptr.not_nil!.address, verify_buf(:ad, rows, 32).device_ptr.not_nil!.address,
+        verify_buf(:bd, rows, 32).device_ptr.not_nil!.address, verify_buf(:od, rows, 4096).device_ptr.not_nil!.address,
+        result.device_ptr.not_nil!.address,
+      ]
+      graph = if rows == 2
+                @verify_pair_graph ||= CUDA::GDNGraph.new
+              else
+                @verify_graph ||= CUDA::GDNGraph.new
+              end
+      return unless graph.run(pointers, rows, @eps.to_f32)
+      @verify_rows = rows
+      result.mark_device_dirty!
+      result
+    end
+
     # The mixer with a device input and a device output, so a caller already on the device does not
     # round-trip through the host to reach it.
     private def mix_resident_device(xd : CudaMatrix) : CudaMatrix?
@@ -463,6 +527,11 @@ module SHAInet
       v_dim = @num_v_heads * @head_v
       verify = @@verify
       raise "a verify pass needs the fused conv kernels" if verify && !CUDA.gdn_verify_kernels_available?
+      if verify && GGUFMatrix.decode_rows? && CUDA.qwen4_graphs?
+        if output = verify_graph(xd, wa, wb)
+          return output
+        end
+      end
       buf = ->(role : Symbol, rows : Int32, cols : Int32) { verify ? verify_buf(role, rows, cols) : resident_buf(role, rows, cols) }
 
       qd = buf.call(:qd, seq, k_dim)
@@ -472,11 +541,13 @@ module SHAInet
       # All four projections read xd, so they share one int8 quantization of it. The output gate
       # (gd) is only consumed at the end of the mixer, but computing it here is the same product
       # into its own buffer, and it lets the share cover four GEMMs instead of three.
-      GGUFMatrix.with_shared_input(xd) do
-        wq.gemv_into(xd, qd)
-        wk.gemv_into(xd, kd)
-        wv.gemv_into(xd, vd)
-        wg.gemv_into(xd, gd)
+      unless project_q5(xd, qd, kd, vd, gd)
+        GGUFMatrix.with_shared_input(xd) do
+          wq.gemv_into(xd, qd)
+          wk.gemv_into(xd, kd)
+          wv.gemv_into(xd, vd)
+          wg.gemv_into(xd, gd)
+        end
       end
 
       qc = buf.call(:qc, seq, k_dim)
@@ -525,8 +596,14 @@ module SHAInet
       bp = resident_buf(:bp, seq, @num_v_heads)
       # One token: a dedicated kernel computes both projections in one pass. cuBLAS takes ~31 us
       # per call at this shape, 96 calls a token across the stack.
-      ab_done = seq == 1 && CUDA.gdn_ab_proj(xd.device_ptr.not_nil!, wa.device_ptr.not_nil!,
-        wb.device_ptr.not_nil!, ap.device_ptr.not_nil!, bp.device_ptr.not_nil!, @d_model, @num_v_heads)
+      ab_done = if verify && GGUFMatrix.decode_rows?
+                  # Match the scalar reduction even for a full DFlash window.
+                  CUDA.dflash2_gates(xd.device_ptr.not_nil!, wa.device_ptr.not_nil!, wb.device_ptr.not_nil!,
+                    ap.device_ptr.not_nil!, bp.device_ptr.not_nil!, @d_model, @num_v_heads, seq)
+                else
+                  seq == 1 && CUDA.gdn_ab_proj(xd.device_ptr.not_nil!, wa.device_ptr.not_nil!,
+                    wb.device_ptr.not_nil!, ap.device_ptr.not_nil!, bp.device_ptr.not_nil!, @d_model, @num_v_heads)
+                end
       unless ab_done
         h = GatedDeltaNetBlock.shared_cublas
         # ap is row-major [seq, heads], i.e. column-major [heads, seq]; w_alpha is row-major
@@ -592,24 +669,24 @@ module SHAInet
     # blocks wanted 1.6 GB on a card with ~1.5 GB spare. The blocks run strictly one at a time, so
     # one set serves all of them, exactly like the GEMM dequant scratch.
     #
-    # Keyed by ROLE ONLY, and reallocated when the shape changes. Keying by {role, rows, cols}
+    # One general slot per role plus a two-row verify slot. Keying by {role, rows, cols}
     # instead kept a full set per distinct sequence length, which is unbounded for a caller whose
     # prompts vary: after one 301-token prefill and one 1400-token prefill a 1400-token run OOM'd
     # even with a 2048 MB reserve. A generation does one prefill shape then a steady rows=1 shape,
     # so eviction costs two reallocations and then nothing.
     @@res_bufs = {} of Symbol => CudaMatrix
+    @@res_pair = {} of Symbol => CudaMatrix
 
     private def resident_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
-      if existing = @@res_bufs[role]?
-        return existing if existing.rows == rows && existing.cols == cols
-        existing.free!
-      end
-      @@res_bufs[role] = CudaMatrix.new(rows, cols)
+      store = rows == 2 && GGUFMatrix.decode_rows? ? @@res_pair : @@res_bufs
+      CudaMatrix.scratch(store, role, rows, cols)
     end
 
     def self.release_resident_buffers!
-      @@res_bufs.each_value(&.free!)
-      @@res_bufs.clear
+      {@@res_bufs, @@res_pair}.each do |store|
+        store.each_value(&.free!)
+        store.clear
+      end
     end
 
     @conv_state_devs = {} of Symbol => CudaMatrix

@@ -501,7 +501,7 @@ module OpenAIServer
         # The limit counts reasoning, as OpenAI's max_completion_tokens and max_output_tokens do. A
         # reply whose reasoning used the whole limit ends with finish_reason "length" (Responses:
         # status "incomplete"), which is what OpenAI returns and what clients already handle.
-        if @net.mtp && @spec_k > 0
+        if (@net.mtp || @net.dflash?) && @spec_k > 0
           spec = speculate(logits, sampler, sampling, counts, limit, accept)
           Log.info do
             "spec: #{spec[0]} steps, #{(spec[1].to_f / Math.max(spec[0], 1)).round(2)} drafts kept " \
@@ -612,7 +612,7 @@ module OpenAIServer
     # Draft tokens per speculative step when the network has an MTP head; 0 decodes one at a time.
     property spec_k : Int32 = 0
 
-    # MTP speculative decoding, the agent's loop (Agent#generate_from_spec): per step the head drafts
+    # Speculative decoding, the agent's loop (Agent#generate_from_spec): per step the head drafts
     # spec_k tokens after the one just sampled, the trunk runs them all in one verify pass, and drafts
     # are kept while the trunk's own sample at each row equals them. A draft is therefore kept with
     # exactly the trunk's probability for it, so the output follows the client's sampling settings.
@@ -625,6 +625,7 @@ module OpenAIServer
                           counts : Hash(Int32, Int32), limit : Int32,
                           accept : Proc(Int32, Bool)) : {Int32, Int32, Int32}
       steps = kept = proposed = 0
+      adaptive = SHAInet::DFlash2.adaptive?(@spec_k)
       last = logits.rows - 1
       sampler.apply_presence_frequency!(logits, counts, sampling.presence, sampling.frequency, row: last)
       x = sampler.sample(logits, last)
@@ -646,13 +647,13 @@ module OpenAIServer
         end
 
         base = @net.cached_positions
-        drafts = @net.mtp_draft(x, kk)
+        drafts = @net.draft_tokens(x, kk, adaptive: adaptive)
         toks = [x] + drafts
-        rows = @net.verify(toks)
+        limit_k = sampling.presence.zero? && sampling.frequency.zero? ? sampler.top_k : 0
+        scores = @net.verify_for_sampling(toks, limit_k)
         sample_row = ->(r : Int32) : Int32 do
-          sampler.apply_presence_frequency!(rows, counts, sampling.presence, sampling.frequency, row: r)
-          s = sampler.sample(rows, r)
-          s >= 0 && !rows[r, s].finite? ? OpenAIServer::NONFINITE : s
+          sampler.apply_presence_frequency!(scores.logits, counts, sampling.presence, sampling.frequency, row: r)
+          scores.sample(sampler, r) || OpenAIServer::NONFINITE
         end
         a, y, outcome = OpenAIServer.accept_drafts(drafts, sample_row, accept)
         produced += a
@@ -661,7 +662,7 @@ module OpenAIServer
         # cache holding exactly the tokens fed (the next request rewinds to its saved prompt anyway).
         @net.commit_verify!(base, toks, a + 1)
         steps += 1
-        proposed += kk
+        proposed += drafts.size
         kept += a
         break if stopped
         x = y
@@ -1219,7 +1220,7 @@ end
     # VRAM for it (it drops the head rather than push trunk layers to the CPU). SHAINET_SPEC_K sets the
     # draft tokens per step (default 3); 0 turns speculation off.
     spec_k = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 3).clamp(0, 7)
-    if gguf_mode && spec_k > 0 && !ENV["SHAINET_MTP"]?
+    if gguf_mode && spec_k > 0 && !ENV["SHAINET_MTP"]? && !ENV["SHAINET_DFLASH2"]?
       if sidecar = SHAInet::HFLoader.find_mtp_sidecar(model_dir)
         ENV["SHAINET_MTP"] = sidecar
       end
@@ -1229,8 +1230,15 @@ end
     # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
     QwenThinking.qwen4 = !net.qwen4.nil?
     # Qwen4's head keeps one draft well and later ones poorly; see AgentDemo::QWEN4_SPEC_K.
-    spec_k = 1 if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
-    if gguf_mode && spec_k > 0
+    if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
+      spec_k = net.dflash? ? SHAInet::DFlash2::DEFAULT_K : 1
+    end
+    if net.dflash?
+      width = SHAInet::DFlash2.adaptive?(spec_k) ? "1 or 3" : spec_k.to_s
+      STDERR.puts "  DFlash2: #{width} draft tokens per block"
+    elsif ENV["SHAINET_DFLASH2"]? && spec_k > 0
+      raise ArgumentError.new("SHAINET_DFLASH2 requires a Qwen4-35B-A3B GGUF")
+    elsif gguf_mode && spec_k > 0
       mtp_src = ENV["SHAINET_MTP"]? || model_dir
       if File.file?(mtp_src) && (head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, server_context))
         net.mtp = head

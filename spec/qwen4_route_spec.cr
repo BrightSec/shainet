@@ -1,10 +1,10 @@
 require "./spec_helper"
 
-private def routed_layer(parts, experts, slots, pinned, router)
+private def routed_layer(parts, experts, slots, pinned, router, reuse = false)
   d = 256
   moe = SHAInet::MoEFF.new(d, d, experts, 8, true)
   moe.router = router.to_cuda
-  cache = SHAInet::GGUFExpertCache.new(parts, experts, slots, pinned)
+  cache = SHAInet::GGUFExpertCache.new(parts, experts, slots, pinned, reuse: reuse)
   moe.experts.each_with_index do |ex, e|
     ex.gate_proj = SHAInet::GGUFCachedMatrix.new(cache, e, 0, d, d)
     ex.up_proj = SHAInet::GGUFCachedMatrix.new(cache, e, 1, d, d)
@@ -14,6 +14,144 @@ private def routed_layer(parts, experts, slots, pinned, router)
 end
 
 describe "Qwen4 device routing" do
+  it "lends cold slots without copying weights and keeps host and device routes coherent" do
+    pending! "no slot routing kernel" unless SHAInet::CUDA.qwen4_route_slots_available?
+    d, ne, slots = 256, 128, 80
+    rng = Random.new(351)
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    ne.times { |e| router[e // 8, e] = (e % 8 + 1).to_f32 }
+    input = ->(rows : Int32, start : Int32) do
+      x = SHAInet::SimpleMatrix.new(rows, d)
+      rows.times { |r| x[r, start + r] = 1_f32 }
+      x.to_cuda
+    end
+    layers = Array.new(2) do
+      parts = Array.new(3) do
+        w = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+        (ne * d).times { |i| w[i * 144, 4].fill(0x10_u8) }
+        SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, (d * 144).to_u64)
+      end
+      ref, _ = routed_layer(parts, ne, ne, 0, router)
+      gpu, cache = routed_layer(parts, ne, slots, ne, router, reuse: true)
+      gpu.enable_device_routing(cache).should be_true
+      cache.seed_prefill(Array.new(ne) { |e| ne - e })
+      {ref, gpu, cache}
+    end
+    check = ->(layer : Int32, rows : Int32, start : Int32) do
+      ref, gpu, _ = layers[layer]
+      x = input.call(rows, start)
+      gpu.forward_device_pairs(x).not_nil!.to_flat_array.should eq(ref.forward_device_pairs(x).not_nil!.to_flat_array)
+    end
+    check.call(0, 8, 0)
+    check.call(1, 1, 0)
+    caches = layers.map(&.[2])
+    total = caches.sum(&.device_bytes)
+    SHAInet::GGUFExpertCache.balance!(caches).should eq(16)
+    caches.map(&.n_slots).should eq([96, 64])
+    caches.sum(&.device_bytes).should eq(total)
+    caches.sum(&.misses).should eq(0)
+
+    # Fill some borrowed slots, read back with other slots still empty, then
+    # make a host admission. A full swap in the donor must not alias them.
+    check.call(0, 1, 10)
+    caches[0].misses.should eq(8)
+    caches[0].batch_ptr(80, 0).null?.should be_false
+    caches[0].view(88, 0)
+    check.call(0, 2, 10)
+    caches[0].misses.should eq(16)
+    check.call(1, 8, 8)
+    check.call(0, 2, 10)
+    caches[0].misses.should eq(16)
+    check.call(1, 8, 0)
+  end
+
+  it "matches host prefill with tied routes, pinned misses and a partial final warp group" do
+    pending! "no GPU route kernel" unless SHAInet::CUDA.qwen4_route_available?
+    d, ne, rows = 256, 37, 19
+    rng = Random.new(267)
+    parts = Array.new(3) do
+      w = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+      (ne * d).times { |i| w[i * 144, 4].fill(0x10_u8) }
+      SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, (d * 144).to_u64)
+    end
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    router.data.map! { rng.rand(4).to_f32 }
+    x = SHAInet::SimpleMatrix.new(rows, d)
+    rows.times { |r| x[r, r] = 1_f32 }
+    host, _ = routed_layer(parts, ne, ne, 0, router)
+    gpu, cache = routed_layer(parts, ne, 8, ne, router)
+    gpu.enable_device_routing(cache).should be_true
+    input = x.to_cuda
+    expected = host.forward_device_batch(input).not_nil!.to_flat_array
+    gpu.forward_device_batch(input).not_nil!.to_flat_array.should eq(expected)
+    cache.streamed.should be > 0
+  end
+
+  it "seeds the first prefill by demand, preserving the chosen projections across later prefills" do
+    pending! "no reuse kernel" unless SHAInet::CUDA.qwen4_route_reuse_available?
+    d, ne, slots = 256, 16, 8
+    bytes = d * 144
+    parts = Array.new(3) do |p|
+      w = Bytes.new(ne * bytes) { |i| (p * ne + i // bytes).to_u8 }
+      SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, bytes.to_u64)
+    end
+    cache = SHAInet::GGUFExpertCache.new(parts, ne, slots, ne, reuse: true)
+    cache.seed_pending?.should be_true
+    counts = Array.new(ne) { |i| i >= 9 ? i : 1 }
+    cache.seed_prefill(counts)
+    cache.seed_prefill(counts.reverse)
+    cache.seed_pending?.should be_false
+    ne.times do |e|
+      3.times do |p|
+        ptr = cache.batch_ptr(e, p)
+        if e == 0 || e >= 9
+          got = Bytes.new(bytes)
+          SHAInet::CUDA.memcpy(got.to_unsafe.as(Pointer(Void)), ptr.as(Pointer(Void)), bytes.to_u64,
+            SHAInet::CUDA::MemcpyKind::DeviceToHost).should eq(0)
+          got.should eq(Bytes.new(bytes, (p * ne + e).to_u8))
+        else
+          ptr.null?.should be_true
+        end
+      end
+    end
+    partial = SHAInet::GGUFExpertCache.new(parts, ne, slots, slots, reuse: true)
+    partial.reuse?.should be_false
+    partial.batch_ptr(0, 0).null?.should be_false
+  end
+
+  it "protects late hits, promotes reused experts and keeps host fallback coherent" do
+    pending! "no reuse kernel" unless SHAInet::CUDA.qwen4_route_reuse_available?
+    d, ne, slots = 256, 16, 10
+    rng = Random.new(40)
+    parts = Array.new(3) do
+      w = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+      (ne * d).times { |i| w[i * 144, 4].fill(0x10_u8) }
+      SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, (d * 144).to_u64)
+    end
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    # 0 is initially the oldest slot and the last selection. The first
+    # miss must not evict it. Then cycle through one-off experts.
+    choices = [[10, 1, 2, 3, 4, 5, 6, 0], [11, 1, 2, 3, 4, 5, 6, 7],
+               [12, 1, 2, 3, 4, 5, 6, 7], [13, 1, 2, 3, 4, 5, 6, 7]]
+    choices.each_with_index do |ids, r|
+      ids.each_with_index { |e, rank| router[r, e] = (8 - rank).to_f32 }
+    end
+    host, _ = routed_layer(parts, ne, ne, 0, router)
+    gpu, cache = routed_layer(parts, ne, slots, ne, router, reuse: true)
+    gpu.enable_device_routing(cache).should be_true
+    choices.size.times do |i|
+      x = SHAInet::SimpleMatrix.new(1, d)
+      x[0, i] = 1_f32
+      input = x.to_cuda
+      gpu.forward_device_pairs(input).not_nil!.to_flat_array.should eq(host.forward_device_pairs(input).not_nil!.to_flat_array)
+      cache.misses.should eq(1) if i.zero?
+    end
+    cache.batch_ptr(0, 0).null?.should be_false
+    cache.batch_ptr(10, 0).null?.should be_true
+    cache.view(14, 0)
+    cache.view_resident(14, 2).dev_ptr.should eq(cache.batch_ptr(14, 2))
+  end
+
   it "matches host top-8, expert order, eviction and counters across decode, verify and host transitions" do
     pending! "no GPU route kernel" unless SHAInet::CUDA.qwen4_route_available?
     d, ne = 256, 256
@@ -53,6 +191,33 @@ describe "Qwen4 device routing" do
     end
     partial, cache = routed_layer(parts, ne, 16, 16, router)
     partial.enable_device_routing(cache).should be_false
+  end
+
+  it "keeps all 64 pending experts valid across a full swap and a shared-expert exception" do
+    pending! "no reuse kernel" unless SHAInet::CUDA.qwen4_route_reuse_available?
+    d, ne, slots = 256, 256, 64
+    rng = Random.new(512)
+    parts = Array.new(3) do
+      w = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+      (ne * d).times { |i| w[i * 144, 4].fill(0x10_u8) }
+      SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, (d * 144).to_u64)
+    end
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    x = SHAInet::SimpleMatrix.new(8, d)
+    8.times do |r|
+      x[r, r] = 1_f32
+      8.times { |j| router[r, 192 + 8 * r + j] = (j + 1).to_f32 }
+    end
+    input = x.to_cuda
+    host, _ = routed_layer(parts, ne, ne, 0, router)
+    gpu, cache = routed_layer(parts, ne, slots, ne, router, reuse: true)
+    gpu.enable_device_routing(cache).should be_true
+    expect_raises(Exception, "interrupted shared expert") do
+      gpu.forward_device_pairs(input) { raise "interrupted shared expert" }
+    end
+    cache.misses.should eq(64)
+    gpu.forward_device_pairs(input).not_nil!.to_flat_array.should eq(host.forward_device_pairs(input).not_nil!.to_flat_array)
+    cache.hits.should eq(64)
   end
 end
 

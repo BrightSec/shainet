@@ -45,8 +45,7 @@ module SHAInet
     # reports device_bytes 0; a Q4CudaMatrix reports its real VRAM footprint).
     property lm_head_q : QuantizedWeight?
     # Persistent decode buffers for the quantized lm_head GEMV (reused per token).
-    @lm_head_x : CudaMatrix?
-    @lm_head_r : CudaMatrix?
+    @lm_head_bufs = {} of Symbol => CudaMatrix
 
     # ── Speculative decoding (MTP) ──
 
@@ -83,11 +82,48 @@ module SHAInet
       @mtp_auto = false
       GatedDeltaNetBlock.verify = true
       begin
-        run(tokens, stealth: true, return_matrix: true).as(SimpleMatrix)
+        if dflash?
+          GGUFMatrix.with_decode_rows { run(tokens, stealth: true, return_matrix: true).as(SimpleMatrix) }
+        else
+          run(tokens, stealth: true, return_matrix: true).as(SimpleMatrix)
+        end
       ensure
         GatedDeltaNetBlock.verify = false
         @all_logits = prev_all
         @mtp_auto = prev_auto
+      end
+    end
+
+    # Keep sampling on the host so top-p, temperature and the RNG advance
+    # exactly as before, and only for rows that are actually consumed.
+    record VerifyScores, logits : SimpleMatrix, ids : Array(Int32)? = nil do
+      def sample(sampler : Sampler, row : Int32) : Int32?
+        index = sampler.sample(logits, row)
+        return unless logits[row, index].finite?
+        (map = ids) ? map[row * logits.cols + index] : index
+      end
+    end
+
+    # A zero limit requests full scores, e.g. for server-side logit penalties
+    # which can promote a token that was outside the original top-k.
+    def verify_for_sampling(tokens : Array(Int32), top_k : Int32) : VerifyScores
+      flash = @qwen4.try(&.dflash)
+      weights = @lm_head_q
+      unless flash && weights && top_k.in?(1..20) && !@hidden_only &&
+             @output_layers.last.activation_function == SHAInet.identity && CUDA.dflash2_shortlist_available?
+        return VerifyScores.new(verify(tokens))
+      end
+      @hidden_only = true
+      begin
+        hidden = verify(tokens)
+      ensure
+        @hidden_only = false
+      end
+      Profile.measure("net.lm_head") do
+        bias = @output_layers.last.biases.as(SimpleMatrix)
+        logits = GGUFMatrix.with_decode_rows { gpu_lm_head_q_device(hidden, weights, bias, true) }
+        scores, ids = flash.shortlist(logits, top_k)
+        VerifyScores.new(scores, ids)
       end
     end
 
@@ -109,6 +145,20 @@ module SHAInet
     # Positions the attention caches hold (0 for a network without one).
     def cached_positions : Int32
       llama_cache_blocks.first?.try(&.cached_length) || 0
+    end
+
+    def dflash? : Bool
+      !!@qwen4.try(&.dflash)
+    end
+
+    # With adaptive DFlash, k=3 may return just the first proposal. Verify
+    # the returned prefix, not the requested maximum.
+    def draft_tokens(token : Int32, k : Int32, *, adaptive : Bool = false) : Array(Int32)
+      if flash = @qwen4.try(&.dflash)
+        raise "DFlash2 context out of step" unless flash.length == cached_positions
+        return Profile.measure("dflash2.draft") { flash.draft(token, k, embedding_layer.not_nil!, @lm_head_q.not_nil!, adaptive: adaptive) }
+      end
+      mtp_draft(token, k)
     end
 
     # Draft up to `k` tokens after `token` (sampled, not yet run by the trunk) with the MTP head,
@@ -394,6 +444,10 @@ module SHAInet
       hs = snap.mtp
       return false unless head.nil? == hs.nil?
       return false unless @qwen4.nil? == snap.qwen4.nil?
+      if qs = snap.qwen4
+        return false unless dflash? == !qs.dflash.nil?
+        return false if (flash = qs.dflash) && !flash.valid?(qs.history.size)
+      end
       return false if head && hs && !mtp_can_restore?(head, hs)
       blocks.each_with_index { |b, i| b.restore_kv!(snap.kv[i]) }
       gdns.each_with_index { |g, i| g.restore_state!(snap.gdn[i]) }

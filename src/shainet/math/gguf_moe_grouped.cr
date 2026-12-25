@@ -19,6 +19,7 @@ module SHAInet
 
     # SHAINET_MOE_GROUPED=0 keeps prefill on one GEMM chain per expert, for A/B runs.
     @@enabled : Bool = ENV.fetch("SHAINET_MOE_GROUPED", "1") != "0"
+    @@direct : Bool = ENV.fetch("SHAINET_MOE_DIRECT_PREFILL", "1") != "0"
 
     def enabled? : Bool
       @@enabled
@@ -135,8 +136,8 @@ module SHAInet
       ptrs.clear
       types.clear
       off = 0_u64
+      tail = @@stage_bytes
       Profile.measure("ffn.expert_stage") do
-        CUDA.event_synchronize(@@copied[b]) # the previous copy out of hbuf[b] is done
         group.each do |(e, _, _)|
           ex = experts[e]
           3.times do |part|
@@ -145,20 +146,38 @@ module SHAInet
             if ptr.null?
               cw = w.as(GGUFCachedMatrix)
               bytes = cw.cache.part_bytes(part)
-              (@@hbuf[b] + off).copy_from(cw.cache.host_part(cw.expert, part), bytes)
-              ptr = @@dbuf[b] + off
-              off += bytes
+              raise "grouped MoE: expert staging overflow" if bytes > tail - off
+              src = cw.cache.host_part(cw.expert, part)
+              if off.zero? && tail == @@stage_bytes
+                CUDA.stream_wait_event(@@copy_stream, @@consumed[b]) || raise "grouped MoE: staging wait failed"
+              end
+              if @@direct && cw.cache.pinned?(cw.expert)
+                # Immutable pinned weights need no CPU copy or host wait. Fill
+                # from the end so mmap misses can still share one packed upload.
+                tail -= bytes
+                ptr = @@dbuf[b] + tail
+                CUDA.memcpy_async(ptr.as(Pointer(Void)), src.as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice,
+                  @@copy_stream) || raise "grouped MoE: pinned expert copy failed"
+              else
+                if off.zero?
+                  CUDA.event_synchronize(@@copied[b]) || raise "grouped MoE: host staging wait failed"
+                end
+                (@@hbuf[b] + off).copy_from(src, bytes)
+                ptr = @@dbuf[b] + off
+                off += bytes
+              end
             end
             ptrs << ptr
             types << type
           end
         end
       end
-      return false if off == 0
-      CUDA.stream_wait_event(@@copy_stream, @@consumed[b])
-      CUDA.memcpy_async(@@dbuf[b].as(Pointer(Void)), @@hbuf[b].as(Pointer(Void)), off, CUDA::MemcpyKind::HostToDevice,
-        @@copy_stream) || raise "grouped MoE: expert copy failed"
-      CUDA.event_record(@@copied[b], @@copy_stream)
+      return false if off.zero? && tail == @@stage_bytes
+      unless off.zero?
+        CUDA.memcpy_async(@@dbuf[b].as(Pointer(Void)), @@hbuf[b].as(Pointer(Void)), off, CUDA::MemcpyKind::HostToDevice,
+          @@copy_stream) || raise "grouped MoE: expert copy failed"
+      end
+      CUDA.event_record(@@copied[b], @@copy_stream) || raise "grouped MoE: copy event failed"
       true
     end
 
@@ -225,7 +244,9 @@ module SHAInet
         if k + 1 < groups.size
           copied[b ^ 1] = stage(experts, plan[groups[k + 1]], b ^ 1, ptrs[b ^ 1], types[b ^ 1])
         end
-        CUDA.stream_wait_event(Pointer(Void).null, @@copied[b]) if copied[b]
+        if copied[b]
+          CUDA.stream_wait_event(Pointer(Void).null, @@copied[b]) || raise "grouped MoE: copy wait failed"
+        end
         group = plan[range]
         off0 = group[0][1]
         g_rows = group.sum { |(_, _, n)| n }
@@ -252,7 +273,7 @@ module SHAInet
       end
       project(group.size, 2, ff, d, @@hq, @@hs, @@hsum, Pointer(Int32).null, @@down, tiles, n_tiles, ptrs, types)
       # Every decode of this group has read staging buffer b.
-      CUDA.event_record(@@consumed[b], Pointer(Void).null)
+      CUDA.event_record(@@consumed[b], Pointer(Void).null) || raise "grouped MoE: consumption event failed"
       # One scatter per expert, in expert order: two experts of a group can share a token, and the
       # scatter kernel is a plain add.
       Profile.measure("ffn.scatter") do

@@ -49,7 +49,7 @@ echo "Using CUDA toolkit at ${CUDA_PATH}, target architecture ${CUDA_ARCH}"
 # Compilation flags
 NVCC_FLAGS="-shared --compiler-options=-fPIC -O3 -arch=${CUDA_ARCH}"
 INCLUDE_FLAGS="-I${CUDA_PATH}/include"
-LIBRARY_FLAGS="-L${CUDA_PATH}/lib64 -lcurand"
+LIBRARY_FLAGS="-L${CUDA_PATH}/lib64 -lcurand -lcublas"
 
 # Check if source file exists
 if [ ! -f "${SRC_DIR}/cuda_kernels.cu" ]; then

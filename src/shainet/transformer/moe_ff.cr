@@ -276,12 +276,13 @@ module SHAInet
     @pair_meta = Pointer(UInt8).null
     @pair_meta_bytes = 0_u64
     @pair_bufs = {} of Symbol => CudaMatrix
+    @short_pair_bufs = {} of Symbol => CudaMatrix
     @pair_host = Bytes.empty
     @pair_gating = [] of Tuple(Int32, Float64)
     @pair_seen = Set(Int32).new
     private alias PairWeight = GGUFMatrix | GGUFCachedMatrix
     @pair_weights = [] of Tuple(PairWeight, PairWeight, PairWeight)
-    @route_cache : GGUFExpertCache?
+    getter route_cache : GGUFExpertCache?
 
     # Called once by the Qwen4 loader after binding all three projections of
     # every expert to the same immutable part-major pools.
@@ -305,12 +306,8 @@ module SHAInet
       true
     end
 
-    private def pair_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
-      if m = @pair_bufs[role]?
-        return m if m.rows == rows && m.cols == cols
-        m.free!
-      end
-      @pair_bufs[role] = CudaMatrix.new(rows, cols)
+    private def pair_buffers(tokens : Int32)
+      tokens == 2 && GGUFMatrix.decode_rows? ? @short_pair_bufs : @pair_bufs
     end
 
     private def pair_weight(w : SimpleMatrix | CudaMatrix | QuantizedWeight) : PairWeight?
@@ -369,6 +366,12 @@ module SHAInet
     # the launches, not the weight reads, set the time. Nil when it does not apply (types without a
     # pair kernel, a cache too small to hold the whole routing at once); the caller falls back.
     def forward_device_pairs(x : CudaMatrix) : CudaMatrix?
+      forward_device_pairs(x) { }
+    end
+
+    # The block runs only when routing uses a separate stream. It must not
+    # depend on the selected experts or modify the input.
+    def forward_device_pairs(x : CudaMatrix, &) : CudaMatrix?
       t = x.rows
       return unless @@pairs && 1 <= t <= GGUFMatrix::MULTIROW_MAX_ROWS
       return unless CUDA.moe_pairs_available? && @router.is_a?(CudaMatrix)
@@ -391,7 +394,7 @@ module SHAInet
       xmap = @pair_meta.as(Pointer(Int32))
       if cache
         Profile.measure("ffn.device_route") do
-          cache.route_pairs(device_router_logits(x, readback: false), xmap)
+          cache.route_pairs(device_router_logits(x, readback: false), xmap) { yield }
         end
         types = {cache.part_type(0), cache.part_type(1), cache.part_type(2)}
         ff = @experts.first.gate_proj.cols
@@ -403,11 +406,12 @@ module SHAInet
       wts = (@pair_meta + 2 * np * 4).as(Pointer(Float32))
       wmap = (@pair_meta + ptr_off).as(Pointer(Pointer(UInt8)))
 
-      g = pair_buf(:g, np, ff)
-      u = pair_buf(:u, np, ff)
-      h = pair_buf(:h, np, ff)
-      dn = pair_buf(:d, np, @d_model)
-      res = pair_buf(:out, t, @d_model)
+      store = pair_buffers(t)
+      g = CudaMatrix.scratch(store, :g, np, ff)
+      u = CudaMatrix.scratch(store, :u, np, ff)
+      h = CudaMatrix.scratch(store, :h, np, ff)
+      dn = CudaMatrix.scratch(store, :d, np, @d_model)
+      res = CudaMatrix.scratch(store, :out, t, @d_model)
       ok = Profile.measure("ffn.pair_gemv") do
         CUDA.moe_gemv_pairs(types[0].value.to_i32, x.device_ptr.not_nil!, xmap, wmap, g.device_ptr.not_nil!, np, ff, @d_model) &&
           CUDA.moe_gemv_pairs(types[1].value.to_i32, x.device_ptr.not_nil!, xmap, wmap + np, u.device_ptr.not_nil!, np, ff, @d_model) &&
@@ -623,9 +627,31 @@ module SHAInet
       forward_device_prefill(x)
     end
 
+    # Borrow the output workspace before zeroing it. Device routing requires
+    # normalized top-8, so scores outside the shortlist do not affect the weights.
+    private def prefill_top8(logits : CudaMatrix, dst : CudaMatrix, buckets) : Bool
+      return false unless @route_cache && dst.cols >= 16 &&
+                          CUDA.qwen4_prefill_top8(logits.device_ptr.not_nil!, dst.device_ptr.not_nil!, logits.rows, @num_experts)
+      data = dst.raw_data.to_unsafe
+      CUDA.memcpy(data.as(Pointer(Void)), dst.device_ptr.not_nil!.as(Pointer(Void)), logits.rows.to_u64 * 16 * 4,
+        CUDA::MemcpyKind::DeviceToHost) == 0 || raise "Qwen4 prefill selection readback failed"
+      ids = data.as(Pointer(Int32))
+      return false if logits.rows.times.any? { |r| ids[r * 16] < 0 }
+      weights = uninitialized Float64[8]
+      logits.rows.times do |t|
+        row = t * 16
+        maxl = data[row + 8].to_f64
+        sum = 0.0
+        8.times do |j|
+          weights[j] = Math.exp(data[row + 8 + j].to_f64 - maxl)
+          sum += weights[j]
+        end
+        8.times { |j| buckets[ids[row + j]] << {t, weights[j] / sum} }
+      end
+      true
+    end
+
     # Device-resident PREFILL: activations stay on the device across every expert.
-    # The only transfer is the router logits, one [tokens, num_experts] readback per
-    # layer, because top-k is a host decision.
     private def forward_device_prefill(x : CudaMatrix) : CudaMatrix?
       return unless x.rows > 1 # decode has its own tuned path
       return unless self.class.device_decode_enabled?
@@ -638,21 +664,26 @@ module SHAInet
       rows = x.rows
       x.sync_to_device!("moe_prefill_in") unless x.device_dirty?
 
-      # One router GEMM for every token, and its logits are the ONLY thing read
-      # back: [tokens, num_experts], not per expert.
-      logits = Profile.measure("ffn.router") { device_router_logits(x) }
+      dst = row_workspace(@@prefill_dst, rows)
+      logits = Profile.measure("ffn.router") { device_router_logits(x, readback: false) }
 
       # Invert the routing: instead of "which experts does this token want", ask
       # "which tokens want this expert". A token's top-k choice is unchanged, so the
       # arithmetic is identical -- only the order the work is issued in differs.
       buckets = Array(Array(Tuple(Int32, Float64))).new(@num_experts) { [] of Tuple(Int32, Float64) }
       Profile.measure("ffn.topk") do
-        rows.times do |t|
-          top_k_gating(logits, t).each { |(e, w)| buckets[e] << {t, w} }
+        unless prefill_top8(logits, dst, buckets)
+          logits.sync_from_device!("moe_router")
+          rows.times do |t|
+            top_k_gating(logits, t).each { |(e, w)| buckets[e] << {t, w} }
+          end
         end
       end
 
-      dst = row_workspace(@@prefill_dst, rows)
+      if (cache = @route_cache) && cache.seed_pending?
+        cache.seed_prefill(buckets.map(&.size))
+      end
+
       dst.zero!
 
       if rows > GGUFMatrix::MULTIROW_MAX_ROWS && GGUFMoEGrouped.enabled? && grouped_capable?
@@ -743,19 +774,12 @@ module SHAInet
     # selection on the same stream, with no intermediate readback.
     private def device_router_logits(m : CudaMatrix, readback : Bool = true) : CudaMatrix
       r = @router.as(CudaMatrix)
-      # One product buffer per layer, reallocated only when the row count changes: decode reuses it
-      # every token instead of a cudaMalloc/cudaFree pair per layer per token.
-      prod = @router_out
-      unless prod && prod.rows == m.rows
-        prod.try(&.free!)
-        prod = @router_out = CudaMatrix.new(m.rows, r.cols)
-      end
+      prod = CudaMatrix.scratch(pair_buffers(m.rows), :router, m.rows, r.cols)
       prod.gemm!(m, r, synchronize: false)
       prod.sync_from_device!("moe_router") if readback
       prod
     end
 
-    @router_out : CudaMatrix? = nil
     @grouped : Bool? = nil
 
     # Whether prefill can run the experts as grouped int8 GEMMs (GGUFMoEGrouped). Decided once.

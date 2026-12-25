@@ -1627,7 +1627,8 @@ module AgentDemo
       # Qwen3.8's recommended thinking-mode sampling (model card): temperature 1.0, top_p 0.95,
       # top_k 20, no presence or repetition penalty. The previous 0.3 was close to greedy, which Qwen
       # warns degrades thinking-mode output and causes endless repetition -- the loops this agent hit.
-      @sampler = SHAInet::Sampler.new(temperature: QwenThinking::TEMPERATURE, top_k: QwenThinking::TOP_K,
+      top_k = ENV["SHAINET_AGENT_GREEDY"]? == "1" ? 1 : QwenThinking::TOP_K
+      @sampler = SHAInet::Sampler.new(temperature: QwenThinking::TEMPERATURE, top_k: top_k,
         top_p: QwenThinking::TOP_P)
       @messages = [] of Message
     end
@@ -2105,7 +2106,7 @@ module AgentDemo
     # Summaries pass a small `max_tokens` (SUMMARY_TOKENS) to stay bounded.
     private def generate_from(prompt : Array(Int32), max_tokens : Int32, echo : Bool = false,
                               images : SHAInet::Qwen4Images? = nil) : Tuple(String, Array(Int32))
-      return generate_from_spec(prompt, max_tokens, echo, images) if @net.mtp && AgentDemo.spec_k > 0
+      return generate_from_spec(prompt, max_tokens, echo, images) if (@net.mtp || @net.dflash?) && AgentDemo.spec_k > 0
       # Never generate past the KV budget: the cache is pinned at @max_context, and running into it
       # mid-reply raises out of the decode loop and loses the turn.
       max_tokens = Math.min(max_tokens, @max_context - prompt.size)
@@ -2183,7 +2184,9 @@ module AgentDemo
     end
 
     private def decode_expert_stats
-      SHAInet::HFLoader.qwen4_expert_cache_stats if @net.qwen4 && ENV["SHAINET_SPEC_STATS"]?
+      return unless @net.qwen4 && ENV["SHAINET_SPEC_STATS"]?
+      hits, misses, _ = SHAInet::HFLoader.qwen4_expert_cache_stats
+      {hits, misses, SHAInet::HFLoader.qwen4_expert_fill_bytes}
     end
 
     private def report_expert_stats(before)
@@ -2192,10 +2195,11 @@ module AgentDemo
       misses = after[1] - before[1]
       return if hits + misses == 0
       rate = (100.0 * hits / (hits + misses)).round(2)
-      STDERR.puts "  Qwen4 decode expert cache: #{rate}% hits, #{misses} misses".colorize(:dark_gray)
+      mib = ((after[2] - before[2]) / (1024 * 1024)).round(1)
+      STDERR.puts "  Qwen4 decode expert cache: #{rate}% hits, #{misses} misses, #{mib} MiB loaded".colorize(:dark_gray)
     end
 
-    # generate_from with MTP speculative decoding: per step the draft head proposes `k` tokens after
+    # generate_from with speculative decoding: per step the drafter proposes `k` tokens after
     # the one just sampled, the trunk runs all of them in one pass, and the drafts are kept while the
     # trunk's own sample at each row agrees with them. A draft is accepted with exactly the trunk's
     # probability for it, so the output follows the trunk's sampling distribution; the gain is that a
@@ -2212,6 +2216,7 @@ module AgentDemo
       expert_start = decode_expert_stats
       gen_started = Time.instant
       k = AgentDemo.spec_k
+      adaptive = SHAInet::DFlash2.adaptive?(k)
       steps = 0
       drafted = 0
       accepted = 0
@@ -2261,16 +2266,15 @@ module AgentDemo
         end
 
         base = @net.cached_positions
-        drafts = @net.mtp_draft(x, kk)
+        drafts = @net.draft_tokens(x, kk, adaptive: adaptive)
         toks = [x] + drafts
-        rows = @net.verify(toks)
+        rows = @net.verify_for_sampling(toks, @sampler.top_k)
         a = 0
         stop = false
         y = -1
         loop do
-          s = @sampler.sample(rows, a)
-          s = -1 unless rows[a, s].finite?
-          if a < kk && s == drafts[a]
+          s = rows.sample(@sampler, a) || -1
+          if a < drafts.size && s == drafts[a]
             # An accepted draft that is a stop token ends the turn: it is neither fed nor shown.
             if @stop_ids.includes?(s)
               stop = true
@@ -2286,7 +2290,7 @@ module AgentDemo
         @cache_ids.concat(toks[0, a + 1])
         drafts[0, a].each { |d| emit.call(d) }
         steps += 1
-        drafted += kk
+        drafted += drafts.size
         accepted += a
         break if stop
         x = y
@@ -2777,7 +2781,7 @@ end
   ENV["SHAINET_MAX_CONTEXT"] ||= agent_context.to_s
   ENV["SHAINET_KV_DTYPE"] ||= "q4"
   # Find the MTP draft head before loading, so the loader reserves VRAM for it.
-  if gguf_mode && AgentDemo.spec_k > 0 && !ENV["SHAINET_MTP"]?
+  if gguf_mode && AgentDemo.spec_k > 0 && !ENV["SHAINET_MTP"]? && !ENV["SHAINET_DFLASH2"]?
     if sidecar = AgentDemo.find_mtp_sidecar(model_dir)
       ENV["SHAINET_MTP"] = sidecar
     end
@@ -2803,7 +2807,9 @@ end
   net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
   # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
   QwenThinking.qwen4 = !net.qwen4.nil?
-  AgentDemo.spec_k = AgentDemo::QWEN4_SPEC_K if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
+  if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
+    AgentDemo.spec_k = net.dflash? ? SHAInet::DFlash2::DEFAULT_K : AgentDemo::QWEN4_SPEC_K
+  end
   net.use_kv_cache = true
   if gguf_mode
     STDERR.print "Extracting tokenizer from GGUF... ".colorize(:dark_gray)
@@ -2825,7 +2831,12 @@ end
 
   # MTP speculative decoding. The draft head comes from SHAINET_MTP, a matching mtp-*.gguf under
   # ~/models (found above), or the model file itself.
-  if gguf_mode && AgentDemo.spec_k > 0
+  if net.dflash?
+    width = SHAInet::DFlash2.adaptive?(AgentDemo.spec_k) ? "1 or 3" : AgentDemo.spec_k.to_s
+    STDERR.puts "DFlash2: #{width} draft tokens per block".colorize(:dark_gray)
+  elsif ENV["SHAINET_DFLASH2"]? && AgentDemo.spec_k > 0
+    raise ArgumentError.new("SHAINET_DFLASH2 requires a Qwen4-35B-A3B GGUF")
+  elsif gguf_mode && AgentDemo.spec_k > 0
     mtp_src = ENV["SHAINET_MTP"]? || model_dir
     if File.file?(mtp_src)
       if head = SHAInet::HFLoader.load_gguf_mtp(mtp_src, agent_context)

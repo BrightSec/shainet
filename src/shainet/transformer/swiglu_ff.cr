@@ -41,20 +41,14 @@ module SHAInet
     @@dev_up_bufs = Hash(Int32, CudaMatrix).new
     @@dev_hidden_bufs = Hash(Int32, CudaMatrix).new
 
-    # Batched workspaces, keyed by {rows, hidden_cols}: prefill tiles to a fixed row
-    # count so this stays a handful of buffers rather than one per distinct expert
-    # load.
-    # One slot each, not one per shape: see the note in forward_device_batch.
+    # One general slot and one two-row verify slot, not one per shape.
     @@dev_gate_batch = Hash(Symbol, CudaMatrix).new
     @@dev_up_batch = Hash(Symbol, CudaMatrix).new
     @@dev_hidden_batch = Hash(Symbol, CudaMatrix).new
 
     protected def self.batch_buf(store : Hash(Symbol, CudaMatrix), rows : Int32, cols : Int32) : CudaMatrix
-      if existing = store[:buf]?
-        return existing if existing.rows == rows && existing.cols == cols
-        existing.free!
-      end
-      store[:buf] = CudaMatrix.new(rows, cols)
+      key = rows == 2 && GGUFMatrix.decode_rows? ? :pair : :buf
+      CudaMatrix.scratch(store, key, rows, cols)
     end
 
     # True when this expert can run the fully device-resident path: all three

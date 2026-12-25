@@ -229,18 +229,126 @@ any expert can be evicted later. Partial pinning, older kernels and unsupported
 layouts keep the host router. `SHAINET_QWEN4_DEVICE_ROUTING=0` forces that path
 for comparison without changing the RAM or VRAM budget.
 
+During prefill, device routing returns just the eight selected logits and IDs
+per token. The host still normalizes them and groups tokens by expert. Grouped
+MoE uploads uncached pinned weights directly; mmap weights still use staging
+buffers. `SHAINET_MOE_DIRECT_PREFILL=0` restores packed host copies.
+Text-only sparse prefill selects attention blocks on the GPU for up to 4096
+query rows at a time. `SHAINET_QWEN4_QSA_PREFILL=0` forces host selection.
+Older CUDA libraries fall back to host selection for both operations.
+
+With DFlash 2, device routing and a complete pinned mirror, the first
+prefill slice seeds each layer's GPU slots with its most frequently routed
+experts instead of the lowest IDs. Decode protects every expert needed by
+the current window, gives recent hits priority over one-off draft accesses
+and overlaps cache fills with the shared expert. The RAM and VRAM budgets
+do not change. `SHAINET_QWEN4_EXPERT_REUSE=0` restores the original LRU
+path. `SHAINET_SPEC_STATS=1` reports the MiB of expert weights loaded by
+decode misses, excluding initial seeding, prefill and PCIe protocol overhead.
+
+After the first 64 verification rows (including rejected drafts), DFlash 2
+redistributes expert slots once per loaded model. Layers that used fewer
+distinct experts lend up to 32 cold slots to busier layers with identical
+weight layouts. Each donor keeps at least 64 slots, enough for a full verify
+window. The expert weight budget stays fixed; the router stores three extra
+pointers per reassigned layer's slot. `SHAINET_QWEN4_EXPERT_BALANCE=0`
+keeps the initial per-layer split, as do older CUDA libraries.
+
+Four- and eight-row verification uses specialized Q6_K kernels at Qwen4's
+projection sizes. `SHAINET_QWEN4_Q6K_VERIFY=0` selects the generic kernel.
+On Qwen4 layers with Q5_K inputs, decode and verification project Q, K, V
+and the output gate in one CUDA launch per recurrent layer. Set
+`SHAINET_QWEN4_GDN_Q5=0` to restore separate launches, including in graphs.
+
+For eight or more routed pairs, CUDA uses specialized IQ3_S, IQ3_XXS and
+IQ4_XS kernels for the 2048-to-512 and 512-to-2048 expert projections.
+Each warp reuses its FP32 activation loads for two outputs without
+changing the order of either sum.
+Set `SHAINET_QWEN4_IQ_PAIRS=0` to compare with the generic 16-warp launch.
+
 Rebuild with `./build_cuda_kernels.sh` and recompile the agent with
 `--release -Denable_cuda` for device-side sparse block selection and draft
 argmax. Older kernel libraries fall back to host selection. For comparison,
-`SHAINET_QWEN4_QSA_DECODE=0` keeps host block selection. The separate
-`SHAINET_QWEN4_PLE_DECODE=1` uses GPU reductions for short n-gram passes;
-it is off by default because the different rounding can change sampled text.
+`SHAINET_QWEN4_QSA_DECODE=0` keeps host block selection.
+
+By default, `SHAINET_QWEN4_PLE_DECODE=ordered` keeps short-window n-gram gating,
+convolution and accepted history on CUDA with the host's ordered FP64 sums
+and FP32 rounding points. For IQ4_NL, the GPU decodes the compressed rows.
+With `SHAINET_QWEN4_PLE_RAM=1` and mapped host memory, it also computes the
+n-gram indices and reads the pinned table directly. Otherwise the CPU stages
+only the selected rows from the mmap. No extra pinning is required.
+Set `SHAINET_QWEN4_PLE_DECODE=0` for host reductions, also the fallback
+with older libraries.
+`SHAINET_QWEN4_PLE_DECODE=1` retains the previous FP32 CUDA path, whose
+different rounding can change sampled text.
 
 The file's MTP block drafts one token per step for speculative decoding, the agent's
 and server's default for this model (`SHAINET_SPEC_K` overrides; later drafts are
 kept far less often). Measured on an RTX 4090 Laptop at a 16K context over 256 tokens
 of a chat answer: 52 tok/s without MTP and 63 tok/s with it, 85% of drafts kept. A
 1500-token prefill takes about 6.5 s.
+
+**Optional DFlash 2 block drafting:** for Qwen4-35B-A3B GGUF on Ampere or
+newer, the agent and OpenAI server can use the BF16
+[RadixArk sidecar](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+instead of MTP. Download `config.json` and `model.safetensors` into one directory.
+No Python or second target model is needed at runtime. For example, with the
+Hugging Face CLI:
+
+```sh
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+  --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
+  --local-dir "$HOME/models/qwen4/dflash2"
+./build_cuda_kernels.sh
+crystal build --release -Denable_cuda examples/agent.cr -o agent
+LD_LIBRARY_PATH=. SHAINET_DFLASH2="$HOME/models/qwen4/dflash2" \
+  SHAINET_SPEC_STATS=1 ./agent /path/to/model.gguf
+```
+
+The sidecar takes about 0.9 GiB of VRAM including scratch and a separate
+2,048-position sliding cache. It is allocated before sizing the expert cache.
+It predicts seven proposals in parallel; `SHAINET_SPEC_K` controls how many
+the target verifies (1-7, default 3 with DFlash 2). Wider windows cost more
+when the target rejects early. Try 7 on predictable output and compare
+**decode tok/s**, not just drafts kept. An explicit `SHAINET_SPEC_K=0` disables
+both drafters. Unset `SHAINET_DFLASH2` to return to MTP; do not set both
+`SHAINET_MTP` and `SHAINET_DFLASH2`.
+
+At the default DFlash 2 width (`SHAINET_SPEC_K=3`), the agent and server
+verify just the first proposal when the draft selector is unsure.
+The selector estimates confidence from its top 16 transition-adjusted scores
+at each of the first two positions. If the product of the two winning
+probabilities is below 0.5, the target skips the last two proposals.
+The target still samples every emitted token. `SHAINET_DFLASH2_ADAPTIVE=0`
+restores fixed-width verification, as used with other draft widths and older
+CUDA libraries. Programmatic `Network#draft_tokens` calls
+remain fixed-width unless passed `adaptive: true`.
+
+CUDA Graphs replay the draft backbone beyond 1,016 cached tokens and Qwen4's
+Q5_K recurrent mixer on two-, four- and eight-row verification passes by default.
+Adaptive verification keeps separate graphs for two and four rows.
+`SHAINET_QWEN4_GRAPHS=0` restores ordinary launches. Unsupported shapes,
+older kernel libraries and failed captures also use ordinary launches.
+Rebuild the CUDA library and the agent or server to pick up the new defaults.
+
+`SHAINET_QWEN4_BLOCKING_WAIT=1` remains opt-in. It lets the CPU sleep
+instead of spinning before reading draft IDs, verified hidden rows and
+shortlisted scores. It works independently of graphs and can add a little
+wake-up latency.
+
+The selector proposes a greedy path through 16 candidates per position.
+The target still samples each row using its own settings and accepts only
+matching tokens, not the selector's probabilities. This is not the sampling
+algorithm or the NVFP4 target used for the model card benchmarks. The
+sidecar is experimental; it can be slower than MTP. For a greedy comparison,
+set `SHAINET_AGENT_GREEDY=1` (top-k 1) or use `temperature: 0` on the server.
+The agent's normal sampling settings are unchanged unless you opt in.
+
+During verification the agent and server transfer only the target's top-k
+scores and token IDs for k up to 20. Larger k and server presence/frequency
+penalties use the full vocabulary. Temperature, top-p and random draws stay
+on the host. `Network#verify` still returns all logits. Rebuild the kernels
+to enable the shortlist and device-side QSA key pooling.
 
 The attention layers use QSA: past 2051 tokens, each token attends only to the
 top 512 blocks of 4 keys chosen by the indexer, plus its own unfinished block.
@@ -251,7 +359,7 @@ uses a `tool` role, and its `<think>`/`<tool_call>` are control tokens.
 Settings: `SHAINET_MAX_CONTEXT` (default 32768) sizes the KV reserve.
 `SHAINET_QWEN4_RESERVE_MB` and `SHAINET_QWEN4_EXPERT_CACHE_MB` override how VRAM is
 split between the reserve and the experts. `SHAINET_PREFILL_CHUNK` sets the prefill
-slice (default 1024).
+slice (Qwen4 default 2048).
 
 **Images in `examples/agent.cr`:** rebuild with `./build_cuda_kernels.sh` and build
 the agent with `-Denable_cuda`. Install ImageMagick 7 (`magick`) for local image

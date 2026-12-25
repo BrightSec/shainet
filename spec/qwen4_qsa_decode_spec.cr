@@ -17,6 +17,42 @@ private def qsa_matrix(rows, cols, rng)
 end
 
 describe "Qwen4 sparse decode" do
+  it "pools verify keys exactly across partial commits, suffix flushes and a rewind into prefill" do
+    pending! "no key pooling kernel" unless SHAInet::CUDA.qwen4_qsa_pool_available?
+    rng = Random.new(914)
+    dim = 128
+    gamma = qsa_matrix(1, dim, rng)
+    gd = gamma.to_cuda
+    w = SHAInet::DenseCudaWeight.new(gd)
+    host, gpu = Array.new(2) { SHAInet::Qwen4Stack::QSA.new(w, w, gamma.data, gamma.data, 3, dim, 4, 512, 64, 1e6, 1e-6_f32) }
+    prompt = qsa_matrix(2051, dim, rng)
+    host.append!(prompt)
+    gpu.append!(prompt)
+    96.times do |step|
+      rows = step % 8 + 1
+      keys = qsa_matrix(rows, dim, rng)
+      host.append!(keys)
+      gpu.append_device!(keys.to_cuda, gd.device_ptr.not_nil!).should be_true
+      if step % 3 == 1
+        keep = host.positions - rows + 1
+        host.truncate!(keep)
+        gpu.truncate!(keep)
+      end
+      gpu.positions.should eq(host.positions)
+      gpu.n_pooled.should eq(host.n_pooled)
+    end
+    gpu.pooled_host.should eq(host.pooled_host)
+    gpu.raw.should eq(host.raw)
+    keys = qsa_matrix(8, dim, rng)
+    gpu.append_device!(keys.to_cuda, gd.device_ptr.not_nil!).should be_true
+    {host, gpu}.each(&.truncate!(2049))
+    gpu.append_device!(keys.to_cuda, gd.device_ptr.not_nil!).should be_true
+    host.append!(keys)
+    {host, gpu}.each(&.append!(keys))
+    gpu.raw.should eq(host.raw)
+    gpu.pooled_host.should eq(host.pooled_host)
+  end
+
   it "keeps tied blocks in index order, ignores invisible blocks and reverses only the partial tail" do
     pending! "no QSA decode kernels" unless SHAInet::CUDA.qwen4_qsa_decode_available?
     rows, stride, start, pool, k = 8, 1030, 4099, 4, 512
@@ -76,6 +112,26 @@ describe "Qwen4 sparse decode" do
         qsa_read_cells(sel.row(r)).should eq(want)
       end
       qsa.truncate!(dense + 4) if rows == 8
+    end
+  end
+
+  it "matches host prefill selections across a score scratch boundary with a nonzero row offset" do
+    rows = 1025
+    pending! "no batched QSA kernel" if SHAInet::CUDA.qwen4_qsa_max_rows < rows
+    rng = Random.new(117)
+    dim, heads, pool, blocks = 8, 2, 4, 32
+    gamma = qsa_matrix(1, dim, rng)
+    gd = gamma.to_cuda
+    w = SHAInet::DenseCudaWeight.new(gd)
+    qsa = SHAInet::Qwen4Stack::QSA.new(w, w, gamma.data, gamma.data, heads, dim, pool, blocks, 8, 1e6, 1e-6_f32)
+    start = 4096 * pool - rows - 1
+    qsa.append!(qsa_matrix(start + rows + 1, dim, rng))
+    q = qsa_matrix(rows + 1, heads * dim, rng)
+    qd = q.to_cuda
+    sel = qsa.select_device(qd, 1, start, gd.device_ptr.not_nil!).not_nil!
+    {0, 1, 1023, 1024}.each do |r|
+      query = q.data[(r + 1) * q.cols, q.cols]
+      qsa_read_cells(sel.row(r)).should eq(qsa.select(query, start + 1 + r))
     end
   end
 

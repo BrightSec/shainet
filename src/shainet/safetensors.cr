@@ -106,6 +106,21 @@ module SHAInet
         @tensors.has_key?(name)
       end
 
+      # Stream a tensor in its original encoding. Each chunk borrows the caller's
+      # buffer until the next iteration.
+      def each_raw_chunk(name : String, buffer : Bytes, &)
+        raise ArgumentError.new("empty tensor read buffer") if buffer.empty?
+        info = @tensors[name]
+        @io.seek(@data_offset + info.data_offset_start)
+        remaining = info.data_offset_end - info.data_offset_start
+        while remaining > 0
+          chunk = buffer[0, Math.min(remaining, buffer.size).to_i]
+          @io.read_fully(chunk)
+          yield chunk
+          remaining -= chunk.size
+        end
+      end
+
       # Selected rows of a 2-D tensor as fp32 [rows.size, cols], reading only those rows: a large
       # embedding table (Qwen3-TTS's text embedding is 151936 x 2048) needs a handful of rows per
       # prompt, not 1.2 GB.

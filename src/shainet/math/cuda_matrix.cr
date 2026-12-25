@@ -187,6 +187,17 @@ module SHAInet
       m
     end
 
+    # One reusable allocation per role. Callers use a separate, bounded
+    # set of roles for short verify windows, never one per prompt length.
+    def self.scratch(store : Hash(Symbol, CudaMatrix), role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
+      if existing = store[role]?
+        return existing if existing.rows == rows && existing.cols == cols
+        store.delete(role)
+        existing.free!
+      end
+      store[role] = new(rows, cols)
+    end
+
     def self.zeros(rows : Int32, cols : Int32)
       # Create new matrix directly - zeros are often used for weight matrices that persist
       m = new(rows, cols)
