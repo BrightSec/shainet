@@ -1,5 +1,23 @@
 module SHAInet
   module CUDA
+    alias GDNQ5Proc = Proc(Pointer(Float32), Pointer(UInt8), Pointer(UInt8), Pointer(UInt8), Pointer(UInt8),
+                           Pointer(Float32), Pointer(Float32), Pointer(Float32), Pointer(Float32), Int32, Int32)
+    @@gdn_q5 : GDNQ5Proc?
+    @@gdn_q5_checked = false
+
+    def qwen4_gdn_q5(x, wq, wk, wv, wg, q, k, v, gate, rows) : Bool
+      {% if flag?(:enable_cuda) %}
+        unless @@gdn_q5_checked
+          @@gdn_q5 = load_kernel_proc("qwen4_gdn_q5", GDNQ5Proc)
+          @@gdn_q5_checked = true
+        end
+      {% end %}
+      return false unless fn = @@gdn_q5
+      status = fn.call(x, wq, wk, wv, wg, q, k, v, gate, rows)
+      raise "Qwen4 fused Q5_K projection failed" if status < 0
+      status > 0
+    end
+
     alias GraphLaunch = Proc(Pointer(Void), Int32)
     alias GraphDestroy = Proc(Pointer(Void), Nil)
     alias GDNCapture = Proc(Pointer(UInt64), Int32, Int32, Float32, Pointer(Void))

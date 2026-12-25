@@ -281,6 +281,35 @@ describe "MTP draft argmax" do
 end
 
 private class PLEProbe < SHAInet::Qwen4Stack
+  def check_lookup(p : PLE, start : Int32, rows : Int32)
+    expected = ple_inputs(p, start, rows)
+    actual = ple_short_inputs(p, start, rows).as(SHAInet::CudaMatrix)
+    actual.sync_from_device!("spec")
+    actual.raw_data.should eq(expected.data)
+  end
+
+  def compare_ordered(p : PLE, res : Array(Float32), t : Int32, keep : Int32)
+    initial = p.hist.dup
+    expected = res.dup
+    ple_forward(p, expected, t, 0)
+    pending = p.verify_padded.try(&.dup)
+    p.commit!(keep) if pending
+    history = p.hist.dup
+
+    p.hist = initial
+    device = SHAInet::SimpleMatrix.new(t, res.size // t)
+    device.data.to_unsafe.copy_from(res.to_unsafe, res.size)
+    out_dev = device.to_cuda
+    ple_forward_device(p, out_dev, t, 0, decode: false, ordered: true).should be_true
+    out_dev.sync_from_device!("spec")
+    out_dev.raw_data.should eq(expected)
+    # A host inspection can materialize a pending window before commit.
+    p.verify_padded.should eq(pending) if t == 2
+    p.commit!(keep) if pending
+    p.hist.should eq(history)
+    out_dev.free!
+  end
+
   def compare_ple(p : PLE, res : Array(Float32), t : Int32)
     initial = p.hist.dup
     expected = res.dup
@@ -299,7 +328,7 @@ private class PLEProbe < SHAInet::Qwen4Stack
     device = SHAInet::SimpleMatrix.new(t, res.size // t)
     device.data.to_unsafe.copy_from(res.to_unsafe, res.size)
     out_dev = device.to_cuda
-    ple_forward_device(p, out_dev, t, 0, decode: true).should be_true
+    ple_forward_device(p, out_dev, t, 0, decode: true, ordered: false).should be_true
     out_dev.sync_from_device!("spec")
     expected.each_with_index { |v, i| out_dev.raw_data[i].should be_close(v, 1e-4) }
     history.each_with_index { |v, i| p.hist[i].should be_close(v, 1e-4) }
@@ -313,6 +342,62 @@ private class PLEProbe < SHAInet::Qwen4Stack
 end
 
 describe "Qwen4 short PLE" do
+  it "decodes IQ4_NL identically from staged rows and direct pinned lookups across EOS and missing context" do
+    pending! "no CUDA lookup" unless SHAInet::CUDA.qwen4_ple_ordered_available? && SHAInet::CUDA.qwen4_route_available? &&
+                                     SHAInet::CPUKernels.available?
+    rng = Random.new(763)
+    table = rng.random_bytes(16 * 7 * 72)
+    (table.size // 18).times { |i| table[i * 18 + 1] = 0x20_u8 }
+    pin = SHAInet::PinnedWeights.allocate_bytes(table.size.to_u64).not_nil!
+    pin.ptr.copy_from(table.to_unsafe, table.size)
+    weight = SHAInet::DenseCudaWeight.from_simple(SHAInet::SimpleMatrix.new(1, 1))
+    head = SHAInet::Qwen4Stack::HC.new([1_f32], weight, weight, 1, false)
+    stack = PLEProbe.new(1, 1, 1e-6_f32, [] of SHAInet::Qwen4Stack::Layer, head)
+    stack.history.concat([3, 7, 11, 9, 2, -1, 8, 4, 11, 6, 1])
+    {nil, pin}.each do |ram|
+      p = SHAInet::Qwen4Stack::PLE.new(weight, weight, [1_f32], [1_f32], [1_f32], [1_f32, 2_f32], 2, 3,
+        table.to_unsafe, SHAInet::GGUF::GGMLType::IQ4_NL, 72_i64, 128, 8, 3, 11,
+        [UInt64::MAX, 19_u64, 547_u64], Array.new(16) { |i| i.to_u64 * 7 }, Array.new(16, 7_u64), 1, ram)
+      stack.check_lookup(p, 0, 1)
+      stack.check_lookup(p, 1, 4)
+      stack.check_lookup(p, 3, 8)
+    end
+  end
+
+  it "preserves ordered host reductions and partial convolution history at Qwen4 width" do
+    pending! "no ordered PLE" unless SHAInet::CUDA.qwen4_ple_ordered_available? && SHAInet::CPUKernels.available?
+    rng = Random.new(730)
+    d, hc = 2048, 4
+    w = d * hc
+    random = ->(n : Int32) { Array.new(n) { (rng.rand - 0.5).to_f32 } }
+    weight = ->(cols : Int32) do
+      m = SHAInet::SimpleMatrix.new(32, cols)
+      m.data.map! { (rng.rand - 0.5).to_f32 }
+      SHAInet::DenseCudaWeight.from_simple(m)
+    end
+    table = rng.random_bytes(4 * 18)
+    4.times { |i| table[i * 18 + 1] = 0x20_u8 }
+    key, value = weight.call(w), weight.call(d)
+    p = SHAInet::Qwen4Stack::PLE.new(key, value, random.call(w), random.call(w), random.call(w), random.call(w * 4), 4, 3,
+      table.to_unsafe, SHAInet::GGUF::GGMLType::IQ4_NL, 18_i64, 32, 1, 2, 0, [1_u64, 3_u64], [0_u64], [4_u64], w)
+    p.hist = random.call(w * 9)
+    head = SHAInet::Qwen4Stack::HC.new(p.norm_key, key, value, 1, false)
+    stack = PLEProbe.new(d, hc, 1e-6_f32, [] of SHAInet::Qwen4Stack::Layer, head)
+    stack.history.concat([1, 2, 0, 3, 4, 5, 6, 7])
+    prev = SHAInet::GatedDeltaNetBlock.verify?
+    begin
+      {1, 4, 2, 8, 3}.each do |rows|
+        SHAInet::GatedDeltaNetBlock.verify = rows > 1
+        stack.compare_ordered(p, random.call(rows * w), rows, Math.min(2, rows))
+      end
+      p.reset!
+      p.hist.all?(&.zero?).should be_true
+      p.verify_padded.should be_nil
+    ensure
+      SHAInet::GatedDeltaNetBlock.verify = prev
+    end
+  end
+
   it "matches the host residual and pending history for decode and speculative rows" do
     pending! "no PLE kernels" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.qwen4_ple_device_available? && SHAInet::CPUKernels.available?
     rng = Random.new(43)

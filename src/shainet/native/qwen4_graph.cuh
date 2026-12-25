@@ -52,10 +52,15 @@ extern "C" cudaGraphExec_t qwen4_gdn_capture(const uint64_t* p, int count, int r
             gemv_q5k_kernel<4><<<dim3(n / 4, rows / 4), 128, 0, s>>>(
                 f(x), reinterpret_cast<const unsigned char*>(p[w]), f(y), rows, n, k);
         };
-        project(X, WQ, Q, kd, width);
-        project(X, WK, K, kd, width);
-        project(X, WV, V, vd, width);
-        project(X, WG, Gate, vd, width);
+        if (gdn_q5_enabled()) {
+            auto w = [&](int i) { return reinterpret_cast<const unsigned char*>(p[i]); };
+            gdn_q5_launch(f(X), {{w(WQ), w(WK), w(WV), w(WG)}, {f(Q), f(K), f(V), f(Gate)}}, rows, s);
+        } else {
+            project(X, WQ, Q, kd, width);
+            project(X, WK, K, kd, width);
+            project(X, WV, V, vd, width);
+            project(X, WG, Gate, vd, width);
+        }
         short_conv_silu3_kernel<<<dim3((2 * kd + vd) / 256, rows), 256, 0, s>>>(
             f(QC), f(Q), f(SQ), f(CQ), f(KC), f(K), f(SK), f(CK), f(VC), f(V), f(SV), f(CV),
             rows, kd, kd, vd, 4, 1);

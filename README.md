@@ -256,6 +256,9 @@ keeps the initial per-layer split, as do older CUDA libraries.
 
 Four- and eight-row verification uses specialized Q6_K kernels at Qwen4's
 projection sizes. `SHAINET_QWEN4_Q6K_VERIFY=0` selects the generic kernel.
+On Qwen4 layers with Q5_K inputs, decode and verification project Q, K, V
+and the output gate in one CUDA launch per recurrent layer. Set
+`SHAINET_QWEN4_GDN_Q5=0` to restore separate launches, including in graphs.
 
 For eight or more routed pairs, CUDA uses specialized IQ3_S, IQ3_XXS and
 IQ4_XS kernels for the 2048-to-512 and 512-to-2048 expert projections.
@@ -264,9 +267,17 @@ Set `SHAINET_QWEN4_IQ_PAIRS=0` to compare with the generic 16-warp launch.
 Rebuild with `./build_cuda_kernels.sh` and recompile the agent with
 `--release -Denable_cuda` for device-side sparse block selection and draft
 argmax. Older kernel libraries fall back to host selection. For comparison,
-`SHAINET_QWEN4_QSA_DECODE=0` keeps host block selection. The separate
-`SHAINET_QWEN4_PLE_DECODE=1` uses GPU reductions for short n-gram passes;
-it is off by default because the different rounding can change sampled text.
+`SHAINET_QWEN4_QSA_DECODE=0` keeps host block selection.
+
+`SHAINET_QWEN4_PLE_DECODE=ordered` keeps short-window n-gram gating,
+convolution and accepted history on CUDA with the host's ordered FP64 sums
+and FP32 rounding points. For IQ4_NL, the GPU decodes the compressed rows.
+With `SHAINET_QWEN4_PLE_RAM=1` and mapped host memory, it also computes the
+n-gram indices and reads the pinned table directly. Otherwise the CPU stages
+only the selected rows from the mmap. No extra pinning is required.
+The default and older libraries use the host for short-window reductions;
+`SHAINET_QWEN4_PLE_DECODE=1` retains the previous FP32 CUDA path, whose
+different rounding can change sampled text.
 
 The file's MTP block drafts one token per step for speculative decoding, the agent's
 and server's default for this model (`SHAINET_SPEC_K` overrides; later drafts are

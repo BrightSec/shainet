@@ -4365,16 +4365,9 @@ __global__ void gemv_q4k_kernel(const float* __restrict__ x,
 // retaining the scalar kernel's FMA and reduction order for every token.
 extern "C++" {
 template<int Rows>
-__global__ void gemv_q5k_kernel(const float* __restrict__ x,
-                                const unsigned char* __restrict__ w,
-                                float* __restrict__ y,
-                                int M, int N, int K) {
-    const int warp = threadIdx.x >> 5;
+__device__ __forceinline__ void gemv_q5k_dot(const float* __restrict__ x, const unsigned char* __restrict__ w,
+                                              float* __restrict__ y, int m, int n, int N, int K) {
     const int lane = threadIdx.x & 31;
-    const int n = blockIdx.x * (blockDim.x >> 5) + warp;
-    const int m = blockIdx.y * Rows;
-    if (n >= N || m >= M) return;
-
     const int nblocks = K / GGUF_QK_K;
     const long row_bytes = (long)nblocks * GGUF_Q5K_BLOCK_BYTES;
     const unsigned char* wrow = w + (long)n * row_bytes;
@@ -4426,6 +4419,62 @@ __global__ void gemv_q5k_kernel(const float* __restrict__ x,
         for (int s = 16; s > 0; s >>= 1) acc[r] += __shfl_down_sync(0xFFFFFFFF, acc[r], s);
         if (lane == 0) y[(long)(m + r) * N + n] = acc[r];
     }
+}
+
+template<int Rows>
+__global__ void gemv_q5k_kernel(const float* __restrict__ x, const unsigned char* __restrict__ w,
+                                float* __restrict__ y, int M, int N, int K) {
+    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int m = blockIdx.y * Rows;
+    if (n < N && m < M) gemv_q5k_dot<Rows>(x, w, y, m, n, N, K);
+}
+
+// Dispatch six 2048-channel slices (Q, K, V x 2, gate x 2) in one grid.
+// Each warp retains the original Q5_K reduction and writes the existing buffers.
+struct GDNQ5 {
+    const unsigned char* w[4];
+    float* y[4];
+};
+
+template<int Rows>
+__global__ void gdn_q5_kernel(const float* x, GDNQ5 p) {
+    const int slice = blockIdx.z;
+    const int part = slice < 2 ? slice : 1 + slice / 2;
+    const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int offset = slice >= 2 && (slice & 1) ? 2048 : 0;
+    gemv_q5k_dot<Rows>(x, p.w[part], p.y[part], blockIdx.y * Rows, offset + n, slice < 2 ? 2048 : 4096, 2048);
+}
+
+static bool gdn_q5_enabled() {
+    static const bool enabled = [] {
+        const char* e = getenv("SHAINET_QWEN4_GDN_Q5");
+        return !(e && e[0] == '0');
+    }();
+    return enabled;
+}
+
+static void gdn_q5_launch(const float* x, GDNQ5 p, int rows, cudaStream_t stream) {
+    constexpr int threads = 128;
+    dim3 grid(2048 / (threads / 32), 1, 6);
+    if (rows == 4 || rows == 8) {
+        grid.y = rows / 4;
+        gdn_q5_kernel<4><<<grid, threads, 0, stream>>>(x, p);
+    } else if (rows == 3) {
+        gdn_q5_kernel<3><<<grid, threads, 0, stream>>>(x, p);
+    } else if (rows == 2) {
+        gdn_q5_kernel<2><<<grid, threads, 0, stream>>>(x, p);
+    } else {
+        grid.y = rows;
+        gdn_q5_kernel<1><<<grid, threads, 0, stream>>>(x, p);
+    }
+}
+
+extern "C" int qwen4_gdn_q5(const float* x, const unsigned char* wq, const unsigned char* wk,
+                            const unsigned char* wv, const unsigned char* wg,
+                            float* q, float* k, float* v, float* gate, int rows) {
+    if (rows < 1 || rows > 8 || !gdn_q5_enabled()) return 0;
+    gdn_q5_launch(x, {{wq, wk, wv, wg}, {q, k, v, gate}}, rows, nullptr);
+    return cudaGetLastError() == cudaSuccess ? 1 : -1;
 }
 
 // Q6_K GEMV, warp per output row, each byte read EXACTLY ONCE. Same reasoning as Q4_K above.
@@ -6337,6 +6386,7 @@ int draft_argmax(const float* logits, int n, int* out) {
 } // extern "C"
 
 #include "qwen4_qsa_decode.cuh"
+#include "qwen4_ple_decode.cuh"
 #include "dflash2_select.cuh"
 #include "qwen4_route.cuh"
 #include "qwen4_graph.cuh"

@@ -1,6 +1,38 @@
 require "./spec_helper"
 
 describe SHAInet::DFlash2 do
+  it "matches four separate Q5_K projections for each fused decode and verify width" do
+    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    rng = Random.new(544)
+    weights = [2048, 2048, 4096, 4096].map do |cols|
+      data = rng.random_bytes(cols * 8 * 176)
+      (cols * 8).times do |i|
+        data[i * 176 + 1] = 0x16_u8
+        data[i * 176 + 3] = 0x14_u8
+      end
+      SHAInet::GGUFMatrix.new(2048, cols, SHAInet::GGUF::GGMLType::Q5_K, data.to_unsafe, data.size)
+    end
+    (1..8).each do |rows|
+      input = SHAInet::SimpleMatrix.new(rows, 2048)
+      input.data.map! { (rng.rand - 0.5).to_f32 }
+      x = input.to_cuda
+      outputs = weights.map { |w| SHAInet::CudaMatrix.new(rows, w.cols) }
+      ran = SHAInet::CUDA.qwen4_gdn_q5(x.device_ptr.not_nil!, weights[0].dev_ptr, weights[1].dev_ptr,
+        weights[2].dev_ptr, weights[3].dev_ptr, outputs[0].device_ptr.not_nil!, outputs[1].device_ptr.not_nil!,
+        outputs[2].device_ptr.not_nil!, outputs[3].device_ptr.not_nil!, rows)
+      pending! "no fused GDN kernel" unless ran
+      weights.each_with_index do |w, i|
+        expected = SHAInet::GGUFMatrix.with_decode_rows { w.gemv(x) }
+        outputs[i].mark_device_dirty!
+        outputs[i].to_flat_array.should eq(expected.to_flat_array)
+        outputs[i].free!
+        expected.free!
+      end
+      x.free!
+    end
+    weights.each(&.free!)
+  end
+
   it "computes both GDN gate projections with the scalar reduction for the whole block" do
     pending! "no DFlash2 CUDA kernels" unless SHAInet::CUDA.dflash2_available?
     rng = Random.new(751)

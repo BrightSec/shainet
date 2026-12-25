@@ -50,6 +50,7 @@ module SHAInet
     end
 
     def dflash2_gates(x, wa, wb, ap, bp, d_model, heads, rows) : Bool
+      return false unless @@dflash_gates || dflash2_available?
       (fn = @@dflash_gates) ? fn.call(x, wa, wb, ap, bp, d_model, heads, rows) != 0 : false
     end
 

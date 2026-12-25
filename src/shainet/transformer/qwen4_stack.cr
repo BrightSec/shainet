@@ -1,6 +1,7 @@
 require "./quantized_projection"
 require "./dflash2"
 require "../qwen4_qsa_decode"
+require "../qwen4_ple_decode"
 
 module SHAInet
   # The decoder trunk of Qwen4-35B-A3B (GGUF architecture `qwen4exp`), ported from llama.cpp's
@@ -46,7 +47,7 @@ module SHAInet
       getter kernel : Int32
       getter dilation : Int32
       getter table : Pointer(UInt8)
-      @table_ram : PinnedWeights?
+      getter table_ram : PinnedWeights?
       getter table_type : GGUF::GGMLType
       getter table_row_bytes : Int64
       getter head_dim : Int32
@@ -57,25 +58,93 @@ module SHAInet
       getter offsets : Array(UInt64)
       getter vocab_sizes : Array(UInt64)
       # The last (kernel - 1) * dilation rows of the conv input, oldest first.
-      property hist : Array(Float32)
+      @hist : Array(Float32)
+      @device_hist : CudaMatrix?
+      @pending_rows = 0
       property saved_hist : Array(Float32)? = nil
       # During a verify pass: [history ; the pass's conv inputs], so commit can keep any prefix.
-      property verify_padded : Array(Float32)? = nil
+      @verify_padded : Array(Float32)?
+      setter verify_padded : Array(Float32)?
 
       def initialize(@key, @value, @norm_key, @norm_query, @norm_conv, @conv, @kernel, @dilation,
                      @table, @table_type, @table_row_bytes, @head_dim, @heads_per_ngram, @ngram, @eos,
-                     @multipliers, @offsets, @vocab_sizes, width : Int32, @table_ram : PinnedWeights? = nil)
+                     @multipliers, @offsets, @vocab_sizes, @width : Int32, @table_ram : PinnedWeights? = nil)
         if pin = @table_ram
           @table = pin.ptr
         end
-        @hist = Array(Float32).new((@kernel - 1) * @dilation * width, 0.0_f32)
+        @hist = Array(Float32).new((@kernel - 1) * @dilation * @width, 0.0_f32)
       end
 
       def n_heads : Int32
         (@ngram - 1) * @heads_per_ngram
       end
 
+      # The short CUDA path owns [history; pending rows] until a snapshot,
+      # host fallback or long prefill requests the host mirror.
+      def device_history : Pointer(Float32)
+        buf = @device_hist ||= CudaMatrix.new((@kernel - 1) * @dilation + GGUFMatrix::MULTIROW_MAX_ROWS, @width)
+        unless buf.device_dirty?
+          buf.raw_data.to_unsafe.copy_from(@hist.to_unsafe, @hist.size)
+          buf.mark_host_modified!
+          buf.sync_to_device!("ple_history")
+        end
+        buf.device_ptr.not_nil!
+      end
+
+      def staged!(rows : Int32)
+        @device_hist.not_nil!.mark_device_dirty!
+        @pending_rows = rows
+        @verify_padded = nil
+      end
+
+      def commit!(keep : Int32)
+        if @pending_rows > 0
+          raise ArgumentError.new("invalid PLE commit") unless keep.in?(1..@pending_rows)
+          CUDA.qwen4_ple_commit(device_history, keep, (@kernel - 1) * @dilation, @width)
+          @pending_rows = 0
+        elsif pad = @verify_padded
+          raise ArgumentError.new("invalid PLE commit") unless keep > 0 && keep <= (pad.size - @hist.size) // @width
+          @hist.to_unsafe.copy_from(pad.to_unsafe + keep * @width, @hist.size)
+          @verify_padded = nil
+        end
+      end
+
+      private def sync_history
+        buf = @device_hist
+        return unless buf && buf.device_dirty?
+        buf.sync_from_device!("ple_history")
+        raise "Qwen4 PLE history readback failed" if buf.device_dirty?
+        @hist.to_unsafe.copy_from(buf.raw_data.to_unsafe, @hist.size)
+        if @pending_rows > 0
+          @verify_padded = buf.raw_data.first(@hist.size + @pending_rows * @width)
+          @pending_rows = 0
+        end
+      end
+
+      def hist : Array(Float32)
+        sync_history
+        @hist
+      end
+
+      def verify_padded : Array(Float32)?
+        sync_history
+        @verify_padded
+      end
+
+      private def discard_pending
+        @device_hist.try(&.mark_device_clean!)
+        @pending_rows = 0
+        @verify_padded = nil
+      end
+
+      def hist=(history : Array(Float32))
+        raise ArgumentError.new("invalid PLE history length") unless history.size == @hist.size
+        discard_pending
+        @hist = history
+      end
+
       def reset!
+        discard_pending
         @hist.fill(0.0_f32)
       end
     end
@@ -646,14 +715,9 @@ module SHAInet
       rows_verified = @history.size - start
       @dflash.try(&.commit(start, rows_verified, keep))
       @verify_start = nil
-      w = @hc * @d
       @history.truncate(0, start + keep)
       @layers.each do |l|
-        if (p = l.ple) && (pad = p.verify_padded)
-          rows = (p.kernel - 1) * p.dilation
-          p.hist.to_unsafe.copy_from(pad.to_unsafe + keep * w, rows * w)
-          p.verify_padded = nil
-        end
+        l.ple.try(&.commit!(keep))
         l.qsa.try(&.truncate!(start + keep))
       end
       gdn_blocks.each(&.commit_verify!(keep))
@@ -1196,15 +1260,20 @@ module SHAInet
 
     # Rows per device PLE pass: its buffers are [rows, hc * d] (8 MB each at 256 rows of Qwen4's 8192).
     PLE_DEVICE_ROWS = 256
-    # The device reductions use FP32; keep the original mixed-precision
-    # normalization for small rows unless explicitly requested.
+    # "1" retains the original FP32 device path. "ordered" mirrors the
+    # host's mixed-precision reductions for short windows.
     @@ple_decode : Bool = ENV["SHAINET_QWEN4_PLE_DECODE"]? == "1"
+    @@ple_ordered : Bool = ENV["SHAINET_QWEN4_PLE_DECODE"]? == "ordered"
 
     private def ple_projections(p : PLE, emb : SimpleMatrix) : {CudaMatrix, CudaMatrix}
       emb_d = dbuf(:ple_emb, emb.rows, emb.cols)
       upload(emb_d, emb.data.to_unsafe)
-      key = dbuf(:ple_key, emb.rows, @hc * @d)
-      value = dbuf(:ple_value, emb.rows, @d)
+      ple_projections(p, emb_d)
+    end
+
+    private def ple_projections(p : PLE, emb_d : CudaMatrix) : {CudaMatrix, CudaMatrix}
+      key = dbuf(:ple_key, emb_d.rows, @hc * @d)
+      value = dbuf(:ple_value, emb_d.rows, @d)
       GGUFMatrix.with_shared_input(emb_d) do
         p.key.gemv_into(emb_d, key)
         p.value.gemv_into(emb_d, value)
@@ -1212,33 +1281,79 @@ module SHAInet
       {key, value}
     end
 
-    # Keep the residual on the device; only the n-gram lookup and history live on the host.
-    private def ple_forward_device(p : PLE, res : CudaMatrix, t : Int32, start : Int32, decode : Bool = @@ple_decode) : Bool
+    private def ple_inputs(p : PLE, start : Int32, rows : Int32) : SimpleMatrix
+      hd = p.head_dim
+      emb = SimpleMatrix.new(rows, p.n_heads * hd)
+      rows.times do |r|
+        ple_rows(p, start + r).each_with_index do |row, h|
+          src = p.table + row * p.table_row_bytes
+          dst = emb.data.to_unsafe + r * emb.cols + h * hd
+          raise "PLE: no dequant for #{p.table_type}" unless CPUKernels.dequant_row(p.table_type.value.to_i32, src, dst, hd)
+        end
+      end
+      emb
+    end
+
+    private def ple_short_inputs(p : PLE, start : Int32, rows : Int32) : SimpleMatrix | CudaMatrix
+      unless p.table_type.iq4_nl? && p.head_dim == 128 && p.table_row_bytes == 72 && p.ngram == 3 && p.heads_per_ngram == 8
+        return ple_inputs(p, start, rows)
+      end
+      emb = dbuf(:ple_emb, rows, p.n_heads * p.head_dim)
+      if (ram = p.table_ram) && CUDA.qwen4_route_available?
+        raise "invalid PLE table metadata" unless p.multipliers.size >= 3 && p.offsets.size >= 16 && p.vocab_sizes.size >= 16
+        prefix = Math.min(2, start)
+        CUDA.qwen4_ple_iq4(ram.ptr, emb.device_ptr.not_nil!, rows, @history.to_unsafe + start - prefix, prefix, p.eos,
+          p.multipliers.to_unsafe, p.offsets.to_unsafe, p.vocab_sizes.to_unsafe, ram.bytes)
+      else
+        # The GPU cannot dereference an ordinary mmap. Copy just the 72
+        # compressed bytes per head, not 128 dequantized floats.
+        packed = dbuf(:ple_packed, rows, p.n_heads * 72 // 4)
+        dst = packed.raw_data.to_unsafe.as(Pointer(UInt8))
+        rows.times do |r|
+          ple_rows(p, start + r).each_with_index do |row, h|
+            (dst + (r * p.n_heads + h) * 72).copy_from(p.table + row * 72, 72)
+          end
+        end
+        packed.mark_host_modified!
+        packed.sync_to_device!("ple_packed")
+        CUDA.qwen4_ple_iq4(packed.device_ptr.not_nil!.as(Pointer(UInt8)), emb.device_ptr.not_nil!, rows,
+          Pointer(Int32).null, 0, p.eos, p.multipliers.to_unsafe, p.offsets.to_unsafe, p.vocab_sizes.to_unsafe, 0_u64)
+      end
+      emb.mark_device_dirty!
+      emb
+    end
+
+    private def ple_forward_device(p : PLE, res : CudaMatrix, t : Int32, start : Int32,
+                                   decode : Bool = @@ple_decode, ordered : Bool = @@ple_ordered) : Bool
       n_hist = (p.kernel - 1) * p.dilation
       return false if n_hist == 0 || t == 0
       short = t < n_hist || GatedDeltaNetBlock.verify?
+      w = @hc * @d
+      if ordered && t <= GGUFMatrix::MULTIROW_MAX_ROWS && @d <= 2048 && CUDA.qwen4_ple_ordered_available?
+        unless p.norm_key.size == w && p.norm_query.size == w && p.norm_conv.size == w &&
+               p.conv.size == p.kernel * w && p.@width == w
+          raise "invalid Qwen4 PLE dimensions"
+        end
+        key, value = ple_projections(p, ple_short_inputs(p, start, t))
+        gated = dbuf(:ple_gated, t, w)
+        CUDA.qwen4_ple_ordered(key.device_ptr.not_nil!, value.device_ptr.not_nil!, res.device_ptr.not_nil!,
+          gated.device_ptr.not_nil!, p.device_history, dconst(p.norm_key), dconst(p.norm_query), dconst(p.norm_conv),
+          dconst(p.conv), t, @hc, @d, p.kernel, p.dilation, @eps)
+        p.staged!(t)
+        p.commit!(t) unless GatedDeltaNetBlock.verify?
+        res.mark_device_dirty!
+        return true
+      end
       return false if !decode && (short || t <= GGUFMatrix::MULTIROW_MAX_ROWS)
       return false if short && t > PLE_DEVICE_ROWS
       return false unless CUDA.qwen4_ple_device_available?
-      w = @hc * @d
-      hd = p.head_dim
-      emb_w = p.n_heads * hd
       hist = dbuf(:ple_hist, n_hist, w)
       upload(hist, p.hist.to_unsafe)
-      buf = Pointer(Float32).malloc(hd)
       r0 = 0
       while r0 < t
         n = Math.min(PLE_DEVICE_ROWS, t - r0)
         n = t - r0 if t - r0 - n < n_hist # the last pass must be able to hand over the history
-        emb = SimpleMatrix.new(n, emb_w)
-        n.times do |r|
-          ple_rows(p, start + r0 + r).each_with_index do |row, h|
-            src = p.table + row * p.table_row_bytes
-            raise "PLE: no dequant for #{p.table_type}" unless CPUKernels.dequant_row(p.table_type.value.to_i32, src, buf, hd)
-            (emb.data.to_unsafe + r * emb_w + h * hd).copy_from(buf, hd)
-          end
-        end
-        key, value = ple_projections(p, emb)
+        key, value = ple_projections(p, ple_inputs(p, start + r0, n))
         qn = dbuf(:ple_qn, n, w)
         gated = dbuf(:ple_gated, n, w)
         rp = res.device_ptr.not_nil! + r0.to_i64 * w
@@ -1279,18 +1394,7 @@ module SHAInet
 
     private def ple_forward(p : PLE, res : Array(Float32), t : Int32, start : Int32)
       w = @hc * @d
-      hd = p.head_dim
-      emb_w = p.n_heads * hd
-      emb = SimpleMatrix.new(t, emb_w)
-      buf = Pointer(Float32).malloc(hd)
-      t.times do |r|
-        rows = ple_rows(p, start + r)
-        rows.each_with_index do |row, h|
-          src = p.table + row * p.table_row_bytes
-          raise "PLE: no dequant for #{p.table_type}" unless CPUKernels.dequant_row(p.table_type.value.to_i32, src, buf, hd)
-          (emb.data.to_unsafe + r * emb_w + h * hd).copy_from(buf, hd)
-        end
-      end
+      emb = ple_inputs(p, start, t)
 
       # Reuse the projection buffers even when the reductions must stay
       # on the host for decode precision. Both products read the same input.

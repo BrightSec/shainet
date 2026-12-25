@@ -451,8 +451,24 @@ module SHAInet
         @w_alpha.is_a?(CudaMatrix) && @w_beta.is_a?(CudaMatrix)
     end
 
-    private def graph_weight?(weight, rows, cols)
+    private def q5_weight?(weight, rows, cols)
       weight.is_a?(GGUFMatrix) && weight.ggml_type.q5_k? && weight.rows == rows && weight.cols == cols && !weight.dev_ptr.null?
+    end
+
+    private def q5_inputs?
+      q5_weight?(@w_q, 2048, 2048) && q5_weight?(@w_k, 2048, 2048) &&
+        q5_weight?(@w_v, 2048, 4096) && q5_weight?(@w_gate, 2048, 4096)
+    end
+
+    private def project_q5(x, q, k, v, gate) : Bool
+      return false unless (x.rows == 1 || GGUFMatrix.decode_rows?) &&
+                          x.cols == 2048 && q.cols == 2048 && v.cols == 4096 && q5_inputs?
+      x.sync_to_device!("gdn_q5") unless x.device_dirty?
+      return false unless CUDA.qwen4_gdn_q5(x.device_ptr.not_nil!, @w_q.as(GGUFMatrix).dev_ptr,
+                            @w_k.as(GGUFMatrix).dev_ptr, @w_v.as(GGUFMatrix).dev_ptr, @w_gate.as(GGUFMatrix).dev_ptr,
+                            q.device_ptr.not_nil!, k.device_ptr.not_nil!, v.device_ptr.not_nil!, gate.device_ptr.not_nil!, x.rows)
+      {q, k, v, gate}.each(&.mark_device_dirty!)
+      true
     end
 
     private def verify_graph(x : CudaMatrix, wa : CudaMatrix, wb : CudaMatrix) : CudaMatrix?
@@ -460,8 +476,7 @@ module SHAInet
       return unless (rows == 4 || rows == 8) && @sigmoid_out_gate && @k_head_tiled && @conv_kernel == 4 &&
                     x.cols == 2048 && @d_model == 2048 && @num_k_heads == 16 && @num_v_heads == 32 &&
                     @head_k == 128 && @head_v == 128 && wa.rows == 2048 && wb.rows == 2048 && wa.cols == 32 && wb.cols == 32
-      return unless graph_weight?(@w_q, 2048, 2048) && graph_weight?(@w_k, 2048, 2048) &&
-                    graph_weight?(@w_v, 2048, 4096) && graph_weight?(@w_gate, 2048, 4096) && graph_weight?(@w_o, 4096, 2048)
+      return unless q5_inputs? && q5_weight?(@w_o, 4096, 2048)
 
       x.sync_to_device!("gdn_graph") unless x.device_dirty?
       result = resident_buf(:rd, rows, 2048)
@@ -521,11 +536,13 @@ module SHAInet
       # All four projections read xd, so they share one int8 quantization of it. The output gate
       # (gd) is only consumed at the end of the mixer, but computing it here is the same product
       # into its own buffer, and it lets the share cover four GEMMs instead of three.
-      GGUFMatrix.with_shared_input(xd) do
-        wq.gemv_into(xd, qd)
-        wk.gemv_into(xd, kd)
-        wv.gemv_into(xd, vd)
-        wg.gemv_into(xd, gd)
+      unless project_q5(xd, qd, kd, vd, gd)
+        GGUFMatrix.with_shared_input(xd) do
+          wq.gemv_into(xd, qd)
+          wk.gemv_into(xd, kd)
+          wv.gemv_into(xd, vd)
+          wg.gemv_into(xd, gd)
+        end
       end
 
       qc = buf.call(:qc, seq, k_dim)
