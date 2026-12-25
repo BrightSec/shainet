@@ -262,6 +262,8 @@ and the output gate in one CUDA launch per recurrent layer. Set
 
 For eight or more routed pairs, CUDA uses specialized IQ3_S, IQ3_XXS and
 IQ4_XS kernels for the 2048-to-512 and 512-to-2048 expert projections.
+Each warp reuses its FP32 activation loads for two outputs without
+changing the order of either sum.
 Set `SHAINET_QWEN4_IQ_PAIRS=0` to compare with the generic 16-warp launch.
 
 Rebuild with `./build_cuda_kernels.sh` and recompile the agent with

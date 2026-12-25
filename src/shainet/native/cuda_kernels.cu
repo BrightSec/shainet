@@ -3974,6 +3974,38 @@ __device__ __forceinline__ float iq3_dot8(unsigned int g1, unsigned int g2, unsi
 
 // Blocks is the number of 256-value blocks in a weight row, or zero for runtime K.
 extern "C++" {
+// The fixed Qwen4 shapes have even N. Reuse each pair of activation loads
+// for two output rows without changing either dot product's reduction order.
+template <int Blocks, int BlockBytes, typename Dot>
+__device__ __forceinline__ void iq_project_rows(const float* xrow, const unsigned char* wbase,
+                                                float* yrow, int N, int K, int lo, int hi, Dot dot) {
+    constexpr int outputs = Blocks ? 2 : 1;
+    const int nblocks = Blocks ? Blocks : K / GGUF_QK_K;
+    const int rows = N / outputs;
+    const long row_bytes = (long)nblocks * BlockBytes;
+    const int wpb = blockDim.x >> 5;
+    for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < rows; n += gridDim.x * wpb) {
+        float acc[outputs] = {};
+        #pragma unroll 4
+        for (int b = 0; b < nblocks; ++b) {
+            const float* input = xrow + b * GGUF_QK_K;
+            const float4 xa = *reinterpret_cast<const float4*>(input + lo);
+            const float4 xb = *reinterpret_cast<const float4*>(input + hi);
+            #pragma unroll
+            for (int j = 0; j < outputs; ++j) {
+                const unsigned char* block = wbase + (n + j * rows) * row_bytes + (long)b * BlockBytes;
+                acc[j] = dot(block, xa, xb, acc[j]);
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < outputs; ++j) {
+            #pragma unroll
+            for (int s = 16; s > 0; s >>= 1) acc[j] += __shfl_down_sync(0xFFFFFFFF, acc[j], s);
+            if ((threadIdx.x & 31) == 0) yrow[n + j * rows] = acc[j];
+        }
+    }
+}
+
 template <int Blocks = 0>
 __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
                                    const unsigned char* __restrict__ w,
@@ -3993,12 +4025,9 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
     __syncthreads();
 
     const int lane = threadIdx.x & 31;
-    const int wpb = blockDim.x >> 5;
     const int m = blockIdx.y;
     if (m >= M) return;
 
-    const int nblocks = Blocks ? Blocks : K / GGUF_QK_K;
-    const long row_bytes = (long)nblocks * GGUF_IQ3XXS_BLOCK_BYTES;
     // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
     const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
     const unsigned char* wbase = wmap ? wmap[m] : w;
@@ -4007,12 +4036,8 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
     const int ib32 = lane >> 2;
     const int lpos = lane & 3;
 
-    for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = wbase + (long)n * row_bytes;
-        float acc = 0.0f;
-        #pragma unroll 4
-        for (int b = 0; b < nblocks; ++b) {
-            const unsigned char* block = wrow + (long)b * GGUF_IQ3XXS_BLOCK_BYTES;
+    iq_project_rows<Blocks, GGUF_IQ3XXS_BLOCK_BYTES>(xrow, wbase, y + (long)m * N, N, K, lane * 8, lane * 8 + 4,
+        [&](const unsigned char* block, float4 xa, float4 xb, float acc) {
             const float d = __half2float(*((const __half*)(block + 0)));
             const unsigned char* qs = block + 2;
             // The 98-byte block stride only guarantees 2-byte alignment, so the scales-and-signs
@@ -4022,13 +4047,8 @@ __global__ void gemv_iq3xxs_kernel(const float* __restrict__ x,
             const float db = d * (0.5f + (aux32 >> 28)) * 0.5f;
             const unsigned int sg = s_ksigns[(aux32 >> (7 * lpos)) & 127];
             const unsigned short q2 = *((const unsigned short*)(qs + 8 * ib32 + 2 * lpos));
-            const float4* xp = (const float4*)(xrow + b * GGUF_QK_K + ib32 * 32 + lpos * 8);
-            acc += db * iq3_dot8(s_grid[q2 & 0xff], s_grid[q2 >> 8], sg, xp[0], xp[1]);
-        }
-        #pragma unroll
-        for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xFFFFFFFF, acc, s);
-        if (lane == 0) y[(long)m * N + n] = acc;
-    }
+            return acc + db * iq3_dot8(s_grid[q2 & 0xff], s_grid[q2 >> 8], sg, xa, xb);
+        });
 }
 
 template <int Blocks = 0>
@@ -4045,12 +4065,9 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
     __syncthreads();
 
     const int lane = threadIdx.x & 31;
-    const int wpb = blockDim.x >> 5;
     const int m = blockIdx.y;
     if (m >= M) return;
 
-    const int nblocks = Blocks ? Blocks : K / GGUF_QK_K;
-    const long row_bytes = (long)nblocks * GGUF_IQ3S_BLOCK_BYTES;
     // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
     const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
     const unsigned char* wbase = wmap ? wmap[m] : w;
@@ -4058,12 +4075,8 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
     const int ib32 = lane >> 2;   // which 32-value sub-block
     const int lpos = lane & 3;    // group of 8 within it
 
-    for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = wbase + (long)n * row_bytes;
-        float acc = 0.0f;
-        #pragma unroll 4
-        for (int b = 0; b < nblocks; ++b) {
-            const unsigned char* block = wrow + (long)b * GGUF_IQ3S_BLOCK_BYTES;
+    iq_project_rows<Blocks, GGUF_IQ3S_BLOCK_BYTES>(xrow, wbase, y + (long)m * N, N, K, lane * 8, lane * 8 + 4,
+        [&](const unsigned char* block, float4 xa, float4 xb, float acc) {
             const float d = __half2float(*((const __half*)(block + 0)));
             const unsigned char* qs = block + 2;
             const unsigned char* qh = block + 2 + 64;
@@ -4080,13 +4093,8 @@ __global__ void gemv_iq3s_kernel(const float* __restrict__ x,
             const unsigned short q2 = *((const unsigned short*)(qs + 8 * ib32 + 2 * lpos));
             const int i1 = (q2 & 0xff) | ((qhb << (8 - 2 * lpos)) & 256);
             const int i2 = (q2 >> 8) | ((qhb << (7 - 2 * lpos)) & 256);
-            const float4* xp = (const float4*)(xrow + b * GGUF_QK_K + ib32 * 32 + lpos * 8);
-            acc += db * iq3_dot8(s_grid[i1], s_grid[i2], sg, xp[0], xp[1]);
-        }
-        #pragma unroll
-        for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xFFFFFFFF, acc, s);
-        if (lane == 0) y[(long)m * N + n] = acc;
-    }
+            return acc + db * iq3_dot8(s_grid[i1], s_grid[i2], sg, xa, xb);
+        });
 }
 
 // Persistent grid with a grid-stride over rows and an unrolled block loop, like the IQ3 kernels
@@ -4099,7 +4107,6 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
                                 const int* __restrict__ xmap = nullptr,
                                 const unsigned char* const* __restrict__ wmap = nullptr) {
     const int lane = threadIdx.x & 31;
-    const int wpb = blockDim.x >> 5;
     const int m = blockIdx.y;
     if (m >= M) return;
 
@@ -4110,8 +4117,6 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
         if (threadIdx.x < 16) values[threadIdx.x] = iq4nl_val(threadIdx.x);
         __syncthreads();
     }
-    const int nblocks = Blocks ? Blocks : K / GGUF_QK_K;
-    const long row_bytes = (long)nblocks * GGUF_IQ4XS_BLOCK_BYTES;
     // Expert-pair mode (moe_gemv_pairs): row m reads x row xmap[m] and weight wmap[m].
     const float* xrow = x + (long)(xmap ? xmap[m] : m) * K;
     const unsigned char* wbase = wmap ? wmap[m] : w;
@@ -4123,12 +4128,8 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
     const int vlo = ib * 32 + off; // first low-nibble value
     const int vhi = vlo + 16;      // matching high-nibble value
 
-    for (int n = blockIdx.x * wpb + (threadIdx.x >> 5); n < N; n += gridDim.x * wpb) {
-        const unsigned char* wrow = wbase + (long)n * row_bytes;
-        float acc = 0.0f;
-        #pragma unroll 4
-        for (int b = 0; b < nblocks; ++b) {
-            const unsigned char* block = wrow + (long)b * GGUF_IQ4XS_BLOCK_BYTES;
+    iq_project_rows<Blocks, GGUF_IQ4XS_BLOCK_BYTES>(xrow, wbase, y + (long)m * N, N, K, vlo, vhi,
+        [&](const unsigned char* block, float4 xlo, float4 xhi, float acc) {
             const float d = __half2float(*((const __half*)(block + 0)));
             const unsigned short scales_h = *((const unsigned short*)(block + 2));
             const unsigned char* scales_l = block + 4;
@@ -4137,8 +4138,6 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
             const float dl = d * (float)(ls - 32);
 
             const uchar4 q = *((const uchar4*)(block + 8 + b0));
-            const float4 xlo = *((const float4*)(xrow + b * GGUF_QK_K + vlo));
-            const float4 xhi = *((const float4*)(xrow + b * GGUF_QK_K + vhi));
 
             auto value = [&](int i) { return Blocks ? values[i] : iq4nl_val(i); };
             float s = value(q.x & 0xF) * xlo.x;
@@ -4149,12 +4148,8 @@ __global__ void gemv_iq4xs_kernel(const float* __restrict__ x,
             s += value(q.y >> 4) * xhi.y;
             s += value(q.z >> 4) * xhi.z;
             s += value(q.w >> 4) * xhi.w;
-            acc += dl * s;
-        }
-        #pragma unroll
-        for (int s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xFFFFFFFF, acc, s);
-        if (lane == 0) y[(long)m * N + n] = acc;
-    }
+            return acc + dl * s;
+        });
 }
 
 } // extern "C++"
@@ -6292,13 +6287,13 @@ int kv_gather_rows(unsigned char* dst, const unsigned char* src, const int* idx,
 // A few tokens (decode, a speculative verify pass) route to up to tokens * top_k experts. Running
 // each as its own GEMV costs a launch per expert per projection; here row p of the grid computes
 // pair p, reading x row xmap[p] with expert weight wmap[p] (same type, N and K for every pair).
-// With many pairs there is already parallelism along grid.y. On the Qwen4
-// shapes each warp can reuse its staged table across four down-projection
-// outputs, while the longer gate/up projections get one output per warp.
+// With many pairs there is already parallelism along grid.y. Qwen4 warps
+// compute two outputs together, twice per warp for the down projection.
 template <int Blocks>
 static int iq_pairs(int ggml_type, const float* x, const int* xmap, const unsigned char* const* wmap,
                     float* y, int P, int N, int K) {
-    constexpr int threads = Blocks ? 256 : IQ_GEMV_WARPS * 32;
+    constexpr int pair_threads = Blocks == 8 ? 128 : 256;
+    constexpr int threads = Blocks ? pair_threads : IQ_GEMV_WARPS * 32;
     dim3 grid(Blocks ? 64 : iq_gemv_grid(N), P);
     switch (ggml_type) {
     case 18:
