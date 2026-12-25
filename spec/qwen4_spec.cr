@@ -300,7 +300,13 @@ private class PLEProbe < SHAInet::Qwen4Stack
     device = SHAInet::SimpleMatrix.new(t, res.size // t)
     device.data.to_unsafe.copy_from(res.to_unsafe, res.size)
     out_dev = device.to_cuda
-    ple_forward_device(p, out_dev, t, 0, decode: false, ordered: true).should be_true
+    case ENV["SHAINET_QWEN4_PLE_DECODE"]?
+    when nil, "ordered"
+      ple_forward_device(p, out_dev, t, 0).should be_true
+    else
+      ple_forward_device(p, out_dev, t, 0).should be_false if ENV["SHAINET_QWEN4_PLE_DECODE"] == "0"
+      ple_forward_device(p, out_dev, t, 0, decode: false, ordered: true).should be_true
+    end
     out_dev.sync_from_device!("spec")
     out_dev.raw_data.should eq(expected)
     # A host inspection can materialize a pending window before commit.

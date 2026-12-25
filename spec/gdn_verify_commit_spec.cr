@@ -96,7 +96,7 @@ describe "Gated DeltaNet verify and commit" do
   end
 
   it "replays Qwen4 verify with fresh inputs and commits only the accepted prefix", tags: "cuda" do
-    pending! "enable SHAINET_QWEN4_GRAPHS=1 with rebuilt kernels" unless SHAInet::CUDA.qwen4_graphs?
+    pending! "CUDA graph replay disabled or unavailable" unless SHAInet::CUDA.qwen4_graphs?
     rng = Random.new(94)
     blk = SHAInet::GatedDeltaNetBlock.new(2048, 1, 32, 16, 128, 128, 4, allocate: false)
     blk.k_head_tiled = true

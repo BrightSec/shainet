@@ -269,13 +269,14 @@ Rebuild with `./build_cuda_kernels.sh` and recompile the agent with
 argmax. Older kernel libraries fall back to host selection. For comparison,
 `SHAINET_QWEN4_QSA_DECODE=0` keeps host block selection.
 
-`SHAINET_QWEN4_PLE_DECODE=ordered` keeps short-window n-gram gating,
+By default, `SHAINET_QWEN4_PLE_DECODE=ordered` keeps short-window n-gram gating,
 convolution and accepted history on CUDA with the host's ordered FP64 sums
 and FP32 rounding points. For IQ4_NL, the GPU decodes the compressed rows.
 With `SHAINET_QWEN4_PLE_RAM=1` and mapped host memory, it also computes the
 n-gram indices and reads the pinned table directly. Otherwise the CPU stages
 only the selected rows from the mmap. No extra pinning is required.
-The default and older libraries use the host for short-window reductions;
+Set `SHAINET_QWEN4_PLE_DECODE=0` for host reductions, also the fallback
+with older libraries.
 `SHAINET_QWEN4_PLE_DECODE=1` retains the previous FP32 CUDA path, whose
 different rounding can change sampled text.
 
@@ -311,29 +312,26 @@ when the target rejects early. Try 7 on predictable output and compare
 both drafters. Unset `SHAINET_DFLASH2` to return to MTP; do not set both
 `SHAINET_MTP` and `SHAINET_DFLASH2`.
 
-With `SHAINET_SPEC_K=3`, set `SHAINET_DFLASH2_ADAPTIVE=1` to let the agent
-and server verify just the first proposal when the draft selector is unsure.
+At the default DFlash 2 width (`SHAINET_SPEC_K=3`), the agent and server
+verify just the first proposal when the draft selector is unsure.
 The selector estimates confidence from its top 16 transition-adjusted scores
 at each of the first two positions. If the product of the two winning
 probabilities is below 0.5, the target skips the last two proposals.
-The target still samples every emitted token. This is opt-in; other draft
-widths and older CUDA libraries keep fixed-width verification. Rebuild the
-CUDA library and agent or server. Programmatic `Network#draft_tokens` calls
+The target still samples every emitted token. `SHAINET_DFLASH2_ADAPTIVE=0`
+restores fixed-width verification, as used with other draft widths and older
+CUDA libraries. Programmatic `Network#draft_tokens` calls
 remain fixed-width unless passed `adaptive: true`.
 
-Two optional settings reduce CPU work during DFlash 2 decode:
+CUDA Graphs replay the draft backbone beyond 1,016 cached tokens and Qwen4's
+Q5_K recurrent mixer on four- and eight-row verification passes by default.
+`SHAINET_QWEN4_GRAPHS=0` restores ordinary launches. Unsupported shapes,
+older kernel libraries and failed captures also use ordinary launches.
+Rebuild the CUDA library and the agent or server to pick up the new defaults.
 
-- `SHAINET_QWEN4_GRAPHS=1` replays CUDA Graphs for the draft backbone beyond
-  1,016 cached tokens and Qwen4's Q5_K recurrent mixer on four- and eight-row
-  verification passes. Other shapes, older kernel libraries and failed captures
-  use ordinary launches. Rebuild both the CUDA library and the agent.
-- `SHAINET_QWEN4_BLOCKING_WAIT=1` lets the CPU sleep instead of spinning
-  before reading draft IDs, verified hidden rows and shortlisted scores.
-  It works independently of graphs and can add a little wake-up latency.
-
-Both default off. On an RTX 4090 Laptop, graphs reduced time spent submitting
-the recurrent mixer but did not consistently improve tokens per second.
-Enable both to reduce CPU use rather than to maximize throughput.
+`SHAINET_QWEN4_BLOCKING_WAIT=1` remains opt-in. It lets the CPU sleep
+instead of spinning before reading draft IDs, verified hidden rows and
+shortlisted scores. It works independently of graphs and can add a little
+wake-up latency.
 
 The selector proposes a greedy path through 16 candidates per position.
 The target still samples each row using its own settings and accepts only

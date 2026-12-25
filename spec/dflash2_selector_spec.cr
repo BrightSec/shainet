@@ -77,7 +77,12 @@ describe "Qwen4 DFlash2 selector" do
     # Tied candidates in the first or second row shorten verification.
     # A tied third row alone cannot discard two strong predecessors.
     logits[1] = 12_f32
-    dflash2_gpu(logits, hidden, pred, succ, 0, true).should eq([1, 0, 0, 1])
+    selected = dflash2_gpu(logits, hidden, pred, succ, 0, SHAInet::DFlash2.adaptive?(3))
+    case ENV["SHAINET_DFLASH2_ADAPTIVE"]?
+    when nil, "1" then selected.should eq([1, 0, 0, 1])
+    when "0"      then selected.should eq([1, 0, 0])
+    end
+    SHAInet::DFlash2.adaptive?(7).should be_false
     logits[1] = 0_f32
     logits[vocab + 2] = 12_f32
     dflash2_gpu(logits, hidden, pred, succ, 0, true).should eq([0, 2, 0, 1])

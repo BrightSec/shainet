@@ -166,7 +166,7 @@ describe SHAInet::DFlash2 do
 
   it "replays the draft backbone at new positions across ring wrap and rewind", tags: "perf" do
     dir = ENV["DFLASH2_DIR"]?
-    pending! "set DFLASH2_DIR and SHAINET_QWEN4_GRAPHS=1" unless dir && SHAInet::CUDA.draft_graph?(2048)
+    pending! "set DFLASH2_DIR with CUDA graph replay available" unless dir && SHAInet::CUDA.draft_graph?(2048)
     SHAInet::CUDA.draft_graph?(1016).should be_false
     flash = SHAInet::DFlash2.load(dir)
     rng = Random.new(337)

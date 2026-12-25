@@ -1263,7 +1263,7 @@ module SHAInet
     # "1" retains the original FP32 device path. "ordered" mirrors the
     # host's mixed-precision reductions for short windows.
     @@ple_decode : Bool = ENV["SHAINET_QWEN4_PLE_DECODE"]? == "1"
-    @@ple_ordered : Bool = ENV["SHAINET_QWEN4_PLE_DECODE"]? == "ordered"
+    @@ple_ordered : Bool = ENV.fetch("SHAINET_QWEN4_PLE_DECODE", "ordered") == "ordered"
 
     private def ple_projections(p : PLE, emb : SimpleMatrix) : {CudaMatrix, CudaMatrix}
       emb_d = dbuf(:ple_emb, emb.rows, emb.cols)

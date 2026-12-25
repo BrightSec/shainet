@@ -9,7 +9,7 @@ module SHAInet
     # The backbone always predicts a full block. For less predictable agent
     # output, verifying a shorter prefix costs less work on rejected rows.
     DEFAULT_K = 3
-    @@adaptive : Bool = ENV["SHAINET_DFLASH2_ADAPTIVE"]? == "1"
+    @@adaptive : Bool = ENV.fetch("SHAINET_DFLASH2_ADAPTIVE", "1") == "1"
 
     def self.adaptive?(max_drafts : Int32) : Bool
       @@adaptive && max_drafts == 3 && CUDA.dflash2_adaptive_available?

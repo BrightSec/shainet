@@ -30,12 +30,13 @@ module SHAInet
     @@draft_capture : DraftCapture?
     @@draft_replay : DraftReplay?
     @@graphs_checked = false
-    @@graphs_enabled : Bool = ENV["SHAINET_QWEN4_GRAPHS"]? == "1"
+    @@graphs_enabled : Bool = ENV.fetch("SHAINET_QWEN4_GRAPHS", "1") == "1"
 
     def qwen4_graphs? : Bool
       return false unless @@graphs_enabled
       {% if flag?(:enable_cuda) %}
         unless @@graphs_checked
+          return false unless fully_available?
           @@graph_launch = load_kernel_proc("shainet_graph_launch", GraphLaunch)
           @@graph_destroy = load_kernel_proc("shainet_graph_destroy", GraphDestroy)
           @@gdn_capture = load_kernel_proc("qwen4_gdn_capture", GDNCapture)
