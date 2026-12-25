@@ -616,7 +616,7 @@ void rope_forward_rows(float* x, const float* inv_freq, int base_pos,
 }
 
 __global__ void head_rmsnorm_rows_kernel(float* x, const float* gamma, int rows,
-                                        int heads, int head_dim, float eps) {
+                                        int heads, int head_dim, float eps, const float* gate = nullptr) {
     extern __shared__ float sdata[];
     int head = blockIdx.x;
     int r = blockIdx.y;
@@ -638,7 +638,9 @@ __global__ void head_rmsnorm_rows_kernel(float* x, const float* gamma, int rows,
 
     float inv = 1.0f / sqrtf(sdata[0] / (float)head_dim + eps);
     for (int j = threadIdx.x; j < head_dim; j += blockDim.x) {
-        row[j] = row[j] * inv * gamma[j];
+        float value = row[j] * inv * gamma[j];
+        if (gate) value *= 1.0f / (1.0f + __expf(-gate[(size_t)r * stride + head * head_dim + j]));
+        row[j] = value;
     }
 }
 
@@ -4552,6 +4554,14 @@ __global__ void gemv_q6k_kernel(const float* __restrict__ x,
 //
 // Both ranges are structural rather than clamped: alpha lands in (0,1) for any real a_log and any
 // dt > 0, which is what keeps the recurrent state bounded over a long context.
+__device__ __forceinline__ void gdn_gate(float& alpha, float& beta, float ap, float bp, float a_log, float bias) {
+    float x = ap + bias;
+    // log1p(exp(x)), guarded: above ~20 the function is x to fp32 precision and exp overflows.
+    float sp = (x > 20.0f) ? x : log1pf(__expf(x));
+    alpha = __expf(-__expf(a_log) * sp);
+    beta = 1.0f / (1.0f + __expf(-bp));
+}
+
 __global__ void gdn_gates_kernel(float* __restrict__ alpha, float* __restrict__ beta,
                                  const float* __restrict__ a_proj,
                                  const float* __restrict__ b_proj,
@@ -4562,11 +4572,7 @@ __global__ void gdn_gates_kernel(float* __restrict__ alpha, float* __restrict__ 
     if (idx >= seq * heads) return;
     int h = idx % heads;
 
-    float x = a_proj[idx] + dt_bias[h];
-    // log1p(exp(x)), guarded: above ~20 the function is x to fp32 precision and exp overflows.
-    float sp = (x > 20.0f) ? x : log1pf(__expf(x));
-    alpha[idx] = __expf(-__expf(a_log[h]) * sp);
-    beta[idx] = 1.0f / (1.0f + __expf(-b_proj[idx]));
+    gdn_gate(alpha[idx], beta[idx], a_proj[idx], b_proj[idx], a_log[h], dt_bias[h]);
 }
 
 // Short causal depthwise convolution over the sequence, per channel.

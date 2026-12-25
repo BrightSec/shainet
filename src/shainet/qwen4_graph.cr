@@ -81,7 +81,7 @@ module SHAInet
       @@draft_replay.not_nil!.call(exec, scratch, pos) != 0 || raise "DFlash2 graph launch failed"
     end
 
-    # Each block owns at most one executable. Recheck addresses because
+    # One executable per scratch slot. Recheck addresses because
     # a reset, a different verify width or a prefill can replace buffers.
     class GDNGraph
       @exec = Pointer(Void).null

@@ -115,8 +115,12 @@ describe "Gated DeltaNet verify and commit" do
     blk.w_v = weight.call(2048, 4096)
     blk.w_gate = weight.call(2048, 4096)
     blk.w_o = weight.call(4096, 2048)
-    blk.w_alpha = SHAInet::SimpleMatrix.new(2048, 32, 0.01_f32).to_cuda
-    blk.w_beta = SHAInet::SimpleMatrix.new(2048, 32, -0.02_f32).to_cuda
+    # Distinct gate weights expose head or chunk swaps in the fused reduction.
+    gates = SHAInet::SimpleMatrix.new(2048, 32)
+    gates.data.map! { ((rng.rand - 0.5) * 0.04).to_f32 }
+    blk.w_alpha = gates.to_cuda
+    gates.data.map! { ((rng.rand - 0.5) * 0.04).to_f32 }
+    blk.w_beta = gates.to_cuda
     {blk.conv_q, blk.conv_k, blk.conv_v}.each { |c| c.weight.data.map! { (rng.rand - 0.5).to_f32 } }
     run = ->(x : SHAInet::CudaMatrix) do
       SHAInet::GGUFMatrix.with_decode_rows { blk.mix_device(x).not_nil!.to_flat_array }
@@ -124,7 +128,7 @@ describe "Gated DeltaNet verify and commit" do
     prev = SHAInet::GatedDeltaNetBlock.verify?
     begin
       SHAInet::GatedDeltaNetBlock.verify = true
-      {4, 8, 4}.each do |rows|
+      {4, 2, 8, 4}.each do |rows|
         x = SHAInet::CudaMatrix.new(rows, 2048)
         x.raw_data.map! { (rng.rand - 0.5).to_f32 }
         x.mark_host_modified!
@@ -132,12 +136,14 @@ describe "Gated DeltaNet verify and commit" do
         # recurrence inputs by committing the same prefix from the same state.
         expected = run.call(x)
         initial = blk.snapshot_state
-        blk.commit_verify!(2)
+        keep = rows == 2 ? 1 : 2
+        blk.commit_verify!(keep)
         committed = blk.snapshot_state
         blk.restore_state!(initial)
         run.call(x).should eq(expected)
-        blk.@verify_graph.not_nil!.@exec.null?.should be_false
-        blk.commit_verify!(2)
+        graph = rows == 2 ? blk.@verify_pair_graph : blk.@verify_graph
+        graph.not_nil!.@exec.null?.should be_false
+        blk.commit_verify!(keep)
         actual = blk.snapshot_state
         actual.dev_state.should eq(committed.dev_state)
         actual.conv_devs.should eq(committed.conv_devs)

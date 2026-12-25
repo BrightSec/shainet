@@ -325,7 +325,8 @@ CUDA libraries. Programmatic `Network#draft_tokens` calls
 remain fixed-width unless passed `adaptive: true`.
 
 CUDA Graphs replay the draft backbone beyond 1,016 cached tokens and Qwen4's
-Q5_K recurrent mixer on four- and eight-row verification passes by default.
+Q5_K recurrent mixer on two-, four- and eight-row verification passes by default.
+Adaptive verification keeps separate graphs for two and four rows.
 `SHAINET_QWEN4_GRAPHS=0` restores ordinary launches. Unsupported shapes,
 older kernel libraries and failed captures also use ordinary launches.
 Rebuild the CUDA library and the agent or server to pick up the new defaults.

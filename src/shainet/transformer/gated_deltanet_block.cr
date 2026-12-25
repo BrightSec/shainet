@@ -296,6 +296,7 @@ module SHAInet
     @verify_bufs = {} of Symbol => CudaMatrix
     @verify_pair = {} of Symbol => CudaMatrix
     @verify_graph : CUDA::GDNGraph?
+    @verify_pair_graph : CUDA::GDNGraph?
 
     # This block's own buffer for `role` during a verify pass (the shared resident buffers are
     # overwritten by the next block).
@@ -473,7 +474,7 @@ module SHAInet
 
     private def verify_graph(x : CudaMatrix, wa : CudaMatrix, wb : CudaMatrix) : CudaMatrix?
       rows = x.rows
-      return unless (rows == 4 || rows == 8) && @sigmoid_out_gate && @k_head_tiled && @conv_kernel == 4 &&
+      return unless (rows == 2 || rows == 4 || rows == 8) && @sigmoid_out_gate && @k_head_tiled && @conv_kernel == 4 &&
                     x.cols == 2048 && @d_model == 2048 && @num_k_heads == 16 && @num_v_heads == 32 &&
                     @head_k == 128 && @head_v == 128 && wa.rows == 2048 && wb.rows == 2048 && wa.cols == 32 && wb.cols == 32
       return unless q5_inputs? && q5_weight?(@w_o, 4096, 2048)
@@ -498,7 +499,11 @@ module SHAInet
         verify_buf(:bd, rows, 32).device_ptr.not_nil!.address, verify_buf(:od, rows, 4096).device_ptr.not_nil!.address,
         result.device_ptr.not_nil!.address,
       ]
-      graph = @verify_graph ||= CUDA::GDNGraph.new
+      graph = if rows == 2
+                @verify_pair_graph ||= CUDA::GDNGraph.new
+              else
+                @verify_graph ||= CUDA::GDNGraph.new
+              end
       return unless graph.run(pointers, rows, @eps.to_f32)
       @verify_rows = rows
       result.mark_device_dirty!
