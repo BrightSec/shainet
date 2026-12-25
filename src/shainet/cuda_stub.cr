@@ -277,6 +277,10 @@ module SHAInet
       false
     end
 
+    def mmq_decode_grouped(*args) : Bool
+      false
+    end
+
     def mmq_gemm_grouped(*args) : Bool
       false
     end

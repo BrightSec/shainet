@@ -42,6 +42,53 @@ private def build_q6k_block : Bytes
 end
 
 describe "batched k-quant matmul" do
+  it "decodes interleaved MoE projections into the same padded slots as separate launches", tags: "cuda" do
+    pending! "no grouped MMQ kernels" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.mmq_grouped_available?
+    rng = Random.new(235)
+    n, k, slots = 9, 512, 3
+    size = n * k
+    values = slots * size
+    # Compare all three buffers as bytes, including unused scale/offset padding.
+    buffers = Array.new(2) { SHAInet::CudaMatrix.new(1, values // 4 + values // 16 + values // 32) }
+    begin
+      SHAInet::GGUFMatrix::MMQ_TYPES.each do |type|
+        bs, _ = SHAInet::GGUF::BLOCK_SIZE[type]
+        stride = size // 256 * bs
+        raw = rng.random_bytes(slots * stride)
+        (slots * size // 256).times do |i|
+          f16(0x2000_u16, raw, i * bs)
+          f16(0x2100_u16, raw, i * bs + 2) if type.q4_k?
+        end
+        weight = SHAInet::GGUFMatrix.new(k, n * slots, type, raw.to_unsafe, raw.size)
+        begin
+          ptrs = Array.new(3 * slots) { |i| weight.dev_ptr + (i // 3 + i % 3) % slots * stride }
+          buffers.each_with_index do |buf, i|
+            buf.zero!
+            q = buf.device_ptr.not_nil!.as(Pointer(Int8))
+            scales = (q + values).as(Pointer(Float32))
+            offsets = scales + values // 16
+            if i == 0
+              slots.times do |s|
+                SHAInet::CUDA.mmq_decode_rows(type.value.to_i32, ptrs[3 * s + 1], q + s * size,
+                  scales + s * size // 16, offsets + s * size // 32, 0, n, k).should be_true
+              end
+            else
+              SHAInet::CUDA.mmq_decode_grouped(type.value.to_i32, ptrs.to_unsafe + 1,
+                q, scales, offsets, slots, n, k).should be_true
+            end
+            buf.sync_from_device!
+          end
+          a, b = buffers.map { |buf| Bytes.new(buf.raw_data.to_unsafe.as(UInt8*), buf.cols * 4) }
+          a.should eq(b)
+        ensure
+          weight.free!
+        end
+      end
+    ensure
+      buffers.each(&.free!)
+    end
+  end
+
   {"Q4_K" => 144, "Q6_K" => 210}.each do |kind, bs|
     it "host M>1 agrees with M=1 for #{kind}" do
       pending! "CPU kernels not loaded" unless SHAInet::CPUKernels.available?

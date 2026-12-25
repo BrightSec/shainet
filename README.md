@@ -233,6 +233,16 @@ During prefill, device routing returns just the eight selected logits and IDs
 per token. The host still normalizes them and groups tokens by expert. Grouped
 MoE uploads uncached pinned weights directly; mmap weights still use staging
 buffers. `SHAINET_MOE_DIRECT_PREFILL=0` restores packed host copies.
+For groups of 2–32 experts, CUDA unpacks each projection's weights in one
+launch. `SHAINET_MOE_BATCH_DECODE=0` restores per-expert unpacking, also
+used for larger groups and older kernel libraries. This affects prefill,
+not token generation.
+
+Qwen4 prefill also shares Q8 weights and activations across four input rows
+and four output columns in the hyper-connection projections. Set
+`SHAINET_QWEN4_HC_PREFILL=0` to use the previous kernels. Rebuild with
+`./build_cuda_kernels.sh` and recompile the agent or server for both changes.
+
 Text-only sparse prefill selects attention blocks on the GPU for up to 4096
 query rows at a time. `SHAINET_QWEN4_QSA_PREFILL=0` forces host selection.
 Older CUDA libraries fall back to host selection for both operations.

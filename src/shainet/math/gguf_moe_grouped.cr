@@ -20,6 +20,7 @@ module SHAInet
     # SHAINET_MOE_GROUPED=0 keeps prefill on one GEMM chain per expert, for A/B runs.
     @@enabled : Bool = ENV.fetch("SHAINET_MOE_GROUPED", "1") != "0"
     @@direct : Bool = ENV.fetch("SHAINET_MOE_DIRECT_PREFILL", "1") != "0"
+    @@batch_decode : Bool = ENV.fetch("SHAINET_MOE_BATCH_DECODE", "1") != "0"
 
     def enabled? : Bool
       @@enabled
@@ -292,9 +293,12 @@ module SHAInet
       wo_stride = n.to_i64 * nb
       type = types[part]
       Profile.measure("ffn.grouped_decode") do
-        n_slots.times do |s|
-          CUDA.mmq_decode_rows(type.value.to_i32, ptrs[s * 3 + part], @@wq + s * wq_stride, @@ws + s * ws_stride,
-            @@wo + s * wo_stride, 0, n, k) || raise "grouped MoE: no int8 decode for #{type}"
+        unless @@batch_decode && n_slots > 1 && CUDA.mmq_decode_grouped(type.value.to_i32, ptrs.to_unsafe + part,
+                 @@wq, @@ws, @@wo, n_slots, n, k)
+          n_slots.times do |s|
+            CUDA.mmq_decode_rows(type.value.to_i32, ptrs[s * 3 + part], @@wq + s * wq_stride, @@ws + s * ws_stride,
+              @@wo + s * wo_stride, 0, n, k) || raise "grouped MoE: no int8 decode for #{type}"
+          end
         end
       end
       s16 = GGUFMatrix::MMQ_S16_TYPES.includes?(type)
