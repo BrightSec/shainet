@@ -994,12 +994,66 @@ __global__ void gemm_q8_f32_kernel(const float* __restrict__ x,
     if (tid == 0) y[(long)m * N + n] = sdata[0];
 }
 
+extern "C++" {
+// Qwen4's hyper-connection down projection. Reuse one weight load across
+// rows without changing the 256 partial sums or their reduction order.
+template<int Rows, int Threads>
+__global__ void qwen4_hc_q8_kernel(const float* __restrict__ x, const signed char* __restrict__ q,
+                                    const float* __restrict__ scales, float* __restrict__ y, int n) {
+    constexpr int K = 8192, Parts = 256 / Threads;
+    static_assert(Threads == 128 || Threads == 256, "preserve the scalar reduction tree");
+    const int c = blockIdx.x, r = blockIdx.y * Rows, t = threadIdx.x;
+    float acc[Rows][Parts] = {};
+    #pragma unroll (Rows == 8 ? 1 : 4)
+    for (int b = 0; b < K; b += 256) {
+        #pragma unroll
+        for (int j = 0; j < Parts; ++j) {
+            const int k = b + t + j * Threads;
+            const float v = q[c * K + k], s = scales[(c * K + k) / Q8_BLK];
+            #pragma unroll
+            for (int i = 0; i < Rows; ++i) acc[i][j] += v * x[(long)(r + i) * K + k] * s;
+        }
+    }
+    __shared__ float tmp[Rows][Threads];
+    #pragma unroll
+    for (int i = 0; i < Rows; ++i) {
+        if (Parts == 2) acc[i][0] += acc[i][Parts - 1];
+        tmp[i][t] = acc[i][0];
+    }
+    #pragma unroll
+    for (int stride = Threads / 2; stride > 32; stride /= 2) {
+        __syncthreads();
+        if (t < stride) {
+            #pragma unroll
+            for (int i = 0; i < Rows; ++i) tmp[i][t] += tmp[i][t + stride];
+        }
+    }
+    __syncthreads();
+    if (t < 32) {
+        #pragma unroll
+        for (int i = 0; i < Rows; ++i) {
+            float v = tmp[i][t] + tmp[i][t + 32];
+            for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
+            if (!t) y[(r + i) * n + c] = v;
+        }
+    }
+}
+} // extern "C++"
+
 void gemm_q8_f32(const float* x, const signed char* q, const float* scales,
                  float* y, int M, int N, int K) {
-    int threads = 256;
-    dim3 grid(N, M);
-    size_t shmem = threads * sizeof(float);
-    gemm_q8_f32_kernel<<<grid, threads, shmem>>>(x, q, scales, y, M, N, K);
+    const bool hc = K == 8192 && (N == 260 || N == 256);
+    if (hc && M >= 8) {
+        const int groups = M / 8;
+        qwen4_hc_q8_kernel<8, 128><<<dim3(N, groups), 128>>>(x, q, scales, y, N);
+        x += (long)groups * 8 * K;
+        y += (long)groups * 8 * N;
+        M %= 8;
+    }
+    if (hc && M == 4) qwen4_hc_q8_kernel<4, 256><<<N, 256>>>(x, q, scales, y, N);
+    else if (hc && M == 3) qwen4_hc_q8_kernel<3, 256><<<N, 256>>>(x, q, scales, y, N);
+    else if (hc && M == 2) qwen4_hc_q8_kernel<2, 256><<<N, 256>>>(x, q, scales, y, N);
+    else if (M > 0) gemm_q8_f32_kernel<<<dim3(N, M), 256, 256 * sizeof(float)>>>(x, q, scales, y, M, N, K);
     // Avoid a full device sync on every projection/lm_head call. Callers read
     // results back via a default-stream D2H memcpy, which is ordered after this
     // kernel and provides the needed synchronization. Just surface launch errors.
@@ -5204,6 +5258,8 @@ void gemv_q5k(const float* x, const unsigned char* w, float* y, int M, int N, in
     dim3 grid((N + warps - 1) / warps, M);
     if (M == 4 || M == 8)
         gemv_q5k_kernel<4><<<dim3(grid.x, M / 4), threads>>>(x, w, y, M, N, K);
+    else if (M == 3)
+        gemv_q5k_kernel<3><<<grid.x, threads>>>(x, w, y, M, N, K);
     else if (M == 2)
         gemv_q5k_kernel<2><<<grid.x, threads>>>(x, w, y, M, N, K);
     else
@@ -5267,7 +5323,9 @@ void gemv_q6k(const float* x, const unsigned char* w, float* y, int M, int N, in
             gemv_q6k_kernel<4, 2048><<<batch, threads>>>(x, w, y, M, N, K);
         else
             gemv_q6k_kernel<4><<<batch, threads>>>(x, w, y, M, N, K);
-    } else if (M == 2)
+    } else if (M == 3)
+        gemv_q6k_kernel<3><<<grid.x, threads>>>(x, w, y, M, N, K);
+    else if (M == 2)
         gemv_q6k_kernel<2><<<grid.x, threads>>>(x, w, y, M, N, K);
     else
         gemv_q6k_kernel<1><<<grid, threads>>>(x, w, y, M, N, K);
