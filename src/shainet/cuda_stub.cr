@@ -74,8 +74,11 @@ module SHAInet
       Pointer(Void).null
     end
 
-    def event_create : Pointer(Void)
+    def event_create(*, blocking : Bool = false) : Pointer(Void)
       Pointer(Void).null
+    end
+
+    def event_destroy(event : Pointer(Void))
     end
 
     {% for name in %w[event_record event_synchronize stream_wait_event memcpy_async] %}

@@ -39,6 +39,7 @@ struct PredictScratch {
     BF gate[Block * Intermediate], up[Block * Intermediate], selector[(Block - 1) * Rank];
     float2 angles[Block * Dim / 2];
     float query[Block * Width], key[Block * KV], value[Block * KV];
+    int position;
 };
 
 constexpr size_t DataBytes = 8u << 20, BlasBytes = 24u << 20;
@@ -155,8 +156,9 @@ __global__ void normalize(const BF* x, const BF* weight, BF* out,
     }
 }
 
-__global__ void rotary_table(float2* table, int start) {
+__global__ void rotary_table(float2* table, int start, int* position = nullptr) {
     const int i = threadIdx.x;
+    if (position && !blockIdx.x && !i) *position = start;
     const float freq = 1.f / powf(10000000.f, i * (2.f / Dim));
     float s, c;
     sincosf(float(start + blockIdx.x) * freq, &s, &c);
@@ -206,7 +208,8 @@ __device__ inline float4 load_head(const float* ring, const float* draft,
 // One block per query head; the 2048-token window includes this query.
 // Warp lanes span the head in float4s. Scores never go to global memory.
 __global__ void attend(const float* ring, const float* query, const float* key,
-                       const float* value, int pos, BF* out) {
+                       const float* value, const int* position, BF* out) {
+    const int pos = *position;
     __shared__ float scores[Window];
     __shared__ __align__(16) float partial[32][Dim];
     int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, warps = blockDim.x / 32;
@@ -290,49 +293,87 @@ extern "C" int dflash2_commit(void* blas, const void* const* weights, const floa
     return cudaGetLastError() == cudaSuccess;
 }
 
+namespace shainet_dflash2 {
+static bool prediction_inputs(const void* const* weights, const float* emb, const float* kv,
+                              float* hidden, float* selector) {
+    if (!weights || !weights[0] || !emb || !kv || !hidden || !selector) return false;
+    for (int i = FirstLayer; i <= FinalNorm; ++i) if (!weights[i]) return false;
+    return true;
+}
+
+static int predict(Blas& mm, const void* const* weights, const float* emb, const float* kv,
+                   PredictScratch* s, float* hidden, float* selector, int threads, cudaStream_t stream) {
+    pack<<<Block * Width / 256, 256, 0, stream>>>(emb, s->residual);
+    normalize<false><<<Block, 256, 0, stream>>>(s->residual, bf(weights[FirstLayer + InputNorm]), s->norm);
+    for (int l = 0; l < Layers; ++l) {
+        auto w = weights + FirstLayer + l * LayerStride;
+        if (!mm.linear(w[AttnKernel], s->norm, s->delta, Block, Width, Coeffs)) return 0;
+        prepare<<<Block * Width / 256, 256, 0, stream>>>(s->norm, bf(w[AttnBase]), s->delta, s->input);
+        if (!mm.linear(w[QProj], s->input, s->q, Block, Width, Width) ||
+            !mm.linear(w[KProj], s->input, s->k, Block, Width, KV) ||
+            !mm.linear(w[VProj], s->input, s->v, Block, Width, KV)) return 0;
+        rotate<false><<<dim3(KVHeads + Heads, Block), 32, 0, stream>>>(
+            s->k, s->v, bf(w[KNorm]), s->angles, s->key, s->value, 0,
+            s->q, bf(w[QNorm]), s->query);
+        attend<<<Block * Heads, threads, 0, stream>>>(kv + l * 2 * Plane, s->query, s->key,
+                                                     s->value, &s->position, s->attention);
+        if (!mm.linear(w[OProj], s->attention, s->projected, Block, Width, Width)) return 0;
+        normalize<true><<<Block, 256, 0, stream>>>(s->projected, bf(w[PostNorm]), s->norm,
+                                        s->residual, bf(w[AttnBase]), s->delta);
+
+        if (!mm.linear(w[MlpKernel], s->norm, s->delta, Block, Width, Coeffs)) return 0;
+        prepare<<<Block * Width / 256, 256, 0, stream>>>(s->norm, bf(w[MlpBase]), s->delta, s->input);
+        if (!mm.linear(w[Gate], s->input, s->gate, Block, Width, Intermediate) ||
+            !mm.linear(w[Up], s->input, s->up, Block, Width, Intermediate)) return 0;
+        swiglu<<<Block * Intermediate / 256, 256, 0, stream>>>(s->gate, s->up);
+        if (!mm.linear(w[Down], s->gate, s->projected, Block, Intermediate, Width)) return 0;
+        const BF* next = bf(l + 1 == Layers ? weights[FinalNorm] : w[LayerStride + InputNorm]);
+        normalize<true><<<Block, 256, 0, stream>>>(s->projected, next, s->norm, s->residual,
+                                        bf(w[MlpBase]), s->delta);
+    }
+    if (!mm.linear(weights[0], s->norm + Width, s->selector, Block - 1, Width, Rank)) return 0;
+    unpack<<<(Block - 1) * Width / 256, 256, 0, stream>>>(s->norm, s->selector, hidden, selector);
+    return cudaGetLastError() == cudaSuccess;
+}
+} // namespace shainet_dflash2
+
 extern "C" int dflash2_predict(void* blas, const void* const* weights, const float* emb,
                     const float* kv, void* scratch, float* hidden, float* selector, int pos) {
     using namespace shainet_dflash2;
-    if (!weights || !weights[0] || !emb || !kv || !hidden || !selector ||
-        pos < 0 || pos > INT_MAX - Block) return 0;
-    for (int i = FirstLayer; i <= FinalNorm; ++i) if (!weights[i]) return 0;
+    if (pos < 0 || pos > INT_MAX - Block || !prediction_inputs(weights, emb, kv, hidden, selector)) return 0;
     Blas mm(blas, scratch);
     if (!mm.ready) return 0;
     auto s = static_cast<PredictScratch*>(scratch);
     int threads = pos + Block <= 256 ? 128 : pos + Block <= 512 ? 256 :
                   pos + Block <= 1024 ? 512 : 1024;
-    rotary_table<<<Block, Dim / 2>>>(s->angles, pos);
-    pack<<<Block * Width / 256, 256>>>(emb, s->residual);
-    normalize<false><<<Block, 256>>>(s->residual, bf(weights[FirstLayer + InputNorm]), s->norm);
-    for (int l = 0; l < Layers; ++l) {
-        auto w = weights + FirstLayer + l * LayerStride;
-        if (!mm.linear(w[AttnKernel], s->norm, s->delta, Block, Width, Coeffs)) return 0;
-        prepare<<<Block * Width / 256, 256>>>(s->norm, bf(w[AttnBase]), s->delta, s->input);
-        if (!mm.linear(w[QProj], s->input, s->q, Block, Width, Width) ||
-            !mm.linear(w[KProj], s->input, s->k, Block, Width, KV) ||
-            !mm.linear(w[VProj], s->input, s->v, Block, Width, KV)) return 0;
-        rotate<false><<<dim3(KVHeads + Heads, Block), 32>>>(
-            s->k, s->v, bf(w[KNorm]), s->angles, s->key, s->value, pos,
-            s->q, bf(w[QNorm]), s->query);
-        attend<<<Block * Heads, threads>>>(kv + l * 2 * Plane, s->query, s->key,
-                                          s->value, pos, s->attention);
-        if (!mm.linear(w[OProj], s->attention, s->projected, Block, Width, Width)) return 0;
-        normalize<true><<<Block, 256>>>(s->projected, bf(w[PostNorm]), s->norm,
-                                        s->residual, bf(w[AttnBase]), s->delta);
+    rotary_table<<<Block, Dim / 2>>>(s->angles, pos, &s->position);
+    return predict(mm, weights, emb, kv, s, hidden, selector, threads, nullptr);
+}
 
-        if (!mm.linear(w[MlpKernel], s->norm, s->delta, Block, Width, Coeffs)) return 0;
-        prepare<<<Block * Width / 256, 256>>>(s->norm, bf(w[MlpBase]), s->delta, s->input);
-        if (!mm.linear(w[Gate], s->input, s->gate, Block, Width, Intermediate) ||
-            !mm.linear(w[Up], s->input, s->up, Block, Width, Intermediate)) return 0;
-        swiglu<<<Block * Intermediate / 256, 256>>>(s->gate, s->up);
-        if (!mm.linear(w[Down], s->gate, s->projected, Block, Intermediate, Width)) return 0;
-        const BF* next = bf(l + 1 == Layers ? weights[FinalNorm] : w[LayerStride + InputNorm]);
-        normalize<true><<<Block, 256>>>(s->projected, next, s->norm, s->residual,
-                                        bf(w[MlpBase]), s->delta);
-    }
-    if (!mm.linear(weights[0], s->norm + Width, s->selector, Block - 1, Width, Rank)) return 0;
-    unpack<<<(Block - 1) * Width / 256, 256>>>(s->norm, s->selector, hidden, selector);
-    return cudaGetLastError() == cudaSuccess;
+extern "C" cudaGraphExec_t dflash2_predict_capture(void* blas, const void* const* weights,
+                    const float* emb, const float* kv, void* scratch, float* hidden, float* selector) {
+    using namespace shainet_dflash2;
+    if (!prediction_inputs(weights, emb, kv, hidden, selector)) return nullptr;
+    return shainet_graph::capture([&](cudaStream_t stream) {
+        Blas mm(blas, scratch);
+        if (!mm.ready) return false;
+        // Setting the cuBLAS stream resets its workspace. Rebind our own
+        // scratch so the graph never refers to a borrowed handle's pool.
+        if (cublasSetStream(mm.handle, stream) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetWorkspace(mm.handle, static_cast<char*>(scratch) + DataBytes, BlasBytes)
+                != CUBLAS_STATUS_SUCCESS) return false;
+        return predict(mm, weights, emb, kv, static_cast<PredictScratch*>(scratch),
+                       hidden, selector, 1024, stream) != 0;
+    });
+}
+
+extern "C" int dflash2_predict_replay(cudaGraphExec_t exec, void* scratch, int pos) {
+    using namespace shainet_dflash2;
+    if (!exec || !scratch || pos <= 1024 - Block || pos > INT_MAX - Block) return 0;
+    auto s = static_cast<PredictScratch*>(scratch);
+    // Refresh both dynamic inputs before launching the position-independent graph.
+    rotary_table<<<Block, Dim / 2>>>(s->angles, pos, &s->position);
+    return cudaGetLastError() == cudaSuccess && shainet_graph_launch(exec);
 }
 
 #endif // SHAINET_DFLASH2_BACKBONE_CUH

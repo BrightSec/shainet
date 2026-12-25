@@ -300,6 +300,20 @@ when the target rejects early. Try 7 on predictable output and compare
 both drafters. Unset `SHAINET_DFLASH2` to return to MTP; do not set both
 `SHAINET_MTP` and `SHAINET_DFLASH2`.
 
+Two optional settings reduce CPU work during DFlash 2 decode:
+
+- `SHAINET_QWEN4_GRAPHS=1` replays CUDA Graphs for the draft backbone beyond
+  1,016 cached tokens and Qwen4's Q5_K recurrent mixer on four- and eight-row
+  verification passes. Other shapes, older kernel libraries and failed captures
+  use ordinary launches. Rebuild both the CUDA library and the agent.
+- `SHAINET_QWEN4_BLOCKING_WAIT=1` lets the CPU sleep instead of spinning
+  before reading draft IDs, verified hidden rows and shortlisted scores.
+  It works independently of graphs and can add a little wake-up latency.
+
+Both default off. On an RTX 4090 Laptop, graphs reduced time spent submitting
+the recurrent mixer but did not consistently improve tokens per second.
+Enable both to reduce CPU use rather than to maximize throughput.
+
 The selector proposes a greedy path through 16 candidates per position.
 The target still samples each row using its own settings and accepts only
 matching tokens, not the selector's probabilities. This is not the sampling

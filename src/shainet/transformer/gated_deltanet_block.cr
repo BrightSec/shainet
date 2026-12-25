@@ -1,3 +1,5 @@
+require "../qwen4_graph"
+
 module SHAInet
   # A Gated DeltaNet token-mixer block: the linear-attention layer type in a qwen3_5 hybrid
   # stack, standing in for LlamaBlock wherever layer_types says "linear_attention".
@@ -292,6 +294,7 @@ module SHAInet
     # Rows the last verify pass left uncommitted (0 when there is nothing pending).
     getter verify_rows : Int32 = 0
     @verify_bufs = {} of Symbol => CudaMatrix
+    @verify_graph : CUDA::GDNGraph?
 
     # This block's own buffer for `role` during a verify pass (the shared resident buffers are
     # overwritten by the next block).
@@ -446,6 +449,45 @@ module SHAInet
         @w_alpha.is_a?(CudaMatrix) && @w_beta.is_a?(CudaMatrix)
     end
 
+    private def graph_weight?(weight, rows, cols)
+      weight.is_a?(GGUFMatrix) && weight.ggml_type.q5_k? && weight.rows == rows && weight.cols == cols && !weight.dev_ptr.null?
+    end
+
+    private def verify_graph(x : CudaMatrix, wa : CudaMatrix, wb : CudaMatrix) : CudaMatrix?
+      rows = x.rows
+      return unless (rows == 4 || rows == 8) && @sigmoid_out_gate && @k_head_tiled && @conv_kernel == 4 &&
+                    x.cols == 2048 && @d_model == 2048 && @num_k_heads == 16 && @num_v_heads == 32 &&
+                    @head_k == 128 && @head_v == 128 && wa.rows == 2048 && wb.rows == 2048 && wa.cols == 32 && wb.cols == 32
+      return unless graph_weight?(@w_q, 2048, 2048) && graph_weight?(@w_k, 2048, 2048) &&
+                    graph_weight?(@w_v, 2048, 4096) && graph_weight?(@w_gate, 2048, 4096) && graph_weight?(@w_o, 4096, 2048)
+
+      x.sync_to_device!("gdn_graph") unless x.device_dirty?
+      result = resident_buf(:rd, rows, 2048)
+      # Matches the slot order in qwen4_gdn_capture. Only verify buffers are
+      # needed by commit_verify!; gate and result can use the shared scratch.
+      pointers = StaticArray[
+        x.device_ptr.not_nil!.address,
+        @w_q.as(GGUFMatrix).dev_ptr.address, @w_k.as(GGUFMatrix).dev_ptr.address,
+        @w_v.as(GGUFMatrix).dev_ptr.address, @w_gate.as(GGUFMatrix).dev_ptr.address, @w_o.as(GGUFMatrix).dev_ptr.address,
+        wa.device_ptr.not_nil!.address, wb.device_ptr.not_nil!.address,
+        conv_state_dev(:q, 2048).address, conv_state_dev(:k, 2048).address, conv_state_dev(:v, 4096).address,
+        conv_weight_dev(:q, @conv_q).address, conv_weight_dev(:k, @conv_k).address, conv_weight_dev(:v, @conv_v).address,
+        gate_param_dev(:a_log, @a_log).address, gate_param_dev(:dt_bias, @dt_bias).address,
+        ssm_gamma_dev.address, device_state.device_ptr.not_nil!.address,
+        verify_buf(:qd, rows, 2048).device_ptr.not_nil!.address, verify_buf(:kd, rows, 2048).device_ptr.not_nil!.address,
+        verify_buf(:vd, rows, 4096).device_ptr.not_nil!.address, resident_buf(:gd, rows, 4096).device_ptr.not_nil!.address,
+        verify_buf(:qc, rows, 2048).device_ptr.not_nil!.address, verify_buf(:kc, rows, 2048).device_ptr.not_nil!.address,
+        verify_buf(:vc, rows, 4096).device_ptr.not_nil!.address, verify_buf(:ad, rows, 32).device_ptr.not_nil!.address,
+        verify_buf(:bd, rows, 32).device_ptr.not_nil!.address, verify_buf(:od, rows, 4096).device_ptr.not_nil!.address,
+        result.device_ptr.not_nil!.address,
+      ]
+      graph = @verify_graph ||= CUDA::GDNGraph.new
+      return unless graph.run(pointers, rows, @eps.to_f32)
+      @verify_rows = rows
+      result.mark_device_dirty!
+      result
+    end
+
     # The mixer with a device input and a device output, so a caller already on the device does not
     # round-trip through the host to reach it.
     private def mix_resident_device(xd : CudaMatrix) : CudaMatrix?
@@ -463,6 +505,11 @@ module SHAInet
       v_dim = @num_v_heads * @head_v
       verify = @@verify
       raise "a verify pass needs the fused conv kernels" if verify && !CUDA.gdn_verify_kernels_available?
+      if verify && GGUFMatrix.decode_rows? && CUDA.qwen4_graphs?
+        if output = verify_graph(xd, wa, wb)
+          return output
+        end
+      end
       buf = ->(role : Symbol, rows : Int32, cols : Int32) { verify ? verify_buf(role, rows, cols) : resident_buf(role, rows, cols) }
 
       qd = buf.call(:qd, seq, k_dim)

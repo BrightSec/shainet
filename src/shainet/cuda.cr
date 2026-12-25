@@ -24,6 +24,7 @@ module SHAInet
       fun cudaMemcpy2DAsync(dst : Pointer(Void), dpitch : LibC::SizeT, src : Pointer(Void), spitch : LibC::SizeT,
                             width : LibC::SizeT, height : LibC::SizeT, kind : Int32, stream : Pointer(Void)) : Int32
       fun cudaEventCreateWithFlags(event : Pointer(Pointer(Void)), flags : UInt32) : Int32
+      fun cudaEventDestroy(event : Pointer(Void)) : Int32
       fun cudaEventRecord(event : Pointer(Void), stream : Pointer(Void)) : Int32
       fun cudaEventSynchronize(event : Pointer(Void)) : Int32
       fun cudaStreamWaitEvent(stream : Pointer(Void), event : Pointer(Void), flags : UInt32) : Int32
@@ -204,9 +205,14 @@ module SHAInet
     end
 
     # An event without timing (cudaEventDisableTiming). Null on failure.
-    def event_create : Pointer(Void)
+    def event_create(*, blocking : Bool = false) : Pointer(Void)
       e = Pointer(Void).null
-      LibCUDARuntime.cudaEventCreateWithFlags(pointerof(e), 2_u32).zero? ? e : Pointer(Void).null
+      flags = blocking ? 3_u32 : 2_u32 # cudaEventBlockingSync | cudaEventDisableTiming
+      LibCUDARuntime.cudaEventCreateWithFlags(pointerof(e), flags).zero? ? e : Pointer(Void).null
+    end
+
+    def event_destroy(event : Pointer(Void))
+      LibCUDARuntime.cudaEventDestroy(event) unless event.null?
     end
 
     def event_record(event : Pointer(Void), stream : Pointer(Void) = Pointer(Void).null) : Bool

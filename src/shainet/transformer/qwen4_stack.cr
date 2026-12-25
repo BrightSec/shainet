@@ -875,6 +875,7 @@ module SHAInet
       @dflash.try(&.commit(start, t, t)) unless GatedDeltaNetBlock.verify?
       @last_wide = to_host(res) if @keep_wide
       mixed, _ = hc_mix_device(@head, res, t)
+      @dflash.try(&.wait_for_result) if GatedDeltaNetBlock.verify?
       out_rows = to_host(mixed)
       tap("result_norm", out_rows.data)
       out_rows

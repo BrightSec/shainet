@@ -63,6 +63,66 @@ private def gdn_cos(a : Array(Float32), b : Array(Float32)) : Float64
 end
 
 describe "Gated DeltaNet verify and commit" do
+  it "replays Qwen4 verify with fresh inputs and commits only the accepted prefix", tags: "cuda" do
+    pending! "enable SHAINET_QWEN4_GRAPHS=1 with rebuilt kernels" unless SHAInet::CUDA.qwen4_graphs?
+    rng = Random.new(94)
+    blk = SHAInet::GatedDeltaNetBlock.new(2048, 1, 32, 16, 128, 128, 4, allocate: false)
+    blk.k_head_tiled = true
+    blk.sigmoid_out_gate = true
+    weight = ->(k : Int32, n : Int32) do
+      blocks = k * n // 256
+      data = rng.random_bytes(blocks * 176)
+      blocks.times do |i|
+        data[i * 176 + 1] = 0x10_u8
+        data[i * 176 + 3] = 0x10_u8
+      end
+      SHAInet::GGUFMatrix.new(k, n, SHAInet::GGUF::GGMLType::Q5_K, data.to_unsafe, data.size)
+    end
+    blk.w_q = weight.call(2048, 2048)
+    blk.w_k = weight.call(2048, 2048)
+    blk.w_v = weight.call(2048, 4096)
+    blk.w_gate = weight.call(2048, 4096)
+    blk.w_o = weight.call(4096, 2048)
+    blk.w_alpha = SHAInet::SimpleMatrix.new(2048, 32, 0.01_f32).to_cuda
+    blk.w_beta = SHAInet::SimpleMatrix.new(2048, 32, -0.02_f32).to_cuda
+    {blk.conv_q, blk.conv_k, blk.conv_v}.each { |c| c.weight.data.map! { (rng.rand - 0.5).to_f32 } }
+    run = ->(x : SHAInet::CudaMatrix) do
+      SHAInet::GGUFMatrix.with_decode_rows { blk.mix_device(x).not_nil!.to_flat_array }
+    end
+    prev = SHAInet::GatedDeltaNetBlock.verify?
+    begin
+      SHAInet::GatedDeltaNetBlock.verify = true
+      {4, 8, 4}.each do |rows|
+        x = SHAInet::CudaMatrix.new(rows, 2048)
+        x.raw_data.map! { (rng.rand - 0.5).to_f32 }
+        x.mark_host_modified!
+        # A new width warms up eagerly. Compare both output and pending
+        # recurrence inputs by committing the same prefix from the same state.
+        expected = run.call(x)
+        initial = blk.snapshot_state
+        blk.commit_verify!(2)
+        committed = blk.snapshot_state
+        blk.restore_state!(initial)
+        run.call(x).should eq(expected)
+        blk.@verify_graph.not_nil!.@exec.null?.should be_false
+        blk.commit_verify!(2)
+        actual = blk.snapshot_state
+        actual.dev_state.should eq(committed.dev_state)
+        actual.conv_devs.should eq(committed.conv_devs)
+        x.raw_data.map! { (rng.rand - 0.5).to_f32 }
+        x.mark_host_modified!
+        fresh = run.call(x)
+        fresh.should_not eq(expected)
+        # Replacing the shared output scratch must invalidate the binding.
+        SHAInet::GatedDeltaNetBlock.release_resident_buffers!
+        run.call(x).should eq(fresh)
+        x.free!
+      end
+    ensure
+      SHAInet::GatedDeltaNetBlock.verify = prev
+    end
+  end
+
   it "commits exactly the kept rows", tags: "cuda" do
     pending! "no CUDA" unless SHAInet::CUDA.fully_available?
     pending! "no verify kernels" unless SHAInet::CUDA.gdn_verify_kernels_available?

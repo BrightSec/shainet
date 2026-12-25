@@ -1,4 +1,5 @@
 require "../dflash2_cuda"
+require "../qwen4_graph"
 require "../safetensors"
 
 module SHAInet
@@ -21,12 +22,20 @@ module SHAInet
 
     private class Storage
       getter ptr = Pointer(UInt8).null
+      property graph = Pointer(Void).null
+      getter ready = Pointer(Void).null
 
       def initialize(bytes : UInt64)
         CUDA.malloc(pointerof(@ptr).as(Pointer(Pointer(Void))), bytes)
+        if ENV["SHAINET_QWEN4_BLOCKING_WAIT"]? == "1"
+          @ready = CUDA.event_create(blocking: true)
+          raise "DFlash2 could not create blocking event" if @ready.null?
+        end
       end
 
       def finalize
+        CUDA.graph_destroy(@graph)
+        CUDA.event_destroy(@ready)
         CUDA.free(@ptr.as(Pointer(Void))) unless @ptr.null?
       end
     end
@@ -112,6 +121,7 @@ module SHAInet
     @hidden : CudaMatrix
     @logits : CudaMatrix
     @mask_ready = false
+    @graph_failed = false
     getter length = 0
     @captured = 0
     @capture_rows = 0
@@ -141,6 +151,14 @@ module SHAInet
     private def transfer(dst, src, bytes, kind)
       CUDA.memcpy(dst.as(Pointer(Void)), src.as(Pointer(Void)), bytes.to_u64, kind) == 0 ||
         raise "DFlash2 device transfer failed"
+    end
+
+    # Only before an already synchronous readback. Sleep rather than spin
+    # while the GPU drains the queued prediction or verification work.
+    def wait_for_result
+      event = @storage.ready
+      return if event.null?
+      CUDA.event_record(event) && CUDA.event_synchronize(event) || raise "DFlash2 result wait failed"
     end
 
     # Target layer i's completed state is the mixed attention input of i+1.
@@ -189,8 +207,20 @@ module SHAInet
       emb = embed.embed_cpu([anchor])
       raise "DFlash2 embedding shape mismatch" unless emb.cols == WIDTH
       transfer(@emb.device_ptr.not_nil!, emb.data.to_unsafe, WIDTH * 4, CUDA::MemcpyKind::HostToDevice)
-      CUDA.dflash2_predict(@weights.to_unsafe, @emb.device_ptr.not_nil!, @kv, @scratch, @hidden.device_ptr.not_nil!,
-        @selector, @length)
+      # All buffers are fixed for the lifetime of this sidecar. Short
+      # prefixes use different attention reductions and stay on the eager path.
+      replay = !@graph_failed && CUDA.draft_graph?(@length)
+      if replay && @storage.graph.null?
+        @storage.graph = CUDA.draft_capture(@weights.to_unsafe, @emb.device_ptr.not_nil!, @kv, @scratch,
+          @hidden.device_ptr.not_nil!, @selector)
+        @graph_failed = @storage.graph.null?
+      end
+      if replay && !@graph_failed
+        CUDA.draft_replay(@storage.graph, @scratch, @length)
+      else
+        CUDA.dflash2_predict(@weights.to_unsafe, @emb.device_ptr.not_nil!, @kv, @scratch, @hidden.device_ptr.not_nil!,
+          @selector, @length)
+      end
       @hidden.mark_device_dirty!
       # Use the same multi-row head, including for a one-proposal tail, but
       # don't score masked rows beyond the requested verification width.
@@ -200,6 +230,7 @@ module SHAInet
       CUDA.dflash2_select(@logits.device_ptr.not_nil!, @selector, @weights[1], @weights[2], @scratch, @ids, anchor, VOCAB, k) ||
         raise "DFlash2 candidate selection failed"
       result = Array.new(k, 0)
+      wait_for_result
       transfer(result.to_unsafe, @ids, k * 4, CUDA::MemcpyKind::DeviceToHost)
       result
     end
@@ -214,6 +245,7 @@ module SHAInet
         raise "DFlash2 target shortlist failed"
       n = rows * count
       packed = Bytes.new(n * 8)
+      wait_for_result
       transfer(packed.to_unsafe, dst, packed.size, CUDA::MemcpyKind::DeviceToHost)
       scores = SimpleMatrix.new(rows, count)
       scores.data.to_unsafe.copy_from(packed.to_unsafe.as(Pointer(Float32)), n)

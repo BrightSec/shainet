@@ -132,6 +132,39 @@ describe SHAInet::DFlash2 do
     flash.length.should eq(0)
   end
 
+  it "replays the draft backbone at new positions across ring wrap and rewind", tags: "perf" do
+    dir = ENV["DFLASH2_DIR"]?
+    pending! "set DFLASH2_DIR and SHAINET_QWEN4_GRAPHS=1" unless dir && SHAInet::CUDA.draft_graph?(2048)
+    SHAInet::CUDA.draft_graph?(1016).should be_false
+    flash = SHAInet::DFlash2.load(dir)
+    rng = Random.new(337)
+    emb = flash.@emb
+    hidden = flash.@hidden
+    args = {flash.@weights.to_unsafe, emb.device_ptr.not_nil!, flash.@kv, flash.@scratch, hidden.device_ptr.not_nil!, flash.@selector}
+    graph = SHAInet::CUDA.draft_capture(*args)
+    graph.null?.should be_false
+    begin
+      {2047, 2055, 1017}.each do |pos|
+        ring = Bytes.new(10 * Math.min(2048, pos) * 256 * 4)
+        data = ring.to_unsafe.as(Pointer(Float32))
+        (ring.size // 4).times { |i| data[i] = (rng.rand - 0.5).to_f32 }
+        flash.restore!(SHAInet::DFlash2::Snapshot.new(pos, ring))
+        emb.raw_data.map! { (rng.rand - 0.5).to_f32 }
+        emb.mark_host_modified!
+        emb.sync_to_device!
+        SHAInet::CUDA.dflash2_predict(*args, pos)
+        hidden.mark_device_dirty!
+        expected = hidden.to_flat_array
+        hidden.zero!
+        SHAInet::CUDA.draft_replay(graph, flash.@scratch, pos)
+        hidden.mark_device_dirty!
+        hidden.to_flat_array.should eq(expected)
+      end
+    ensure
+      SHAInet::CUDA.graph_destroy(graph)
+    end
+  end
+
   it "verifies greedy proposals against the target and resumes the same draft from a parked prefix", tags: "perf" do
     path, dir = ENV["QWEN4_GGUF"]?, ENV["DFLASH2_DIR"]?
     pending! "set QWEN4_GGUF and DFLASH2_DIR" unless path && dir && SHAInet::CUDA.dflash2_available?
