@@ -276,6 +276,7 @@ module SHAInet
     @pair_meta = Pointer(UInt8).null
     @pair_meta_bytes = 0_u64
     @pair_bufs = {} of Symbol => CudaMatrix
+    @short_pair_bufs = {} of Symbol => CudaMatrix
     @pair_host = Bytes.empty
     @pair_gating = [] of Tuple(Int32, Float64)
     @pair_seen = Set(Int32).new
@@ -305,12 +306,8 @@ module SHAInet
       true
     end
 
-    private def pair_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
-      if m = @pair_bufs[role]?
-        return m if m.rows == rows && m.cols == cols
-        m.free!
-      end
-      @pair_bufs[role] = CudaMatrix.new(rows, cols)
+    private def pair_buffers(tokens : Int32)
+      tokens == 2 && GGUFMatrix.decode_rows? ? @short_pair_bufs : @pair_bufs
     end
 
     private def pair_weight(w : SimpleMatrix | CudaMatrix | QuantizedWeight) : PairWeight?
@@ -409,11 +406,12 @@ module SHAInet
       wts = (@pair_meta + 2 * np * 4).as(Pointer(Float32))
       wmap = (@pair_meta + ptr_off).as(Pointer(Pointer(UInt8)))
 
-      g = pair_buf(:g, np, ff)
-      u = pair_buf(:u, np, ff)
-      h = pair_buf(:h, np, ff)
-      dn = pair_buf(:d, np, @d_model)
-      res = pair_buf(:out, t, @d_model)
+      store = pair_buffers(t)
+      g = CudaMatrix.scratch(store, :g, np, ff)
+      u = CudaMatrix.scratch(store, :u, np, ff)
+      h = CudaMatrix.scratch(store, :h, np, ff)
+      dn = CudaMatrix.scratch(store, :d, np, @d_model)
+      res = CudaMatrix.scratch(store, :out, t, @d_model)
       ok = Profile.measure("ffn.pair_gemv") do
         CUDA.moe_gemv_pairs(types[0].value.to_i32, x.device_ptr.not_nil!, xmap, wmap, g.device_ptr.not_nil!, np, ff, @d_model) &&
           CUDA.moe_gemv_pairs(types[1].value.to_i32, x.device_ptr.not_nil!, xmap, wmap + np, u.device_ptr.not_nil!, np, ff, @d_model) &&
@@ -776,19 +774,12 @@ module SHAInet
     # selection on the same stream, with no intermediate readback.
     private def device_router_logits(m : CudaMatrix, readback : Bool = true) : CudaMatrix
       r = @router.as(CudaMatrix)
-      # One product buffer per layer, reallocated only when the row count changes: decode reuses it
-      # every token instead of a cudaMalloc/cudaFree pair per layer per token.
-      prod = @router_out
-      unless prod && prod.rows == m.rows
-        prod.try(&.free!)
-        prod = @router_out = CudaMatrix.new(m.rows, r.cols)
-      end
+      prod = CudaMatrix.scratch(pair_buffers(m.rows), :router, m.rows, r.cols)
       prod.gemm!(m, r, synchronize: false)
       prod.sync_from_device!("moe_router") if readback
       prod
     end
 
-    @router_out : CudaMatrix? = nil
     @grouped : Bool? = nil
 
     # Whether prefill can run the experts as grouped int8 GEMMs (GGUFMoEGrouped). Decided once.

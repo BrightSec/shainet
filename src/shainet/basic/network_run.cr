@@ -1876,20 +1876,13 @@ module SHAInet
                matrix
              end
 
-      x_gpu = @lm_head_x
-      unless x_gpu && x_gpu.rows == last.rows && x_gpu.cols == last.cols
-        x_gpu.try(&.free!)
-        @lm_head_x = x_gpu = CudaMatrix.new(last.rows, last.cols)
-      end
+      short = last.rows == 2 && dflash?
+      x_gpu = CudaMatrix.scratch(@lm_head_bufs, short ? :short_x : :x, last.rows, last.cols)
+      r_gpu = CudaMatrix.scratch(@lm_head_bufs, short ? :short_r : :r, last.rows, weights.cols)
       x_gpu.raw_data.to_unsafe.copy_from(last.data.to_unsafe, last.rows * last.cols)
       x_gpu.mark_host_modified!
       x_gpu.sync_to_device!("lm_head_q_in")
 
-      r_gpu = @lm_head_r
-      unless r_gpu && r_gpu.rows == last.rows && r_gpu.cols == weights.cols
-        r_gpu.try(&.free!)
-        @lm_head_r = r_gpu = CudaMatrix.new(last.rows, weights.cols)
-      end
       weights.gemv_into(x_gpu, r_gpu)
 
       if b = bias

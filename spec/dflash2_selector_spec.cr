@@ -43,22 +43,23 @@ private def dflash2_upload(buffers, data : Slice(T)) forall T
   ptr
 end
 
-private def dflash2_gpu(logits, hidden, pred, succ, anchor)
+private def dflash2_gpu(logits, hidden, pred, succ, anchor, adaptive = false)
   buffers = [] of Pointer(Void)
   begin
     rows = hidden.size // 256
     vocab = logits.size // rows
-    output = dflash2_alloc(buffers, rows * 4)
+    count = adaptive ? rows + 1 : rows
+    output = dflash2_alloc(buffers, count * 4)
     SHAInet::CUDA.dflash2_select(
       dflash2_upload(buffers, logits).as(Pointer(Float32)),
       dflash2_upload(buffers, hidden).as(Pointer(Float32)),
       dflash2_upload(buffers, pred).as(Pointer(UInt8)),
       dflash2_upload(buffers, succ).as(Pointer(UInt8)),
       dflash2_alloc(buffers, 32 * 1024 * 1024).as(Pointer(UInt8)),
-      output.as(Pointer(Int32)), anchor, vocab, rows
+      output.as(Pointer(Int32)), anchor, vocab, rows, adaptive: adaptive
     ).should be_true
-    got = Array.new(rows, 0)
-    SHAInet::CUDA.memcpy(got.to_unsafe.as(Pointer(Void)), output, rows.to_u64 * 4, SHAInet::CUDA::MemcpyKind::DeviceToHost).should eq(0)
+    got = Array.new(count, 0)
+    SHAInet::CUDA.memcpy(got.to_unsafe.as(Pointer(Void)), output, count.to_u64 * 4, SHAInet::CUDA::MemcpyKind::DeviceToHost).should eq(0)
     got
   ensure
     buffers.each { |ptr| SHAInet::CUDA.free(ptr) }
@@ -66,6 +67,27 @@ private def dflash2_gpu(logits, hidden, pred, succ, anchor)
 end
 
 describe "Qwen4 DFlash2 selector" do
+  it "shortens uncertain prefixes using the transition-adjusted scores without changing proposal IDs" do
+    pending! "no adaptive selector" unless SHAInet::CUDA.dflash2_available? && SHAInet::CUDA.dflash2_adaptive_available?
+    vocab = 17
+    logits = Slice(Float32).new(3 * vocab, 0_f32)
+    hidden = Slice(Float32).new(3 * 256, 0_f32)
+    pred = Slice(UInt16).new(vocab * 256, 0_u16)
+    succ = Slice(UInt16).new(vocab * 256, 0_u16)
+    # Tied candidates in the first or second row shorten verification.
+    # A tied third row alone cannot discard two strong predecessors.
+    logits[1] = 12_f32
+    dflash2_gpu(logits, hidden, pred, succ, 0, true).should eq([1, 0, 0, 1])
+    logits[1] = 0_f32
+    logits[vocab + 2] = 12_f32
+    dflash2_gpu(logits, hidden, pred, succ, 0, true).should eq([0, 2, 0, 1])
+    hidden[0] = 12_f32
+    pred[0] = succ[256] = dflash2_bf16(1_f32)
+    fixed = dflash2_gpu(logits, hidden, pred, succ, 0)
+    fixed.should eq([1, 2, 0])
+    dflash2_gpu(logits, hidden, pred, succ, 0, true).should eq(fixed + [3])
+  end
+
   it "matches a rank-256 CPU walk for a single shortlist and seven odd-stride rows" do
     pending! "no DFlash2 CUDA kernel" unless SHAInet::CUDA.dflash2_available?
     rng = Random.new(741)

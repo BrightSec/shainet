@@ -300,6 +300,16 @@ when the target rejects early. Try 7 on predictable output and compare
 both drafters. Unset `SHAINET_DFLASH2` to return to MTP; do not set both
 `SHAINET_MTP` and `SHAINET_DFLASH2`.
 
+With `SHAINET_SPEC_K=3`, set `SHAINET_DFLASH2_ADAPTIVE=1` to let the agent
+and server verify just the first proposal when the draft selector is unsure.
+The selector estimates confidence from its top 16 transition-adjusted scores
+at each of the first two positions. If the product of the two winning
+probabilities is below 0.5, the target skips the last two proposals.
+The target still samples every emitted token. This is opt-in; other draft
+widths and older CUDA libraries keep fixed-width verification. Rebuild the
+CUDA library and agent or server. Programmatic `Network#draft_tokens` calls
+remain fixed-width unless passed `adaptive: true`.
+
 Two optional settings reduce CPU work during DFlash 2 decode:
 
 - `SHAINET_QWEN4_GRAPHS=1` replays CUDA Graphs for the draft backbone beyond

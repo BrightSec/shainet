@@ -184,6 +184,10 @@ describe SHAInet::DFlash2 do
       drafts = net.draft_tokens(anchor, 7)
       drafts.size.should eq(7)
       {1, 3, 6}.each { |k| net.draft_tokens(anchor, k).should eq(drafts.first(k)) }
+      adaptive = net.draft_tokens(anchor, 3, adaptive: true)
+      adaptive.size.in?({1, 3}).should be_true
+      adaptive.should eq(drafts.first(adaptive.size))
+      net.draft_tokens(anchor, 2, adaptive: true).should eq(drafts.first(2))
       net.cached_positions.should eq(prompt.size)
       tokens = [anchor] + drafts
       rows = net.verify(tokens)
@@ -194,6 +198,15 @@ describe SHAInet::DFlash2 do
       net.qwen4.not_nil!.dflash.not_nil!.length.should eq(net.cached_positions)
       net.restore_cache!.should eq(prompt.size)
       net.draft_tokens(anchor, 7).should eq(drafts)
+      # The target must score the same prefix regardless of draft confidence.
+      {2, 4, 2, 4}.each do |width|
+        window = tokens.first(width)
+        verified = net.verify(window)
+        verified.data.first(2 * rows.cols).should eq(rows.data.first(2 * rows.cols))
+        net.commit_verify!(prompt.size, window, 2)
+        net.cached_positions.should eq(prompt.size + 2)
+        net.restore_cache!.should eq(prompt.size)
+      end
       if SHAInet::CUDA.dflash2_shortlist_available?
         {1, 20}.each do |k|
           compact = net.verify_for_sampling(tokens, k)

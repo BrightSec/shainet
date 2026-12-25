@@ -294,16 +294,16 @@ module SHAInet
     # Rows the last verify pass left uncommitted (0 when there is nothing pending).
     getter verify_rows : Int32 = 0
     @verify_bufs = {} of Symbol => CudaMatrix
+    @verify_pair = {} of Symbol => CudaMatrix
     @verify_graph : CUDA::GDNGraph?
 
     # This block's own buffer for `role` during a verify pass (the shared resident buffers are
     # overwritten by the next block).
     private def verify_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
-      if existing = @verify_bufs[role]?
-        return existing if existing.rows == rows && existing.cols == cols
-        existing.free!
-      end
-      @verify_bufs[role] = CudaMatrix.new(rows, cols)
+      # Adaptive verification alternates between two and four rows. Keep
+      # exactly one short slot so the wide graph's bindings remain stable.
+      store = rows == 2 ? @verify_pair : @verify_bufs
+      CudaMatrix.scratch(store, role, rows, cols)
     end
 
     # Fold the first `rows` rows of the pending verify pass into the recurrent state and conv
@@ -316,19 +316,21 @@ module SHAInet
       return if rows <= 0
       k_dim = @num_k_heads * @head_k
       v_dim = @num_v_heads * @head_v
-      qd = @verify_bufs[:qd]
-      kd = @verify_bufs[:kd]
-      vd = @verify_bufs[:vd]
+      # The pending width, not the accepted prefix, owns the stashed inputs.
+      store = pending == 2 ? @verify_pair : @verify_bufs
+      qd = store[:qd]
+      kd = store[:kd]
+      vd = store[:vd]
       ok = CUDA.short_conv_state3(conv_state_dev(:q, k_dim), qd.device_ptr.not_nil!,
         conv_state_dev(:k, k_dim), kd.device_ptr.not_nil!,
         conv_state_dev(:v, v_dim), vd.device_ptr.not_nil!,
         rows, k_dim, k_dim, v_dim, @conv_kernel)
       raise "short_conv_state3 unavailable" unless ok
       CUDA.gated_delta_rule(
-        @verify_bufs[:qc].device_ptr.not_nil!, @verify_bufs[:kc].device_ptr.not_nil!,
-        @verify_bufs[:vc].device_ptr.not_nil!,
-        @verify_bufs[:ad].device_ptr.not_nil!, @verify_bufs[:bd].device_ptr.not_nil!,
-        device_state.device_ptr.not_nil!, @verify_bufs[:od].device_ptr.not_nil!,
+        store[:qc].device_ptr.not_nil!, store[:kc].device_ptr.not_nil!,
+        store[:vc].device_ptr.not_nil!,
+        store[:ad].device_ptr.not_nil!, store[:bd].device_ptr.not_nil!,
+        device_state.device_ptr.not_nil!, store[:od].device_ptr.not_nil!,
         rows, @num_v_heads, @num_k_heads, @head_k, @head_v, @num_v_heads // @num_k_heads,
         (1.0 / Math.sqrt(@head_k.to_f64)).to_f32, @k_head_tiled)
     end
@@ -645,24 +647,24 @@ module SHAInet
     # blocks wanted 1.6 GB on a card with ~1.5 GB spare. The blocks run strictly one at a time, so
     # one set serves all of them, exactly like the GEMM dequant scratch.
     #
-    # Keyed by ROLE ONLY, and reallocated when the shape changes. Keying by {role, rows, cols}
+    # One general slot per role plus a two-row verify slot. Keying by {role, rows, cols}
     # instead kept a full set per distinct sequence length, which is unbounded for a caller whose
     # prompts vary: after one 301-token prefill and one 1400-token prefill a 1400-token run OOM'd
     # even with a 2048 MB reserve. A generation does one prefill shape then a steady rows=1 shape,
     # so eviction costs two reallocations and then nothing.
     @@res_bufs = {} of Symbol => CudaMatrix
+    @@res_pair = {} of Symbol => CudaMatrix
 
     private def resident_buf(role : Symbol, rows : Int32, cols : Int32) : CudaMatrix
-      if existing = @@res_bufs[role]?
-        return existing if existing.rows == rows && existing.cols == cols
-        existing.free!
-      end
-      @@res_bufs[role] = CudaMatrix.new(rows, cols)
+      store = rows == 2 && GGUFMatrix.decode_rows? ? @@res_pair : @@res_bufs
+      CudaMatrix.scratch(store, role, rows, cols)
     end
 
     def self.release_resident_buffers!
-      @@res_bufs.each_value(&.free!)
-      @@res_bufs.clear
+      {@@res_bufs, @@res_pair}.each do |store|
+        store.each_value(&.free!)
+        store.clear
+      end
     end
 
     @conv_state_devs = {} of Symbol => CudaMatrix

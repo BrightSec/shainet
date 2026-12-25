@@ -9,6 +9,11 @@ module SHAInet
     # The backbone always predicts a full block. For less predictable agent
     # output, verifying a shorter prefix costs less work on rejected rows.
     DEFAULT_K = 3
+    @@adaptive : Bool = ENV["SHAINET_DFLASH2_ADAPTIVE"]? == "1"
+
+    def self.adaptive?(max_drafts : Int32) : Bool
+      @@adaptive && max_drafts == 3 && CUDA.dflash2_adaptive_available?
+    end
 
     WIDTH   =   2048
     VOCAB   = 248320
@@ -191,7 +196,7 @@ module SHAInet
       @captured = 0
     end
 
-    def draft(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight) : Array(Int32)
+    def draft(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight, *, adaptive : Bool = false) : Array(Int32)
       raise ArgumentError.new("DFlash2 draft needs one anchor and 1..7 proposals") unless 0 <= anchor < VOCAB && 1 <= k < BLOCK
       raise "uncommitted DFlash2 verify window" unless @captured.zero?
       # Only the anchor changes between blocks. Prediction reads but never
@@ -227,11 +232,19 @@ module SHAInet
       unless lm.is_a?(GGUFMatrix) && lm.gemv_prefix(@hidden, @logits, k)
         lm.gemv_into(@hidden, @logits)
       end
-      CUDA.dflash2_select(@logits.device_ptr.not_nil!, @selector, @weights[1], @weights[2], @scratch, @ids, anchor, VOCAB, k) ||
+      shorten = adaptive && k == 3 && CUDA.dflash2_adaptive_available?
+      unless CUDA.dflash2_select(@logits.device_ptr.not_nil!, @selector, @weights[1], @weights[2], @scratch,
+               @ids, anchor, VOCAB, k, adaptive: shorten)
         raise "DFlash2 candidate selection failed"
-      result = Array.new(k, 0)
+      end
+      result = Array.new(shorten ? k + 1 : k, 0)
       wait_for_result
-      transfer(result.to_unsafe, @ids, k * 4, CUDA::MemcpyKind::DeviceToHost)
+      transfer(result.to_unsafe, @ids, result.size * 4, CUDA::MemcpyKind::DeviceToHost)
+      if shorten
+        count = result.pop
+        raise "invalid DFlash2 verification width" unless count == 1 || count == 3
+        result.truncate(0, count)
+      end
       result
     end
 

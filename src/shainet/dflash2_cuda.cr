@@ -12,6 +12,7 @@ module SHAInet
     @@dflash_commit : DFlashCommit?
     @@dflash_predict : DFlashPredict?
     @@dflash_select : DFlashSelect?
+    @@dflash_select_adaptive : DFlashSelect?
     alias DFlashShortlist = Proc(Pointer(Float32), Pointer(UInt8), Pointer(Float32), Int32, Int32, Int32, Int32)
     @@dflash_shortlist : DFlashShortlist?
     @@shortlist_checked = false
@@ -39,7 +40,10 @@ module SHAInet
                             LibCUDARuntime.cudaDeviceGetAttribute(pointerof(major), 75, dev).zero? && major >= 8
         @@dflash_commit ||= load_kernel_proc("dflash2_commit", DFlashCommit)
         @@dflash_predict ||= load_kernel_proc("dflash2_predict", DFlashPredict)
-        @@dflash_select ||= load_kernel_proc("dflash2_select", DFlashSelect)
+        unless @@dflash_select
+          @@dflash_select = load_kernel_proc("dflash2_select", DFlashSelect)
+          @@dflash_select_adaptive = load_kernel_proc("dflash2_select_adaptive", DFlashSelect)
+        end
         @@dflash_gates ||= load_kernel_proc("gdn_ab_proj_rows", DFlashGates)
       {% end %}
       !!(@@dflash_commit && @@dflash_predict && @@dflash_select && @@dflash_gates)
@@ -88,8 +92,13 @@ module SHAInet
       {% end %}
     end
 
-    def dflash2_select(logits, hidden, pred, succ, scratch, out_ptr, anchor, vocab, rows) : Bool
-      (fn = @@dflash_select) ? fn.call(logits, hidden, pred, succ, scratch, out_ptr, anchor, vocab, rows) != 0 : false
+    def dflash2_adaptive_available? : Bool
+      !@@dflash_select_adaptive.nil?
+    end
+
+    def dflash2_select(logits, hidden, pred, succ, scratch, out_ptr, anchor, vocab, rows, *, adaptive : Bool = false) : Bool
+      fn = adaptive ? @@dflash_select_adaptive : @@dflash_select
+      fn ? fn.call(logits, hidden, pred, succ, scratch, out_ptr, anchor, vocab, rows) != 0 : false
     end
   end
 end

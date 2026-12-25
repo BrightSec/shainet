@@ -63,6 +63,38 @@ private def gdn_cos(a : Array(Float32), b : Array(Float32)) : Float64
 end
 
 describe "Gated DeltaNet verify and commit" do
+  it "reuses both window sizes and commits from the pending width, not the accepted count" do
+    pending! "no verify kernels" unless SHAInet::CUDA.fully_available? && SHAInet::CUDA.gdn_verify_kernels_available?
+    blk = gdn_verify_block
+    short = SHAInet::SimpleMatrix.new(2, 64, 0.125_f32).to_cuda
+    wide = SHAInet::SimpleMatrix.new(4, 64, -0.25_f32).to_cuda
+    run = ->(x : SHAInet::CudaMatrix) do
+      SHAInet::GGUFMatrix.with_decode_rows { blk.mix_device(x).not_nil! }
+      blk.commit_verify!(2)
+      blk.snapshot_state
+    end
+    prev = SHAInet::GatedDeltaNetBlock.verify?
+    begin
+      SHAInet::GatedDeltaNetBlock.verify = true
+      reference = run.call(wide)
+      blk.clear_cache!
+      other = run.call(short)
+      other.conv_devs.should_not eq(reference.conv_devs)
+      blk.clear_cache!
+      replay = run.call(wide)
+      replay.conv_devs.should eq(reference.conv_devs)
+      replay.dev_state.should eq(reference.dev_state)
+      before = SHAInet::CudaMatrix.sync_stats[:matrix_creation_count]
+      run.call(short)
+      run.call(wide)
+      SHAInet::CudaMatrix.sync_stats[:matrix_creation_count].should eq(before)
+    ensure
+      SHAInet::GatedDeltaNetBlock.verify = prev
+      short.free!
+      wide.free!
+    end
+  end
+
   it "replays Qwen4 verify with fresh inputs and commits only the accepted prefix", tags: "cuda" do
     pending! "enable SHAINET_QWEN4_GRAPHS=1 with rebuilt kernels" unless SHAInet::CUDA.qwen4_graphs?
     rng = Random.new(94)

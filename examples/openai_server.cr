@@ -625,6 +625,7 @@ module OpenAIServer
                           counts : Hash(Int32, Int32), limit : Int32,
                           accept : Proc(Int32, Bool)) : {Int32, Int32, Int32}
       steps = kept = proposed = 0
+      adaptive = SHAInet::DFlash2.adaptive?(@spec_k)
       last = logits.rows - 1
       sampler.apply_presence_frequency!(logits, counts, sampling.presence, sampling.frequency, row: last)
       x = sampler.sample(logits, last)
@@ -646,7 +647,7 @@ module OpenAIServer
         end
 
         base = @net.cached_positions
-        drafts = @net.draft_tokens(x, kk)
+        drafts = @net.draft_tokens(x, kk, adaptive: adaptive)
         toks = [x] + drafts
         limit_k = sampling.presence.zero? && sampling.frequency.zero? ? sampler.top_k : 0
         scores = @net.verify_for_sampling(toks, limit_k)
@@ -661,7 +662,7 @@ module OpenAIServer
         # cache holding exactly the tokens fed (the next request rewinds to its saved prompt anyway).
         @net.commit_verify!(base, toks, a + 1)
         steps += 1
-        proposed += kk
+        proposed += drafts.size
         kept += a
         break if stopped
         x = y
@@ -1233,7 +1234,8 @@ end
       spec_k = net.dflash? ? SHAInet::DFlash2::DEFAULT_K : 1
     end
     if net.dflash?
-      STDERR.puts "  DFlash2: #{spec_k} draft tokens per block"
+      width = SHAInet::DFlash2.adaptive?(spec_k) ? "1 or 3" : spec_k.to_s
+      STDERR.puts "  DFlash2: #{width} draft tokens per block"
     elsif ENV["SHAINET_DFLASH2"]? && spec_k > 0
       raise ArgumentError.new("SHAINET_DFLASH2 requires a Qwen4-35B-A3B GGUF")
     elsif gguf_mode && spec_k > 0

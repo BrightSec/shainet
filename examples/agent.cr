@@ -2216,6 +2216,7 @@ module AgentDemo
       expert_start = decode_expert_stats
       gen_started = Time.instant
       k = AgentDemo.spec_k
+      adaptive = SHAInet::DFlash2.adaptive?(k)
       steps = 0
       drafted = 0
       accepted = 0
@@ -2265,7 +2266,7 @@ module AgentDemo
         end
 
         base = @net.cached_positions
-        drafts = @net.draft_tokens(x, kk)
+        drafts = @net.draft_tokens(x, kk, adaptive: adaptive)
         toks = [x] + drafts
         rows = @net.verify_for_sampling(toks, @sampler.top_k)
         a = 0
@@ -2273,7 +2274,7 @@ module AgentDemo
         y = -1
         loop do
           s = rows.sample(@sampler, a) || -1
-          if a < kk && s == drafts[a]
+          if a < drafts.size && s == drafts[a]
             # An accepted draft that is a stop token ends the turn: it is neither fed nor shown.
             if @stop_ids.includes?(s)
               stop = true
@@ -2289,7 +2290,7 @@ module AgentDemo
         @cache_ids.concat(toks[0, a + 1])
         drafts[0, a].each { |d| emit.call(d) }
         steps += 1
-        drafted += kk
+        drafted += drafts.size
         accepted += a
         break if stop
         x = y
@@ -2831,7 +2832,8 @@ end
   # MTP speculative decoding. The draft head comes from SHAINET_MTP, a matching mtp-*.gguf under
   # ~/models (found above), or the model file itself.
   if net.dflash?
-    STDERR.puts "DFlash2: #{AgentDemo.spec_k} draft tokens per block".colorize(:dark_gray)
+    width = SHAInet::DFlash2.adaptive?(AgentDemo.spec_k) ? "1 or 3" : AgentDemo.spec_k.to_s
+    STDERR.puts "DFlash2: #{width} draft tokens per block".colorize(:dark_gray)
   elsif ENV["SHAINET_DFLASH2"]? && AgentDemo.spec_k > 0
     raise ArgumentError.new("SHAINET_DFLASH2 requires a Qwen4-35B-A3B GGUF")
   elsif gguf_mode && AgentDemo.spec_k > 0

@@ -45,8 +45,7 @@ module SHAInet
     # reports device_bytes 0; a Q4CudaMatrix reports its real VRAM footprint).
     property lm_head_q : QuantizedWeight?
     # Persistent decode buffers for the quantized lm_head GEMV (reused per token).
-    @lm_head_x : CudaMatrix?
-    @lm_head_r : CudaMatrix?
+    @lm_head_bufs = {} of Symbol => CudaMatrix
 
     # ── Speculative decoding (MTP) ──
 
@@ -152,10 +151,12 @@ module SHAInet
       !!@qwen4.try(&.dflash)
     end
 
-    def draft_tokens(token : Int32, k : Int32) : Array(Int32)
+    # With adaptive DFlash, k=3 may return just the first proposal. Verify
+    # the returned prefix, not the requested maximum.
+    def draft_tokens(token : Int32, k : Int32, *, adaptive : Bool = false) : Array(Int32)
       if flash = @qwen4.try(&.dflash)
         raise "DFlash2 context out of step" unless flash.length == cached_positions
-        return Profile.measure("dflash2.draft") { flash.draft(token, k, embedding_layer.not_nil!, @lm_head_q.not_nil!) }
+        return Profile.measure("dflash2.draft") { flash.draft(token, k, embedding_layer.not_nil!, @lm_head_q.not_nil!, adaptive: adaptive) }
       end
       mtp_draft(token, k)
     end

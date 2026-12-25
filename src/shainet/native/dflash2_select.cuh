@@ -111,11 +111,13 @@ __global__ void tile_top(const float* logits, const Candidate* lists, Candidate*
 }
 
 // One warp per candidate. Only the chosen predecessor crosses row boundaries.
+template<bool Adaptive>
 __global__ void walk(const float* logits, const float* hidden, const __nv_bfloat16* pred,
                      const __nv_bfloat16* succ, const Candidate* candidates, int* out,
                      int anchor, int vocab, int rows) {
-    __shared__ unsigned scores[k];
+    __shared__ float scores[k];
     __shared__ int ids[k], previous;
+    float mass = 1.0f;
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     for (int row = 0; row < rows; ++row) {
         const int from = row == 0 ? anchor : previous;
@@ -131,14 +133,24 @@ __global__ void walk(const float* logits, const float* hidden, const __nv_bfloat
         for (int d = 16; d; d >>= 1) dot += __shfl_down_sync(mask, dot, d);
         if (lane == 0) {
             ids[warp] = id;
-            scores[warp] = key(logits[row * vocab + id] + dot);
+            scores[warp] = logits[row * vocab + id] + dot;
         }
         __syncthreads();
         if (warp == 0) {
-            const unsigned score = lane < k ? scores[lane] : 0;
+            const unsigned score = lane < k ? key(scores[lane]) : 0;
             const unsigned best = warp_max(score);
             const int first = __ffs(__ballot_sync(mask, score == best)) - 1;
             if (lane == 0) previous = out[row] = ids[first];
+            if (Adaptive && row < 2) {
+                // Inverse probability of the chosen transition within the
+                // shortlist. The product estimates whether row two will be used.
+                float sum = lane < k ? __expf(scores[lane] - scores[first]) : 0.0f;
+                for (int d = k / 2; d; d >>= 1) sum += __shfl_down_sync(mask, sum, d);
+                if (!lane) {
+                    mass *= sum;
+                    if (row == 1) out[3] = mass > 2.0f ? 1 : 3;
+                }
+            }
         }
         __syncthreads();
     }
@@ -162,9 +174,10 @@ extern "C" int dflash2_shortlist(const float* logits, void* scratch, float* out,
     return cudaGetLastError() == cudaSuccess;
 }
 
-extern "C" int dflash2_select(const float* logits, const float* hidden, const void* pred,
-                              const void* succ, void* scratch, int* out, int anchor,
-                              int vocab, int rows) {
+template<bool Adaptive>
+static int dflash2_select_impl(const float* logits, const float* hidden, const void* pred,
+                               const void* succ, void* scratch, int* out, int anchor,
+                               int vocab, int rows) {
     using namespace dflash2;
     if (!logits || !hidden || !pred || !succ || !scratch || !out || rows < 1 || rows > 7 ||
         vocab < k || vocab > 248320 || anchor < 0 || anchor >= vocab) return 0;
@@ -178,7 +191,18 @@ extern "C" int dflash2_select(const float* logits, const float* hidden, const vo
         if (cudaGetLastError() != cudaSuccess) return 0;
         lists = merged;
     }
-    walk<<<1, k * 32>>>(logits, hidden, static_cast<const __nv_bfloat16*>(pred),
-                        static_cast<const __nv_bfloat16*>(succ), lists, out, anchor, vocab, rows);
+    walk<Adaptive><<<1, k * 32>>>(logits, hidden, static_cast<const __nv_bfloat16*>(pred),
+                                  static_cast<const __nv_bfloat16*>(succ), lists, out, anchor, vocab, rows);
     return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" int dflash2_select(const float* logits, const float* hidden, const void* pred,
+                              const void* succ, void* scratch, int* out, int anchor, int vocab, int rows) {
+    return dflash2_select_impl<false>(logits, hidden, pred, succ, scratch, out, anchor, vocab, rows);
+}
+
+// Three draft IDs followed by the count to verify. Never extend the fixed-output ABI.
+extern "C" int dflash2_select_adaptive(const float* logits, const float* hidden, const void* pred,
+                                       const void* succ, void* scratch, int* out, int anchor, int vocab, int rows) {
+    return rows == 3 && dflash2_select_impl<true>(logits, hidden, pred, succ, scratch, out, anchor, vocab, rows);
 }
