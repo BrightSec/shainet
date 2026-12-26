@@ -2303,10 +2303,8 @@ module AgentDemo
     end
 
     # generate_from with speculative decoding: per step the drafter proposes `k` tokens after
-    # the one just sampled, the trunk runs all of them in one pass, and the drafts are kept while the
-    # trunk's own sample at each row agrees with them. A draft is accepted with exactly the trunk's
-    # probability for it, so the output follows the trunk's sampling distribution; the gain is that a
-    # step of ~1.4 single-token passes yields several tokens.
+    # the one just sampled. VerifyScores handles both deterministic proposals
+    # and probability-based acceptance; the first disagreement ends the block.
     #
     # Same contract as generate_from: stop tokens end the turn and are not fed to the cache,
     # Ctrl-C and steering are checked every step, and @cache_ids tracks what the cache holds.
@@ -2366,14 +2364,15 @@ module AgentDemo
         end
 
         base = @net.cached_positions
-        drafts = @net.draft_tokens(x, kk, adaptive: adaptive, lookup: true)
+        draft = @net.draft_for_sampling(x, kk, @sampler, adaptive: adaptive, lookup: true)
+        drafts = draft.ids
         toks = [x] + drafts
         rows = @net.verify_for_sampling(toks, @sampler.top_k)
         a = 0
         stop = false
         y = -1
         loop do
-          s = rows.sample(@sampler, a) || -1
+          s = rows.sample(@sampler, a, draft) || -1
           if a < drafts.size && s == drafts[a]
             # An accepted draft that is a stop token ends the turn: it is neither fed nor shown.
             if @stop_ids.includes?(s)

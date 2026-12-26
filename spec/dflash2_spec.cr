@@ -274,6 +274,31 @@ describe SHAInet::DFlash2 do
           net.commit_verify!(prompt.size, tokens, 1)
           net.restore_cache!.should eq(prompt.size)
         end
+        sampler = SHAInet::Sampler.new(top_k: 20, top_p: 0.95, rng: Random.new(42))
+        block = net.draft_for_sampling(anchor, 3, sampler)
+        if ENV["SHAINET_DFLASH2_SAMPLING"]? == "1" && SHAInet::CUDA.dflash2_scores_available?
+          block.distributions.not_nil!.size.should eq(3)
+          window = [anchor] + block.ids
+          scores = net.verify_for_sampling(window, 20)
+          keep = 1
+          block.ids.each_with_index do |id, r|
+            break unless scores.sample(sampler, r, block) == id
+            keep += 1
+          end
+          net.commit_verify!(prompt.size, window, keep)
+          net.qwen4.not_nil!.history.should eq(prompt + window.first(keep))
+          net.restore_cache!.should eq(prompt.size)
+          again = net.draft_for_sampling(anchor, 3, SHAInet::Sampler.new(top_k: 20, top_p: 0.95, rng: Random.new(42)))
+          again.should eq(block)
+        else
+          block.ids.should eq(drafts.first(3))
+          block.distributions.should be_nil
+        end
+        {1, 40}.each do |limit|
+          fallback = net.draft_for_sampling(anchor, 3, SHAInet::Sampler.new(top_k: limit))
+          fallback.distributions.should be_nil
+          fallback.ids.should eq(drafts.first(3))
+        end
       end
       # Penalties need the full vocabulary before top-k selection.
       full = net.verify_for_sampling(tokens, 0)

@@ -363,13 +363,30 @@ instead of spinning before reading draft IDs, verified hidden rows and
 shortlisted scores. It works independently of graphs and can add a little
 wake-up latency.
 
-The selector proposes a greedy path through 16 candidates per position.
-The target still samples each row using its own settings and accepts only
-matching tokens, not the selector's probabilities. This is not the sampling
+By default the selector proposes a greedy path through 16 candidates per
+position. The target samples each row using its own settings and accepts
+only matching tokens, not the selector's probabilities. This is not the sampling
 algorithm or the NVFP4 target used for the model card benchmarks. The
 sidecar is experimental; it can be slower than MTP. For a greedy comparison,
 set `SHAINET_AGENT_GREEDY=1` (top-k 1) or use `temperature: 0` on the server.
 The agent's normal sampling settings are unchanged unless you opt in.
+
+**Experimental probability-based acceptance:** rebuild the kernels and
+agent or server, then set `SHAINET_DFLASH2_SAMPLING=1`. For top-k 2–20
+the host samples a draft from the 16 transition-adjusted candidates at
+each position, conditioned on the preceding sampled token. The proposal
+uses the client's top-k and top-p and 0.75 times its temperature. The
+target distribution `p` keeps the original settings. Given a proposal `x`
+drawn from `q`, the verifier accepts with probability `min(1, p(x)/q(x))`.
+On rejection it samples from normalized `max(p - q, 0)` and ends the block.
+The extra row after a fully accepted block is sampled from the target.
+
+This preserves the target distribution, **not the same text for a given
+seed**. Speed depends on the workload. Greedy decoding, larger top-k,
+presence/frequency penalties, MTP, history matches and older CUDA libraries
+keep the previous path. `Network#draft_tokens` remains deterministic; for
+sampled proposals pass the result of `Network#draft_for_sampling` to
+`VerifyScores#sample` along with the sampler and row.
 
 During verification the agent and server transfer only the target's top-k
 scores and token IDs for k up to 20. Larger k and server presence/frequency

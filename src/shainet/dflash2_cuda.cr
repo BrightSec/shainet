@@ -13,6 +13,7 @@ module SHAInet
     @@dflash_predict : DFlashPredict?
     @@dflash_select : DFlashSelect?
     @@dflash_select_adaptive : DFlashSelect?
+    @@dflash_scores : DFlashSelect?
     alias DFlashShortlist = Proc(Pointer(Float32), Pointer(UInt8), Pointer(Float32), Int32, Int32, Int32, Int32)
     @@dflash_shortlist : DFlashShortlist?
     @@shortlist_checked = false
@@ -43,6 +44,7 @@ module SHAInet
         unless @@dflash_select
           @@dflash_select = load_kernel_proc("dflash2_select", DFlashSelect)
           @@dflash_select_adaptive = load_kernel_proc("dflash2_select_adaptive", DFlashSelect)
+          @@dflash_scores = load_kernel_proc("dflash2_scores", DFlashSelect)
         end
         @@dflash_gates ||= load_kernel_proc("gdn_ab_proj_rows", DFlashGates)
       {% end %}
@@ -95,6 +97,14 @@ module SHAInet
 
     def dflash2_adaptive_available? : Bool
       !@@dflash_select_adaptive.nil?
+    end
+
+    def dflash2_scores_available? : Bool
+      !@@dflash_scores.nil?
+    end
+
+    def dflash2_scores(logits, hidden, pred, succ, scratch, out_ptr, anchor, vocab, rows) : Bool
+      (fn = @@dflash_scores) ? fn.call(logits, hidden, pred, succ, scratch, out_ptr, anchor, vocab, rows) != 0 : false
     end
 
     def dflash2_select(logits, hidden, pred, succ, scratch, out_ptr, anchor, vocab, rows, *, adaptive : Bool = false) : Bool

@@ -107,10 +107,71 @@ module SHAInet
     # sort). Non-finite logits are never selected. With `top_k == 1` this is equivalent
     # to greedy. Uses the instance `rng` so callers can seed for determinism.
     def sample(logits : SimpleMatrix, row : Int32 = logits.rows - 1) : Int32
+      count, inv_sum = prepare(logits, row)
+      return 0 if count == 0
+      # Inverse-CDF sample. Preserve the ordinary sampler's draw order.
+      r = @rng.rand
+      cumulative = 0.0
+      count.times do |i|
+        cumulative += @vals.unsafe_fetch(i) * inv_sum
+        return @ids.unsafe_fetch(i) if r <= cumulative
+      end
+      @ids.unsafe_fetch(count - 1)
+    end
+
+    # A small, owned probability row indexed by vocabulary ID, not by the
+    # (usually different) ranks in the draft and target shortlists.
+    record Distribution, ids : Array(Int32), probabilities : Array(Float64) do
+      def probability(id : Int32) : Float64
+        (i = ids.index(id)) ? probabilities[i] : 0.0
+      end
+
+      def draw(rng : Random) : Int32
+        pick(probabilities, rng)
+      end
+
+      # Accept a draw from q with min(1, p/q). On rejection the missing
+      # probability mass is exactly the positive part of p - q.
+      def verify(id : Int32, q : Distribution, rng : Random) : Int32
+        draft = q.probability(id)
+        raise ArgumentError.new("proposal outside draft support") unless draft > 0
+        target = probability(id)
+        return id if target >= draft || rng.rand < target / draft
+        residual = ids.map_with_index { |token, i| Math.max(0.0, probabilities[i] - q.probability(token)) }
+        pick(residual, rng)
+      end
+
+      private def pick(weights, rng)
+        mass = weights.sum
+        raise ArgumentError.new("empty sampling distribution") unless mass > 0
+        r = rng.rand * mass
+        last = 0
+        weights.each_with_index do |w, i|
+          next unless w > 0
+          return ids[i] if r < w
+          r -= w
+          last = i
+        end
+        ids[last]
+      end
+    end
+
+    # Snapshot the same finite top-k/temperature/top-p distribution as
+    # sample(), before the next row overwrites the sampler's scratch.
+    def distribution(logits : SimpleMatrix, row : Int32, mapping : Array(Int32)? = nil, *,
+                     temperature : Float64 = @temperature) : Distribution?
+      raise IndexError.new unless 0 <= row < logits.rows
+      raise ArgumentError.new("invalid sampling temperature") unless temperature.finite? && temperature > 0.0
+      count, inv_sum = prepare(logits, row, temperature)
+      return if count == 0
+      ids = Array.new(count) { |i| mapping ? mapping[row * logits.cols + @ids[i]] : @ids[i] }
+      Distribution.new(ids, Array.new(count) { |i| @vals[i] * inv_sum })
+    end
+
+    private def prepare(logits : SimpleMatrix, row : Int32, t : Float64 = @temperature) : {Int32, Float64}
       cols = logits.cols
       ptr = logits.data.to_unsafe + row.to_i64 * cols
       k = @top_k
-      t = @temperature
 
       ids = @ids
       vals = @vals
@@ -139,11 +200,10 @@ module SHAInet
       end
 
       szk = vals.size
-      return 0 if szk == 0 # no finite logit; nothing to sample
+      return {0, 0.0} if szk == 0 # no finite logit; nothing to sample
 
       # Buffers are stable now (no more insert/pop) — take raw pointers.
       vp = vals.to_unsafe
-      ip = ids.to_unsafe
 
       # Softmax over the selected logits, reusing `vals` to hold exp values.
       max_val = vp[0] # descending order, so element 0 is the max
@@ -167,22 +227,7 @@ module SHAInet
         szk = keep
         sum = acc
       end
-      inv_sum = 1.0 / sum
-
-      # Inverse-CDF sample.
-      r = @rng.rand
-      cumulative = 0.0
-      best_id = ip[szk - 1]
-      i = 0
-      while i < szk
-        cumulative += vp[i] * inv_sum
-        if r <= cumulative
-          best_id = ip[i]
-          break
-        end
-        i += 1
-      end
-      best_id
+      {szk, 1.0 / sum}
     end
   end
 end

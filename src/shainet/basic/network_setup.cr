@@ -94,10 +94,13 @@ module SHAInet
       end
     end
 
-    # Keep sampling on the host so top-p, temperature and the RNG advance
-    # exactly as before, and only for rows that are actually consumed.
+    # Keep sampling on the host. Only consumed rows use target randomness.
     record VerifyScores, logits : SimpleMatrix, ids : Array(Int32)? = nil do
-      def sample(sampler : Sampler, row : Int32) : Int32?
+      def sample(sampler : Sampler, row : Int32, draft : DFlash2::Draft? = nil) : Int32?
+        if draft && row < draft.ids.size && (qs = draft.distributions)
+          target = sampler.distribution(logits, row, ids) || return
+          return target.verify(draft.ids[row], qs[row], sampler.rng)
+        end
         index = sampler.sample(logits, row)
         return unless logits[row, index].finite?
         (map = ids) ? map[row * logits.cols + index] : index
@@ -154,15 +157,21 @@ module SHAInet
     # With lookup, a matching committed suffix can supply all k proposals.
     # Otherwise adaptive DFlash may shorten k=3 to one. Verify every returned ID.
     def draft_tokens(token : Int32, k : Int32, *, adaptive : Bool = false, lookup : Bool = false) : Array(Int32)
+      draft_for_sampling(token, k, nil, adaptive: adaptive, lookup: lookup).ids
+    end
+
+    # Keep sampled IDs with their conditional probabilities until verification.
+    # A nil sampler requests the original deterministic proposal path.
+    def draft_for_sampling(token : Int32, k : Int32, sampler : Sampler?, *, adaptive : Bool = false, lookup : Bool = false) : DFlash2::Draft
       stack = @qwen4
       if stack && (flash = stack.dflash)
         raise "DFlash2 context out of step" unless flash.length == cached_positions
         return Profile.measure("dflash2.draft") do
-          flash.draft(token, k, embedding_layer.not_nil!, @lm_head_q.not_nil!, adaptive: adaptive,
+          flash.propose(token, k, embedding_layer.not_nil!, @lm_head_q.not_nil!, sampler, adaptive: adaptive,
             history: lookup ? stack.history : nil)
         end
       end
-      mtp_draft(token, k)
+      DFlash2::Draft.new(mtp_draft(token, k))
     end
 
     # Draft up to `k` tokens after `token` (sampled, not yet run by the trunk) with the MTP head,

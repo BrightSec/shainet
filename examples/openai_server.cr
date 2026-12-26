@@ -613,9 +613,8 @@ module OpenAIServer
     property spec_k : Int32 = 0
 
     # Speculative decoding, the agent's loop (Agent#generate_from_spec): per step the head drafts
-    # spec_k tokens after the one just sampled, the trunk runs them all in one verify pass, and drafts
-    # are kept while the trunk's own sample at each row equals them. A draft is therefore kept with
-    # exactly the trunk's probability for it, so the output follows the client's sampling settings.
+    # spec_k tokens after the one just sampled, the trunk runs them all in one verify pass, and
+    # VerifyScores handles deterministic or probability-based acceptance.
     # Presence/frequency penalties are applied per row from counts that include the drafts already
     # kept in this step, as one-at-a-time decoding would see them.
     #
@@ -647,13 +646,14 @@ module OpenAIServer
         end
 
         base = @net.cached_positions
-        drafts = @net.draft_tokens(x, kk, adaptive: adaptive, lookup: true)
-        toks = [x] + drafts
         limit_k = sampling.presence.zero? && sampling.frequency.zero? ? sampler.top_k : 0
+        draft = @net.draft_for_sampling(x, kk, limit_k.zero? ? nil : sampler, adaptive: adaptive, lookup: true)
+        drafts = draft.ids
+        toks = [x] + drafts
         scores = @net.verify_for_sampling(toks, limit_k)
         sample_row = ->(r : Int32) : Int32 do
           sampler.apply_presence_frequency!(scores.logits, counts, sampling.presence, sampling.frequency, row: r)
-          scores.sample(sampler, r) || OpenAIServer::NONFINITE
+          scores.sample(sampler, r, draft) || OpenAIServer::NONFINITE
         end
         a, y, outcome = OpenAIServer.accept_drafts(drafts, sample_row, accept)
         produced += a

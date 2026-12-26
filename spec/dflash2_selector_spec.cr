@@ -43,21 +43,26 @@ private def dflash2_upload(buffers, data : Slice(T)) forall T
   ptr
 end
 
-private def dflash2_gpu(logits, hidden, pred, succ, anchor, adaptive = false)
+private def dflash2_gpu(logits, hidden, pred, succ, anchor, adaptive = false, *, scores = false)
   buffers = [] of Pointer(Void)
   begin
     rows = hidden.size // 256
     vocab = logits.size // rows
-    count = adaptive ? rows + 1 : rows
+    count = scores ? SHAInet::DFlash2.score_words(rows) : (adaptive ? rows + 1 : rows)
     output = dflash2_alloc(buffers, count * 4)
-    SHAInet::CUDA.dflash2_select(
+    args = {
       dflash2_upload(buffers, logits).as(Pointer(Float32)),
       dflash2_upload(buffers, hidden).as(Pointer(Float32)),
       dflash2_upload(buffers, pred).as(Pointer(UInt8)),
       dflash2_upload(buffers, succ).as(Pointer(UInt8)),
       dflash2_alloc(buffers, 32 * 1024 * 1024).as(Pointer(UInt8)),
-      output.as(Pointer(Int32)), anchor, vocab, rows, adaptive: adaptive
-    ).should be_true
+      output.as(Pointer(Int32)), anchor, vocab, rows,
+    }
+    if scores
+      SHAInet::CUDA.dflash2_scores(*args).should be_true
+    else
+      SHAInet::CUDA.dflash2_select(*args, adaptive: adaptive).should be_true
+    end
     got = Array.new(count, 0)
     SHAInet::CUDA.memcpy(got.to_unsafe.as(Pointer(Void)), output, count.to_u64 * 4, SHAInet::CUDA::MemcpyKind::DeviceToHost).should eq(0)
     got
@@ -67,6 +72,46 @@ private def dflash2_gpu(logits, hidden, pred, succ, anchor, adaptive = false)
 end
 
 describe "Qwen4 DFlash2 selector" do
+  it "samples each proposal conditional on the sampled predecessor, not its sorted rank" do
+    rows = 3
+    packed = Array.new(SHAInet::DFlash2.score_words(rows), (-Float32::INFINITY).unsafe_as(Int32))
+    (rows * 16).times { |i| packed[i] = 100 + i }
+    # The first row picks slot 7, then slot 11, then slot 2.
+    {0 => 7, 8 => 11, 28 => 2}.each do |vector, slot|
+      packed[(rows + vector) * 16 + slot] = 1_f32.unsafe_as(Int32)
+    end
+    sampler = SHAInet::Sampler.new(top_k: 20, rng: Random.new(7))
+    draft = SHAInet::DFlash2.sample_path(packed, rows, sampler, true)
+    draft.ids.should eq([107, 127, 134])
+    draft.distributions.not_nil!.map(&.ids).should eq([[107], [127], [134]])
+    16.times { |i| packed[(rows + 8) * 16 + i] = 1_f32.unsafe_as(Int32) }
+    SHAInet::DFlash2.sample_path(packed, rows, sampler, true).ids.should eq([107])
+    SHAInet::DFlash2.sample_path(packed, rows, sampler, false).ids.size.should eq(3)
+  end
+
+  it "returns the exact transition-adjusted scores for every possible predecessor" do
+    pending! "no sampled selector" unless SHAInet::CUDA.dflash2_available? && SHAInet::CUDA.dflash2_scores_available?
+    { {1, 16}, {7, 4099} }.each do |rows, vocab|
+      logits = Slice(Float32).new(rows * vocab) { |i| (i % vocab).to_f32 }
+      hidden = Slice(Float32).new(rows * 256) { |i| i % 256 == 0 ? (i // 256 + 1).to_f32 : 0_f32 }
+      pred = Slice(UInt16).new(vocab * 256) { |i| dflash2_bf16((i // 256 % 17).to_f32) }
+      succ = Slice(UInt16).new(vocab * 256) { |i| dflash2_bf16((i // 256 % 13).to_f32) }
+      got = dflash2_gpu(logits, hidden, pred, succ, 5, scores: true)
+      rows.times do |r|
+        16.times do |j|
+          id = vocab - 1 - j
+          got[r * 16 + j].should eq(id)
+          (r.zero? ? 1 : 16).times do |i|
+            from = r.zero? ? 5 : vocab - 1 - i
+            vector = r.zero? ? 0 : 1 + (r - 1) * 16 + i
+            value = id + (from % 17) * (r + 1) * (id % 13)
+            got[(rows + vector) * 16 + j].unsafe_as(Float32).should eq(value.to_f32)
+          end
+        end
+      end
+    end
+  end
+
   it "shortens uncertain prefixes using the transition-adjusted scores without changing proposal IDs" do
     pending! "no adaptive selector" unless SHAInet::CUDA.dflash2_available? && SHAInet::CUDA.dflash2_adaptive_available?
     vocab = 17
