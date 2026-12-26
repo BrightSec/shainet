@@ -256,6 +256,14 @@ do not change. `SHAINET_QWEN4_EXPERT_REUSE=0` restores the original LRU
 path. `SHAINET_SPEC_STATS=1` reports the MiB of expert weights loaded by
 decode misses, excluding initial seeding, prefill and PCIe protocol overhead.
 
+Grouped prefill can retain up to 32 already-staged experts per layer and
+slice without another host transfer. Only experts used by at least two
+tokens qualify. Later slices of the initial prompt can replace less-used
+experts after their last read. Once decoding starts, only tails of at most
+64 tokens can replace cold slots unused by that tail. This uses the same
+VRAM budget and requires the DFlash 2 reuse path above. Set
+`SHAINET_QWEN4_PREFILL_REUSE=0` to keep prefill misses temporary.
+
 After the first 64 verification rows (including rejected drafts), DFlash 2
 redistributes expert slots once per loaded model. Layers that used fewer
 distinct experts lend up to 32 cold slots to busier layers with identical

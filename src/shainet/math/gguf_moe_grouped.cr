@@ -185,7 +185,7 @@ module SHAInet
     # dst[t] += sum over the plan rows of weight * expert(x[t]). `plan` is {expert, first row, rows}
     # runs in expert order over the device routing arrays idx (token per row) and wts.
     def forward(experts : Array(SwiGLUFF), x : CudaMatrix, plan : Array(Tuple(Int32, Int32, Int32)),
-                idx : Pointer(Int32), wts : Pointer(Float32), dst : CudaMatrix) : Bool
+                idx : Pointer(Int32), wts : Pointer(Float32), dst : CudaMatrix, cache : GGUFExpertCache? = nil) : Bool
       first = experts[plan[0][0]]
       d = x.cols
       ff = first.gate_proj.as(QuantizedWeight).cols
@@ -239,6 +239,7 @@ module SHAInet
       ptrs = Array.new(2) { [] of Pointer(UInt8) }
       types = Array.new(2) { [] of GGUF::GGMLType }
       copied = StaticArray(Bool, 2).new(false)
+      targets = cache.try(&.prefill_targets(plan, rows))
       copied[0] = stage(experts, plan[groups[0]], 0, ptrs[0], types[0])
       groups.each_with_index do |range, k|
         b = k & 1
@@ -251,7 +252,15 @@ module SHAInet
         group = plan[range]
         off0 = group[0][1]
         g_rows = group.sum { |(_, _, n)| n }
-        run_group(group, off0, g_rows, d, ff, idx + off0, wts + off0, op, ptrs[b], types[b], b, tile_at[k])
+        run_group(group, off0, g_rows, d, ff, idx + off0, wts + off0, op, ptrs[b], types[b], b, tile_at[k]) do
+          if cache && targets
+            group.each_with_index do |(e, _, _), i|
+              if slot = targets[e]?
+                cache.retain_prefill(e, slot, ptrs[b], 3 * i)
+              end
+            end
+          end
+        end
       end
       dst.mark_device_dirty!
       true
@@ -264,7 +273,7 @@ module SHAInet
       end
     end
 
-    private def run_group(group, off0, g_rows, d, ff, gidx, gw, op, ptrs, types, b, tile_at)
+    private def run_group(group, off0, g_rows, d, ff, gidx, gw, op, ptrs, types, b, tile_at, &)
       tiles = @@tiles + tile_at[0] * 3
       n_tiles = tile_at[1]
       project(group.size, 0, d, ff, @@xq, @@xs, @@xsum, gidx, @@gate, tiles, n_tiles, ptrs, types)
@@ -273,7 +282,9 @@ module SHAInet
         CUDA.mmq_quantize_swiglu(@@gate, @@up, @@hq, @@hs, @@hsum, g_rows, ff) || raise "grouped MoE: swiglu quantize failed"
       end
       project(group.size, 2, ff, d, @@hq, @@hs, @@hsum, Pointer(Int32).null, @@down, tiles, n_tiles, ptrs, types)
-      # Every decode of this group has read staging buffer b.
+      # All weight reads are queued. Retain selected misses before the next
+      # copy into b can start on the independent staging stream.
+      yield
       CUDA.event_record(@@consumed[b], Pointer(Void).null) || raise "grouped MoE: consumption event failed"
       # One scatter per expert, in expert order: two experts of a group can share a token, and the
       # scatter kernel is a plain add.

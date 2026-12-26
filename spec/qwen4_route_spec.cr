@@ -119,6 +119,78 @@ describe "Qwen4 device routing" do
     partial.batch_ptr(0, 0).null?.should be_false
   end
 
+  it "retains staged weights after their last reader and protects recent decode hits" do
+    pending! "no grouped reuse" unless SHAInet::CUDA.qwen4_route_reuse_available? && SHAInet::CUDA.mmq_grouped_available?
+    d, ne, slots = 256, 32, 16
+    rng = Random.new(236)
+    parts = Array.new(3) do
+      w = Bytes.new(ne * d * 144) { rng.rand(256).to_u8 }
+      (ne * d).times { |i| w[i * 144, 4].fill(0x10_u8) }
+      SHAInet::GGUFExpertCache::Part.new(d, d, SHAInet::GGUF::GGMLType::Q4_K, w.to_unsafe, (d * 144).to_u64)
+    end
+    router = SHAInet::SimpleMatrix.new(d, ne)
+    ne.times { |e| router[e // 8, e] = (1 + e % 8).to_f32 }
+    ref, _ = routed_layer(parts, ne, ne, 0, router)
+    gpu, cache = routed_layer(parts, ne, slots, ne, router, reuse: true)
+    gpu.enable_device_routing(cache).should be_true
+    cache.seed_prefill(Array.new(ne) { |e| e.in?(8...24) ? 1 : 0 })
+    budget = cache.device_bytes
+    input = ->(counts : Array(Int32)) do
+      x = SHAInet::SimpleMatrix.new(counts.sum, d)
+      r = 0
+      counts.each_with_index do |n, col|
+        n.times do
+          x[r, col] = 1_f32
+          r += 1
+        end
+      end
+      x.to_cuda
+    end
+    prefill = ->(counts : Array(Int32)) do
+      x = input.call(counts)
+      expected = ref.forward_device_batch(x).not_nil!.to_flat_array
+      gpu.forward_device_batch(x).not_nil!.to_flat_array.should eq(expected)
+      x.free!
+    end
+    decode = ->(col : Int32) do
+      x = input.call(Array.new(4) { |i| i == col ? 1 : 0 })
+      expected = ref.forward_device_pairs(x).not_nil!.to_flat_array
+      gpu.forward_device_pairs(x).not_nil!.to_flat_array.should eq(expected)
+      x.free!
+    end
+
+    # Several groups reuse both staging buffers. IDs 0..7 run too early
+    # to replace 8..15, while 24..31 can replace them after their last use.
+    prefill.call([300, 220, 240, 264])
+    cache.streamed.should eq(16)
+    prefill.call([0, 0, 0, 10])
+    if ENV["SHAINET_QWEN4_PREFILL_REUSE"]? == "0"
+      cache.streamed.should eq(24)
+      next
+    end
+    cache.streamed.should eq(16)
+    decode.call(3)
+    cache.misses.should eq(0)
+
+    # Neither a long tail nor a single use in a short tail admits 0..7.
+    # Repeated use can replace cold 16..23 but not recently decoded 24..31.
+    prefill.call([65, 0, 0, 0])
+    prefill.call([1, 0, 0, 9])
+    prefill.call([10, 0, 0, 0])
+    cache.streamed.should eq(40)
+    decode.call(0)
+    decode.call(3)
+    cache.misses.should eq(0)
+
+    # All slots are now recent. Even a repeated miss must stay transient.
+    prefill.call([0, 10, 0, 0])
+    cache.streamed.should eq(48)
+    decode.call(0)
+    decode.call(3)
+    cache.misses.should eq(0)
+    cache.device_bytes.should eq(budget)
+  end
+
   it "protects late hits, promotes reused experts and keeps host fallback coherent" do
     pending! "no reuse kernel" unless SHAInet::CUDA.qwen4_route_reuse_available?
     d, ne, slots = 256, 16, 10
