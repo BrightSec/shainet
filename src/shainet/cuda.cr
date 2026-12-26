@@ -562,13 +562,27 @@ module SHAInet
                                 Pointer(Float32), Pointer(Float32), Int32, Int32, Pointer(Int32), Int32, Pointer(Int32), Int64, Int64, Int64, Int32)
     @@mmq_grouped_checked = false
     @@mmq_grouped_proc : MmqGroupedProc?
+    alias MmqDecodeGroupedProc = Proc(Int32, Pointer(Pointer(UInt8)), Pointer(Int8), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+    @@mmq_decode_grouped_proc : MmqDecodeGroupedProc?
 
     def mmq_grouped_available? : Bool
       unless @@mmq_grouped_checked
         @@mmq_grouped_checked = true
-        @@mmq_grouped_proc = load_kernel_proc("mmq_gemm_grouped", MmqGroupedProc) if mmq_available?
+        if mmq_available?
+          @@mmq_grouped_proc = load_kernel_proc("mmq_gemm_grouped", MmqGroupedProc)
+          @@mmq_decode_grouped_proc = load_kernel_proc("mmq_decode_grouped", MmqDecodeGroupedProc)
+        end
       end
       !@@mmq_grouped_proc.nil?
+    end
+
+    # Host pointer to the first projection in interleaved gate/up/down device addresses.
+    def mmq_decode_grouped(type : Int32, ptrs : Pointer(Pointer(UInt8)), wq : Pointer(Int8), ws : Pointer(Float32),
+                           wo : Pointer(Float32), slots : Int32, rows : Int32, k : Int32) : Bool
+      return false unless fn = @@mmq_decode_grouped_proc
+      status = fn.call(type, ptrs, wq, ws, wo, slots, rows, k)
+      raise "grouped MoE: weight decode failed" if status < 0
+      status > 0
     end
 
     # Every expert of a MoE group in one int8 GEMM launch: `tiles` {first row, row end, slot} runs of y

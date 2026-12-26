@@ -706,7 +706,7 @@ module SHAInet
           idx_dev.upload(all_idx, all_idx.size)
           w_dev.upload(all_w, all_w.size)
         end
-        return dst if GGUFMoEGrouped.forward(@experts, x, plan, idx_dev.ptr, w_dev.ptr, dst)
+        return dst if GGUFMoEGrouped.forward(@experts, x, plan, idx_dev.ptr, w_dev.ptr, dst, @route_cache)
         raise "grouped MoE: workspace allocation failed"
       end
 

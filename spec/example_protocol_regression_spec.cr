@@ -41,6 +41,48 @@ private class ScriptNetwork < SHAInet::Network
   end
 end
 
+private class ByteStreamTokenizer < SHAInet::BPETokenizer
+  getter decoded = 0
+
+  def decode(ids : Array(Int32)) : String
+    @decoded += ids.size
+    super
+  end
+end
+
+private class PrefixNetwork < ScriptNetwork
+  getter batches = [] of Int32
+  getter cached_positions = 0
+  getter saved = 0
+  property? reject_restore = false
+
+  def initialize
+    super([21])
+    self.use_kv_cache = true
+  end
+
+  def clear_cache!
+    @cached_positions = 0
+  end
+
+  def run(input : Array(Int32), *, return_matrix : Bool, stealth : Bool = false) : SHAInet::SimpleMatrix
+    @batches << input.size
+    @cached_positions += input.size
+    super
+  end
+
+  def snapshot_cache : SHAInet::Network::CacheSnapshot
+    @saved = @cached_positions
+    super
+  end
+
+  def restore_cache_snapshot!(snap : SHAInet::Network::CacheSnapshot) : Bool
+    return false if reject_restore?
+    @cached_positions = @saved
+    true
+  end
+end
+
 private class ScriptAgent < AgentDemo::Agent
   property reply : String = ""
   property? cancel_after_generation : Bool = false
@@ -48,6 +90,10 @@ private class ScriptAgent < AgentDemo::Agent
   def prompt_with(message : AgentDemo::Message, images : SHAInet::Qwen4Images)
     @messages << message
     build_prompt(images)
+  end
+
+  def prefill_for_test(ids : Array(Int32), images : SHAInet::Qwen4Images? = nil)
+    prefill(ids, images)
   end
 
   private def generate : Tuple(String, Array(Int32))
@@ -92,6 +138,88 @@ private def streamed_response_for(pieces : Array(String), with_tool : Bool = fal
 end
 
 describe "example tool and generation regressions" do
+  it "reuses only complete system slices after clear, preferring the live transcript on later turns" do
+    old_slice = ENV["SHAINET_PREFILL_SLICE"]?
+    old_cache = ENV["SHAINET_AGENT_SYSTEM_CACHE"]?
+    workspace = AgentDemo.workspace
+    begin
+      ENV["SHAINET_PREFILL_SLICE"] = "512"
+      ENV["SHAINET_AGENT_SYSTEM_CACHE"] = "1"
+      net = PrefixNetwork.new
+      agent = ScriptAgent.new(net, ScriptTokenizer.new([""]), [] of AgentDemo::Tool)
+      user = AgentDemo::Message.new("user", "hello")
+      prompt = agent.prompt_with(user, SHAInet::Qwen4Images.new)
+      agent.prefill_for_test(prompt)
+      net.saved.should be > 0
+      (net.saved % 512).should eq(0)
+      net.saved.should be < agent.overhead_tokens
+      net.cached_positions.should eq(prompt.size)
+      agent.prefill_for_test(prompt + [3, 4])
+      net.batches.last.should eq(2)
+
+      agent.reset
+      net.batches.clear
+      again = agent.prompt_with(user, SHAInet::Qwen4Images.new)
+      again.should eq(prompt)
+      agent.prefill_for_test(again)
+      net.batches.sum.should eq(prompt.size - net.saved)
+      net.cached_positions.should eq(prompt.size)
+
+      agent.reset
+      net.batches.clear
+      AgentDemo.switch_workspace!(File.join(__DIR__, "..", "examples"))
+      changed = agent.prompt_with(user, SHAInet::Qwen4Images.new)
+      agent.prefill_for_test(changed)
+      net.batches.sum.should eq(changed.size)
+
+      agent.reset
+      net.batches.clear
+      net.reject_restore = true
+      agent.prefill_for_test(changed)
+      net.batches.sum.should eq(changed.size)
+      net.cached_positions.should eq(changed.size)
+    ensure
+      AgentDemo.switch_workspace!(workspace)
+      old_slice ? (ENV["SHAINET_PREFILL_SLICE"] = old_slice) : ENV.delete("SHAINET_PREFILL_SLICE")
+      old_cache ? (ENV["SHAINET_AGENT_SYSTEM_CACHE"] = old_cache) : ENV.delete("SHAINET_AGENT_SYSTEM_CACHE")
+    end
+  end
+
+  it "streams split byte tokens without leaking tool markup or losing UTF-8 boundaries" do
+    tok = ByteStreamTokenizer.new
+    tok.hf_mode = true
+    tok.inv_vocab = Array.new(256) { |b| SHAInet::BPETokenizer.byte_to_unicode(b.to_u8).to_s }
+    io = IO::Memory.new
+    renderer = AgentDemo::StreamRenderer.new(io)
+    ids = [] of Int32
+    "ok \u{1f534} <tool_call>hidden</tool_call>done".each_byte do |b|
+      ids << b.to_i
+      renderer.feed_token(tok, ids)
+      io.to_s.valid_encoding?.should be_true
+    end
+    renderer.finish
+    tok.decoded.should eq(ids.size)
+    io.to_s.should start_with("ok \u{1f534} ")
+    io.to_s.should end_with("done")
+    io.to_s.should_not contain("hidden")
+    io.to_s.should_not contain("<tool")
+    io.to_s.should_not contain('\u{fffd}')
+  end
+
+  it "scrubs invalid input without losing the following split character or final partial byte" do
+    tok = SHAInet::BPETokenizer.new
+    tok.hf_mode = true
+    tok.inv_vocab = [Bytes[0xff, 0x61, 0xe2], Bytes[0x82, 0xac, 0x62, 0xf0]].map do |piece|
+      String.build { |s| piece.each { |b| s << SHAInet::BPETokenizer.byte_to_unicode(b) } }
+    end
+    io = IO::Memory.new
+    renderer = AgentDemo::StreamRenderer.new(io)
+    renderer.feed_token(tok, [0])
+    renderer.feed_token(tok, [0, 1])
+    renderer.finish
+    io.to_s.should eq(tok.decode([0, 1]).scrub)
+  end
+
   it "frames image rows as vision tokens, counts them and forgets them on clear" do
     tok = ScriptTokenizer.new([""])
     tok.vocab["<|vision_start|>"] = 22

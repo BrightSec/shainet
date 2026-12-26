@@ -1,6 +1,7 @@
 require "../dflash2_cuda"
 require "../qwen4_graph"
 require "../safetensors"
+require "../text/sampler"
 
 module SHAInet
   # RadixArk/Qwen4-35B-A3B-Dflash2. This sidecar has no tokenizer, embedding
@@ -10,6 +11,10 @@ module SHAInet
     # output, verifying a shorter prefix costs less work on rejected rows.
     DEFAULT_K = 3
     @@adaptive : Bool = ENV.fetch("SHAINET_DFLASH2_ADAPTIVE", "1") == "1"
+    @@lookup : Bool = ENV.fetch("SHAINET_DFLASH2_LOOKUP", "1") != "0"
+    @@sampling : Bool = ENV.fetch("SHAINET_DFLASH2_SAMPLING", "0") == "1"
+
+    record Draft, ids : Array(Int32), distributions : Array(Sampler::Distribution)? = nil
 
     def self.adaptive?(max_drafts : Int32) : Bool
       @@adaptive && max_drafts == 3 && CUDA.dflash2_adaptive_available?
@@ -24,6 +29,14 @@ module SHAInet
     FEATURE = WIDTH * TARGETS.size
     PLANES  = 5 * 2
     KV_DIM  = 2 * 128
+
+    CANDIDATES                 =   16
+    private PROPOSAL_TEMPERATURE_SCALE = 0.75
+
+    # Packed dflash2_scores output: candidate IDs, then transition scores.
+    def self.score_words(rows : Int32) : Int32
+      (rows + 1 + (rows - 1) * CANDIDATES) * CANDIDATES
+    end
 
     private class Storage
       getter ptr = Pointer(UInt8).null
@@ -133,7 +146,8 @@ module SHAInet
 
     private def initialize(file : SafeTensors::File, names : Array(String), size : UInt64)
       scratch = 32 * 1024 * 1024
-      @storage = Storage.new(size + scratch + 4_u64 * (WINDOW * FEATURE + PLANES * WINDOW * KV_DIM + 7 * 256 + 7))
+      output_words = DFlash2.score_words(BLOCK - 1)
+      @storage = Storage.new(size + scratch + 4_u64 * (WINDOW * FEATURE + PLANES * WINDOW * KV_DIM + 7 * 256 + output_words))
       dst = @storage.ptr
       buf = Bytes.new(4 * 1024 * 1024)
       names.each do |name|
@@ -196,9 +210,47 @@ module SHAInet
       @captured = 0
     end
 
-    def draft(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight, *, adaptive : Bool = false) : Array(Int32)
+    # Short matches often end just before a changing field or number.
+    private LOOKUP_MIN =   12
+    private LOOKUP_MAX =   64
+    private LOOKBACK   = 4096
+
+    # Match the committed suffix plus the new anchor against the same
+    # sequence. Prefer the most recent tie and require a full continuation.
+    def self.lookup(history : Array(Int32), anchor : Int32, k : Int32) : Array(Int32)?
+      return unless 1 <= k < BLOCK
+      first = Math.max(0, history.size - LOOKBACK)
+      best = LOOKUP_MIN - 1
+      start = -1
+      (history.size - k - 1).downto(first + LOOKUP_MIN - 1) do |i|
+        next unless history[i] == anchor
+        length = 1
+        while length < LOOKUP_MAX && i - length >= first && history[i - length] == history[history.size - length]
+          length += 1
+        end
+        next unless length > best
+        best = length
+        start = i + 1
+        break if length == LOOKUP_MAX
+      end
+      history[start, k] if start >= 0
+    end
+
+    getter lookup_hits = 0_u64
+
+    def draft(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight, *, adaptive : Bool = false,
+              history : Array(Int32)? = nil) : Array(Int32)
+      propose(anchor, k, embed, lm, nil, adaptive: adaptive, history: history).ids
+    end
+
+    def propose(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight, sampler : Sampler?, *,
+                adaptive : Bool = false, history : Array(Int32)? = nil) : Draft
       raise ArgumentError.new("DFlash2 draft needs one anchor and 1..7 proposals") unless 0 <= anchor < VOCAB && 1 <= k < BLOCK
       raise "uncommitted DFlash2 verify window" unless @captured.zero?
+      if @@lookup && history && history.size == @length && (proposals = DFlash2.lookup(history, anchor, k))
+        @lookup_hits += 1
+        return Draft.new(proposals)
+      end
       # Only the anchor changes between blocks. Prediction reads but never
       # modifies the embeddings; the other seven rows can stay on the card.
       unless @mask_ready
@@ -233,6 +285,15 @@ module SHAInet
         lm.gemv_into(@hidden, @logits)
       end
       shorten = adaptive && k == 3 && CUDA.dflash2_adaptive_available?
+      if @@sampling && sampler && sampler.top_k.in?(2..20) && sampler.repetition_penalty == 1.0 &&
+         CUDA.dflash2_scores_available? && CUDA.dflash2_shortlist_available?
+        CUDA.dflash2_scores(@logits.device_ptr.not_nil!, @selector, @weights[1], @weights[2], @scratch,
+          @ids, anchor, VOCAB, k) || raise "DFlash2 transition scoring failed"
+        packed = Array.new(DFlash2.score_words(k), 0)
+        wait_for_result
+        transfer(packed.to_unsafe, @ids, packed.size * 4, CUDA::MemcpyKind::DeviceToHost)
+        return DFlash2.sample_path(packed, k, sampler, shorten)
+      end
       unless CUDA.dflash2_select(@logits.device_ptr.not_nil!, @selector, @weights[1], @weights[2], @scratch,
                @ids, anchor, VOCAB, k, adaptive: shorten)
         raise "DFlash2 candidate selection failed"
@@ -245,7 +306,39 @@ module SHAInet
         raise "invalid DFlash2 verification width" unless count == 1 || count == 3
         result.truncate(0, count)
       end
-      result
+      Draft.new(result)
+    end
+
+    # The first score vector follows the anchor. Later rows have a vector
+    # for every candidate of the preceding row, in the original GPU order.
+    def self.sample_path(packed : Array(Int32), rows : Int32, sampler : Sampler, adaptive : Bool) : Draft
+      raise ArgumentError.new("invalid DFlash2 scores") unless rows.in?(1...BLOCK) && packed.size == score_words(rows)
+      proposals = [] of Int32
+      distributions = [] of Sampler::Distribution
+      scores = SimpleMatrix.new(1, CANDIDATES)
+      vector = 0
+      mass = 1.0
+      rows.times do |r|
+        ids = packed[r * CANDIDATES, CANDIDATES]
+        scores.data.to_unsafe.copy_from((packed.to_unsafe + (rows + vector) * CANDIDATES).as(Pointer(Float32)), CANDIDATES)
+        # Keep the selector's unscaled confidence rule. Decide before
+        # drawing token two so its distribution isn't conditioned on length.
+        if adaptive && r < 2
+          peak = scores.data.max.to_f64
+          mass *= scores.data.sum { |v| Math.exp(v - peak) }
+          break if r == 1 && (!mass.finite? || mass > 2.0)
+        end
+        # The sidecar's scores are flatter than the target's. Sharpen only
+        # the proposal; acceptance always uses the actual distribution drawn.
+        q = sampler.distribution(scores, 0, ids, temperature: sampler.temperature * PROPOSAL_TEMPERATURE_SCALE)
+        # A degenerate draft row can still propose a deterministic token.
+        q ||= Sampler::Distribution.new([ids.first], [1.0])
+        id = q.draw(sampler.rng)
+        distributions << q
+        proposals << id
+        vector = 1 + r * CANDIDATES + ids.index(id).not_nil!
+      end
+      Draft.new(proposals, distributions)
     end
 
     # Draft selection has finished using the scratch and logits buffers.

@@ -995,6 +995,8 @@ module AgentDemo
     TAGS = {"<think>" => :think_open, "</think>" => :think_close,
             "<tool_call>" => :tool_open, "</tool_call>" => :tool_close}
     SPINNER = %w[⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏]
+    @utf8_tail = ""
+    @emitted = 0
 
     def initialize(@io : IO)
       # The answer is rendered as markdown; "Agent ❯ " is already on the line, hence col0 false.
@@ -1007,6 +1009,21 @@ module AgentDemo
       @spin = 0
       @status_shown = false
       @status_width = 0
+    end
+
+    def feed_token(tokenizer : SHAInet::BPETokenizer, ids : Array(Int32))
+      if tokenizer.hf_mode?
+        # Byte BPE pieces compose exactly, but a code point can span tokens.
+        bytes = @utf8_tail + tokenizer.decode([ids.last])
+        @utf8_tail = ""
+        text = AgentDemo.complete_utf8(bytes) { |tail| @utf8_tail = tail }
+        feed(text) unless text.empty?
+      else
+        # Word BPE only emits a word when its end marker arrives.
+        text = AgentDemo.complete_utf8(tokenizer.decode(ids))
+        feed(text.byte_slice(@emitted)) if text.bytesize > @emitted
+        @emitted = text.bytesize
+      end
     end
 
     def feed(text : String)
@@ -1034,6 +1051,8 @@ module AgentDemo
     end
 
     def finish
+      feed(@utf8_tail.scrub) unless @utf8_tail.empty?
+      @utf8_tail = ""
       clear_status
       emit(@pending)
       @pending = ""
@@ -1603,6 +1622,10 @@ module AgentDemo
     @nl : Array(Int32)
     @stop_ids : Array(Int32)
     @system_block : String
+    @system_key : Tuple(String, Bool)?
+    @system_tokens = [] of Int32
+    @system_snapshot : SHAInet::Network::CacheSnapshot?
+    @system_cache = ENV.fetch("SHAINET_AGENT_SYSTEM_CACHE", "1") != "0"
 
     # Optional bottom-line status bar. Nil when not on a tty, so every update site can call it
     # unconditionally without a second tty check.
@@ -1666,6 +1689,16 @@ module AgentDemo
     THINKING = QwenThinking.mode(nil)
 
     private def system_ids : Array(Int32)
+      key = {AgentDemo.workspace, QwenThinking.qwen4?}
+      if @system_key != key
+        @system_tokens = encode_system
+        @system_key = key
+        @system_snapshot = nil
+      end
+      @system_tokens
+    end
+
+    private def encode_system : Array(Int32)
       body = "#{@system_block}\n\n<WORKSPACE>\nAll relative paths resolve " \
              "against #{AgentDemo.workspace}\nThis is a #{AgentDemo.host_os} host. You are already in that " \
              "directory — do not cd to it, and never search the filesystem for it.\n</WORKSPACE>"
@@ -1713,7 +1746,7 @@ module AgentDemo
       # tried `cd /Users/...` -- a macOS path, on Linux -- and then `find / -name agent.cr`, a scan of
       # the entire filesystem, to work out its own location. Every path it handles is relative to this
       # directory, so it is the one fact the prompt cannot afford to omit.
-      ids = system_ids
+      ids = system_ids.dup
       @messages.each do |m|
         if image = m.image
           append_image(ids, m, image, images)
@@ -1735,9 +1768,7 @@ module AgentDemo
 
     def reset
       @messages.clear
-      # Also drop the KV cache. Prefix reuse would stay correct without this -- a shorter
-      # prompt cannot be an extension of the old cache, so it would fall back to a full
-      # prefill -- but there is no reason to keep the old conversation's cache resident.
+      # Only the system-only snapshot survives a conversation reset.
       reset_cache!
     end
 
@@ -1989,10 +2020,80 @@ module AgentDemo
       @cache_ids.clear
     end
 
-    # The single public entry for a cache reset, used after an unexpected error mid-turn: the KV cache
-    # may hold tokens @cache_ids does not, so the next turn prefills from scratch instead of trusting it.
+    # A failed turn may have left partially updated state. Don't trust either cache.
     def drop_cache!
+      @system_snapshot = nil
       reset_cache!
+    end
+
+    private def prefill_slice : Int32
+      ENV.fetch("SHAINET_PREFILL_SLICE", "0").to_i
+    end
+
+    # Changing the boundary of a quantized prefill can change its logits.
+    # Cache only complete slices; the last partial slice stays with the user.
+    private def system_prefix : Array(Int32)?
+      return unless @system_cache && @net.use_kv_cache?
+      slice = prefill_slice
+      slice = SHAInet::Network.prefill_rows if slice <= 0
+      return unless slice > 0
+      ids = system_ids
+      return if ids.size < slice || ids.size >= @max_context
+      ids.first(ids.size // slice * slice)
+    end
+
+    private def save_system_prefix(ids : Array(Int32))
+      unless @net.cached_positions == ids.size
+        @system_cache = false
+        reset_cache!
+        return
+      end
+      @cache_ids = ids
+      @system_snapshot = @net.snapshot_cache
+    rescue ex
+      drop_cache!
+      @system_cache = false
+      STDERR.puts "  system cache unavailable: #{ex.message}".colorize(:dark_gray)
+    end
+
+    private def restore_system_prefix(ids : Array(Int32), snapshot : SHAInet::Network::CacheSnapshot)
+      if @net.restore_cache_snapshot!(snapshot) && @net.cached_positions == ids.size
+        @cache_ids = ids
+      else
+        drop_cache!
+      end
+    rescue ex
+      drop_cache!
+      @system_cache = false
+      STDERR.puts "  system cache restore failed: #{ex.message}".colorize(:dark_gray)
+    end
+
+    # Readline blocks its thread. Keep all model work on the original thread
+    # and join the reader before any commands or generation can touch the agent.
+    def read_submission : String?
+      {% if Fiber.has_constant?("ExecutionContext") %}
+        if STDIN.tty? && @messages.empty? && @cache_ids.empty? && !@system_snapshot && (ids = system_prefix)
+          STDERR.puts "  warming #{ids.size} system tokens while you type".colorize(:dark_gray)
+          line = nil.as(String?)
+          reader = Fiber::ExecutionContext::Isolated.new("agent input") { line = AgentDemo.read_submission }
+          begin
+            reset_cache!
+            slice = prefill_slice
+            ids.each_slice(slice > 0 ? slice : ids.size) do |chunk|
+              @net.run(chunk, stealth: true, return_matrix: true)
+            end
+            save_system_prefix(ids)
+          rescue ex
+            reset_cache!
+            @system_cache = false
+            STDERR.puts "  system warmup skipped: #{ex.message}".colorize(:dark_gray)
+          ensure
+            reader.wait
+          end
+          return line
+        end
+      {% end %}
+      AgentDemo.read_submission
     end
 
     # Prefill `prompt`, reusing whatever the KV cache already holds.
@@ -2003,11 +2104,8 @@ module AgentDemo
     # multi-minute silence between an answer and the next action. It was never hidden
     # reasoning; it was prefill with nothing to show.
     #
-    # build_prompt appends, so consecutive prompts share a long prefix. Reuse is only taken
-    # when the cache is EXACTLY a prefix of the new prompt: a KV cache cannot drop a suffix,
-    # so a partial match cannot be salvaged. If the assistant's text re-tokenizes differently
-    # from the tokens that were generated, the common prefix simply ends early and this falls
-    # back to a full prefill -- slower, never wrong.
+    # Prefer the full live conversation. If it diverges, only an exact match
+    # of the saved text-only prefix is safe to restore.
     private def prefill(prompt : Array(Int32), images : SHAInet::Qwen4Images?) : SHAInet::SimpleMatrix
       shared = 0
       limit = Math.min(@cache_ids.size, prompt.size)
@@ -2020,22 +2118,33 @@ module AgentDemo
       cached = stack.try(&.images)
       images = nil if images.try(&.spans.empty?)
       same_images = SHAInet::Qwen4Images.same_prefix?(cached, images, shared)
-      if same_images && shared == @cache_ids.size && shared > 0 && shared < prompt.size
-        stack.images = images if stack && images
-        reused = shared
-        tail = prompt[shared..]
-        STDERR.puts "  reusing #{reused} cached tok · prefilling #{tail.size}".colorize(:dark_gray)
-        logits = run_prefill(tail, reused, prompt.size)
-        record_prefilled(prompt)
-        logits
-      else
-        STDERR.puts "  prefilling #{prompt.size} tok from scratch".colorize(:dark_gray) if prompt.size > 512
+      unless same_images && shared == @cache_ids.size && shared > 0 && shared < prompt.size
         reset_cache!
-        stack.images = images if stack && images
-        logits = run_prefill(prompt, 0, prompt.size)
-        record_prefilled(prompt)
-        logits
+        if (ids = system_prefix) && prompt.size > ids.size && prompt.first(ids.size) == ids &&
+           SHAInet::Qwen4Images.same_prefix?(nil, images, ids.size)
+          if snap = @system_snapshot
+            restore_system_prefix(ids, snap)
+          else
+            # Piped input and builds without isolated fibers warm lazily.
+            initial = run_prefill(ids, 0, prompt.size)
+            if AgentDemo.cancelled?
+              reset_cache!
+              return initial
+            end
+            save_system_prefix(ids)
+          end
+        end
       end
+      stack.images = images if stack && images
+      reused = @cache_ids.size
+      if reused > 0
+        STDERR.puts "  reusing #{reused} cached tok · prefilling #{prompt.size - reused}".colorize(:dark_gray)
+      elsif prompt.size > 512
+        STDERR.puts "  prefilling #{prompt.size} tok from scratch".colorize(:dark_gray)
+      end
+      logits = run_prefill(reused > 0 ? prompt[reused..] : prompt, reused, prompt.size)
+      record_prefilled(prompt)
+      logits
     end
 
     # Record what the KV cache now holds -- unless the prefill was interrupted, in which case throw the
@@ -2059,7 +2168,7 @@ module AgentDemo
     # Feed tokens to the model in slices so there is something to show. The KV cache
     # accumulates across calls, so slicing is equivalent to one call.
     private def run_prefill(ids : Array(Int32), already : Int32, total : Int32) : SHAInet::SimpleMatrix
-      slice = (ENV["SHAINET_PREFILL_SLICE"]? || "0").to_i
+      slice = prefill_slice
       slice = ids.size if slice <= 0
       logits = nil
       i = 0
@@ -2092,9 +2201,10 @@ module AgentDemo
           break
         end
       end
+      logits.not_nil!
+    ensure
       @net.prefill_progress = nil
       STDERR.print "\r\033[K"
-      logits.not_nil!
     end
 
     # Generate from an explicit prompt. When echo is set, the user-facing prose is streamed
@@ -2113,7 +2223,6 @@ module AgentDemo
       logits = prefill(prompt, images)
       generated = [] of Int32
       renderer = echo ? AgentDemo::StreamRenderer.new(STDERR) : nil
-      prev = ""
       expert_start = decode_expert_stats
       gen_started = Time.instant
       max_tokens.times do
@@ -2160,13 +2269,7 @@ module AgentDemo
         break if id < 0 || @stop_ids.includes?(id)
         break unless logits[row, id].finite?
         generated << id
-        # Decoded unconditionally, not just when echoing: the tool-call state above is derived from
-        # it, so a non-echoing call (/ask) needs it too.
-        full = AgentDemo.complete_utf8(@tokenizer.decode(generated))
-        if r = renderer
-          r.feed(full.byte_slice(prev.bytesize)) if full.bytesize > prev.bytesize
-        end
-        prev = full
+        renderer.try(&.feed_token(@tokenizer, generated))
         logits = @net.run([id], stealth: true, return_matrix: true).as(SHAInet::SimpleMatrix)
         # The sampled token is now in the cache too, so the next turn can reuse it.
         @cache_ids << id
@@ -2200,10 +2303,8 @@ module AgentDemo
     end
 
     # generate_from with speculative decoding: per step the drafter proposes `k` tokens after
-    # the one just sampled, the trunk runs all of them in one pass, and the drafts are kept while the
-    # trunk's own sample at each row agrees with them. A draft is accepted with exactly the trunk's
-    # probability for it, so the output follows the trunk's sampling distribution; the gain is that a
-    # step of ~1.4 single-token passes yields several tokens.
+    # the one just sampled. VerifyScores handles both deterministic proposals
+    # and probability-based acceptance; the first disagreement ends the block.
     #
     # Same contract as generate_from: stop tokens end the turn and are not fed to the cache,
     # Ctrl-C and steering are checked every step, and @cache_ids tracks what the cache holds.
@@ -2212,21 +2313,18 @@ module AgentDemo
       logits = prefill(prompt, images)
       generated = [] of Int32
       renderer = echo ? AgentDemo::StreamRenderer.new(STDERR) : nil
-      prev = ""
       expert_start = decode_expert_stats
       gen_started = Time.instant
       k = AgentDemo.spec_k
       adaptive = SHAInet::DFlash2.adaptive?(k)
+      flash = @net.qwen4.try(&.dflash)
+      lookup_start = flash.try(&.lookup_hits) || 0_u64
       steps = 0
       drafted = 0
       accepted = 0
       emit = ->(id : Int32) do
         generated << id
-        full = AgentDemo.complete_utf8(@tokenizer.decode(generated))
-        if r = renderer
-          r.feed(full.byte_slice(prev.bytesize)) if full.bytesize > prev.bytesize
-        end
-        prev = full
+        renderer.try(&.feed_token(@tokenizer, generated))
       end
 
       row = logits.rows - 1
@@ -2266,14 +2364,15 @@ module AgentDemo
         end
 
         base = @net.cached_positions
-        drafts = @net.draft_tokens(x, kk, adaptive: adaptive)
+        draft = @net.draft_for_sampling(x, kk, @sampler, adaptive: adaptive, lookup: true)
+        drafts = draft.ids
         toks = [x] + drafts
         rows = @net.verify_for_sampling(toks, @sampler.top_k)
         a = 0
         stop = false
         y = -1
         loop do
-          s = rows.sample(@sampler, a) || -1
+          s = rows.sample(@sampler, a, draft) || -1
           if a < drafts.size && s == drafts[a]
             # An accepted draft that is a stop token ends the turn: it is neither fed nor shown.
             if @stop_ids.includes?(s)
@@ -2299,6 +2398,9 @@ module AgentDemo
       if steps > 0 && ENV["SHAINET_SPEC_STATS"]?
         secs = (Time.instant - gen_started).total_seconds
         STDERR.puts "  #{"spec: #{generated.size} tok in #{secs.round(1)} s = #{(generated.size / secs).round(1)} tok/s · #{steps} steps, #{(accepted.to_f / steps).round(2)} drafts kept per step (#{100 * accepted // Math.max(drafted, 1)}%)".colorize(:dark_gray)}"
+        if flash && flash.lookup_hits > lookup_start
+          STDERR.puts "  DFlash2: #{flash.lookup_hits - lookup_start}/#{steps} steps drafted from history".colorize(:dark_gray)
+        end
         report_expert_stats(expert_start)
       end
       {@tokenizer.decode(generated).scrub, generated}
@@ -2941,7 +3043,7 @@ end
       STDERR.puts "#{AgentDemo::PROMPT}#{late}"
       input = late
     else
-      input = AgentDemo.read_submission
+      input = agent.read_submission
     end
     break if input.nil?
     input = input.scrub

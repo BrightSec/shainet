@@ -110,6 +110,39 @@ __global__ void tile_top(const float* logits, const Candidate* lists, Candidate*
     }
 }
 
+__device__ __forceinline__ float transition(const float* logits, const float* hidden,
+                                             const __nv_bfloat16* pred, const __nv_bfloat16* succ,
+                                             int row, int from, int id, int vocab) {
+    const int lane = threadIdx.x % 32;
+    float dot = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < rank; j += 32) {
+        const int col = j + lane;
+        const float p = __bfloat162float(pred[from * rank + col]);
+        const float s = __bfloat162float(succ[id * rank + col]);
+        dot = fmaf(p * hidden[row * rank + col], s, dot);
+    }
+    for (int d = 16; d; d >>= 1) dot += __shfl_down_sync(mask, dot, d);
+    return logits[row * vocab + id] + dot;
+}
+
+// Pack the candidate IDs followed by one score vector for the anchor
+// and one for each possible predecessor at each subsequent position.
+// This lets the host sample the whole conditional path in one readback.
+__global__ void transitions(const float* logits, const float* hidden, const __nv_bfloat16* pred,
+                            const __nv_bfloat16* succ, const Candidate* candidates, int* out,
+                            int anchor, int vocab, int rows) {
+    const int vector = blockIdx.x, row = (vector + k - 1) / k;
+    const int from = vector ? candidates[vector - 1].id : anchor;
+    const int warp = threadIdx.x / 32;
+    const int id = candidates[row * k + warp].id;
+    const float score = transition(logits, hidden, pred, succ, row, from, id, vocab);
+    if (threadIdx.x % 32 == 0) {
+        if (vector == row * k) out[row * k + warp] = id;
+        out[(rows + vector) * k + warp] = __float_as_int(score);
+    }
+}
+
 // One warp per candidate. Only the chosen predecessor crosses row boundaries.
 template<bool Adaptive>
 __global__ void walk(const float* logits, const float* hidden, const __nv_bfloat16* pred,
@@ -122,18 +155,10 @@ __global__ void walk(const float* logits, const float* hidden, const __nv_bfloat
     for (int row = 0; row < rows; ++row) {
         const int from = row == 0 ? anchor : previous;
         const int id = candidates[row * k + warp].id;
-        float dot = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < rank; j += 32) {
-            const int col = j + lane;
-            const float p = __bfloat162float(pred[from * rank + col]);
-            const float s = __bfloat162float(succ[id * rank + col]);
-            dot = fmaf(p * hidden[row * rank + col], s, dot);
-        }
-        for (int d = 16; d; d >>= 1) dot += __shfl_down_sync(mask, dot, d);
+        const float value = transition(logits, hidden, pred, succ, row, from, id, vocab);
         if (lane == 0) {
             ids[warp] = id;
-            scores[warp] = logits[row * vocab + id] + dot;
+            scores[warp] = value;
         }
         __syncthreads();
         if (warp == 0) {
@@ -174,7 +199,7 @@ extern "C" int dflash2_shortlist(const float* logits, void* scratch, float* out,
     return cudaGetLastError() == cudaSuccess;
 }
 
-template<bool Adaptive>
+template<bool Adaptive, bool Sample = false>
 static int dflash2_select_impl(const float* logits, const float* hidden, const void* pred,
                                const void* succ, void* scratch, int* out, int anchor,
                                int vocab, int rows) {
@@ -191,9 +216,18 @@ static int dflash2_select_impl(const float* logits, const float* hidden, const v
         if (cudaGetLastError() != cudaSuccess) return 0;
         lists = merged;
     }
-    walk<Adaptive><<<1, k * 32>>>(logits, hidden, static_cast<const __nv_bfloat16*>(pred),
-                                  static_cast<const __nv_bfloat16*>(succ), lists, out, anchor, vocab, rows);
+    auto p = static_cast<const __nv_bfloat16*>(pred);
+    auto s = static_cast<const __nv_bfloat16*>(succ);
+    if (Sample)
+        transitions<<<1 + (rows - 1) * k, k * 32>>>(logits, hidden, p, s, lists, out, anchor, vocab, rows);
+    else
+        walk<Adaptive><<<1, k * 32>>>(logits, hidden, p, s, lists, out, anchor, vocab, rows);
     return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" int dflash2_scores(const float* logits, const float* hidden, const void* pred,
+                              const void* succ, void* scratch, int* out, int anchor, int vocab, int rows) {
+    return dflash2_select_impl<false, true>(logits, hidden, pred, succ, scratch, out, anchor, vocab, rows);
 }
 
 extern "C" int dflash2_select(const float* logits, const float* hidden, const void* pred,

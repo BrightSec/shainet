@@ -1,6 +1,28 @@
 require "./spec_helper"
 
 describe SHAInet::DFlash2 do
+  it "drafts from the longest recent suffix including the anchor, preferring newer ties" do
+    suffix = (1..11).to_a
+    first = suffix + [12, 13, 14, 15]
+    second = suffix + [12, 21, 22, 23]
+    history = first + second + suffix
+    SHAInet::DFlash2.lookup(history, 12, 3).should eq([21, 22, 23])
+    SHAInet::DFlash2.lookup(history, 12, 1).should eq([21])
+    SHAInet::DFlash2.lookup(history, 99, 3).should be_nil
+    longer = [42] + first + second + [42] + suffix
+    SHAInet::DFlash2.lookup(longer, 12, 3).should eq([13, 14, 15])
+  end
+
+  it "declines short, incomplete and expired matches and handles overlapping repeats" do
+    suffix = (1..11).to_a
+    prefix = suffix + [12, 13, 14, 15]
+    SHAInet::DFlash2.lookup(prefix + suffix[1..], 12, 3).should be_nil
+    SHAInet::DFlash2.lookup(Array.new(18, 7), 7, 7).should be_nil
+    SHAInet::DFlash2.lookup(prefix + Array.new(4096, 0) + suffix, 12, 3).should be_nil
+    SHAInet::DFlash2.lookup([] of Int32, 12, 3).should be_nil
+    SHAInet::DFlash2.lookup(Array.new(19, 7), 7, 7).should eq(Array.new(7, 7))
+  end
+
   it "matches four separate Q5_K projections for each fused decode and verify width" do
     pending! "no CUDA" unless SHAInet::CUDA.fully_available?
     rng = Random.new(544)
@@ -252,6 +274,31 @@ describe SHAInet::DFlash2 do
           net.commit_verify!(prompt.size, tokens, 1)
           net.restore_cache!.should eq(prompt.size)
         end
+        sampler = SHAInet::Sampler.new(top_k: 20, top_p: 0.95, rng: Random.new(42))
+        block = net.draft_for_sampling(anchor, 3, sampler)
+        if ENV["SHAINET_DFLASH2_SAMPLING"]? == "1" && SHAInet::CUDA.dflash2_scores_available?
+          block.distributions.not_nil!.size.should eq(3)
+          window = [anchor] + block.ids
+          scores = net.verify_for_sampling(window, 20)
+          keep = 1
+          block.ids.each_with_index do |id, r|
+            break unless scores.sample(sampler, r, block) == id
+            keep += 1
+          end
+          net.commit_verify!(prompt.size, window, keep)
+          net.qwen4.not_nil!.history.should eq(prompt + window.first(keep))
+          net.restore_cache!.should eq(prompt.size)
+          again = net.draft_for_sampling(anchor, 3, SHAInet::Sampler.new(top_k: 20, top_p: 0.95, rng: Random.new(42)))
+          again.should eq(block)
+        else
+          block.ids.should eq(drafts.first(3))
+          block.distributions.should be_nil
+        end
+        {1, 40}.each do |limit|
+          fallback = net.draft_for_sampling(anchor, 3, SHAInet::Sampler.new(top_k: limit))
+          fallback.distributions.should be_nil
+          fallback.ids.should eq(drafts.first(3))
+        end
       end
       # Penalties need the full vocabulary before top-k selection.
       full = net.verify_for_sampling(tokens, 0)
@@ -288,6 +335,32 @@ describe SHAInet::DFlash2 do
       end
       generated.should eq(expected)
       steps.should be < 8
+
+      # A history hit skips prediction but must still leave the sidecar
+      # aligned after the target rejects the continuation and we rewind.
+      net.clear_cache!
+      suffix = (100..110).to_a
+      repeated = suffix + [111, 112, 113, 114] + suffix
+      net.run(repeated, stealth: true, return_matrix: true)
+      net.save_cache!(repeated.size)
+      flash = net.qwen4.not_nil!.dflash.not_nil!
+      hits = flash.lookup_hits
+      neural = net.draft_tokens(111, 3)
+      proposals = net.draft_tokens(111, 3, lookup: true)
+      if ENV["SHAINET_DFLASH2_LOOKUP"]? == "0"
+        proposals.should eq(neural)
+        flash.lookup_hits.should eq(hits)
+      else
+        proposals.should eq([112, 113, 114])
+        flash.lookup_hits.should eq(hits + 1)
+      end
+      window = [111] + proposals
+      net.verify_for_sampling(window, 20)
+      net.commit_verify!(repeated.size, window, 1)
+      flash.length.should eq(repeated.size + 1)
+      net.qwen4.not_nil!.history.should eq(repeated + [111])
+      net.restore_cache!.should eq(repeated.size)
+      net.draft_tokens(111, 3).should eq(neural)
     ensure
       old_dir ? (ENV["SHAINET_DFLASH2"] = old_dir) : ENV.delete("SHAINET_DFLASH2")
       old_k ? (ENV["SHAINET_SPEC_K"] = old_k) : ENV.delete("SHAINET_SPEC_K")

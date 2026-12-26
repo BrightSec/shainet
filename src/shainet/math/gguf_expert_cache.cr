@@ -53,8 +53,10 @@ module SHAInet
     @route_state : CudaMatrix?
     @indirect = false
     @seed_stamp = 0_u64
+    @seed_clock = 0_u64
     getter? seed_pending = false
     getter? reuse = false
+    @@prefill_reuse : Bool = ENV.fetch("SHAINET_QWEN4_PREFILL_REUSE", "1") != "0"
 
     def initialize(@parts : Array(Part), @n_experts : Int32, @n_slots : Int32, pin_count : Int32 = 0, *, reuse : Bool = false)
       raise ArgumentError.new("expert cache needs 1..#{@n_experts} slots, got #{@n_slots}") unless 1 <= @n_slots <= @n_experts
@@ -131,9 +133,70 @@ module SHAInet
         @slot_of[e] = s
         @stamp[s] = (@n_slots - s).to_u64
       end
-      @clock = 4_u64 * @n_slots
+      @seed_clock = @clock = 4_u64 * @n_slots
       @seed_stamp = @n_slots.to_u64
       @seed_pending = false
+    end
+
+    # Pick a bounded set of staged misses to keep for the next turn. Before
+    # decode, later prompt slices can refine the first slice's seed ranking.
+    # After decode, only short tails may replace cold, unused slots.
+    def prefill_targets(plan : Array(Tuple(Int32, Int32, Int32)), rows : Int32) : Hash(Int32, Int32)?
+      return unless @@prefill_reuse && @reuse && !@seed_pending
+      sync_route_state
+      seeding = @clock == @seed_clock
+      return if !seeding && rows > 64
+
+      # Borrowed slots can have the sentinel owner @n_experts.
+      counts = Array.new(@n_experts + 1, 0)
+      missing = [] of Int32
+      plan.each do |(e, _, n)|
+        counts[e] = n
+        next if n < 2
+        s = @slot_of[e]
+        if s < 0
+          missing << e
+        elsif !seeding
+          @stamp[s] = @clock
+        end
+      end
+      return if missing.empty?
+
+      protected_age = 2_u64 * @n_slots
+      victims = (0...@n_slots).select do |s|
+        seeding || (counts[@owner[s]].zero? && @clock - @stamp[s] >= protected_age)
+      end
+      victims.sort_by! { |s| {counts[@owner[s]], @stamp[s]} }
+      targets = {} of Int32 => Int32
+      missing.sort_by! { |e| {-counts[e], e} }.each do |e|
+        break if victims.empty? || targets.size == 32 || counts[@owner[victims.first]] >= counts[e]
+        # The grouped plan runs in expert ID order. An earlier expert is
+        # safe to overwrite only after this group's projections finish.
+        i = victims.index do |s|
+          old = @owner[s]
+          counts[old].zero? || (old < e && counts[old] < counts[e])
+        end
+        targets[e] = victims.delete_at(i) if i
+      end
+      targets
+    end
+
+    # Copy on the compute stream before the staging buffer is released.
+    # Use views rather than pool offsets: balancing can lend us another layer's slot.
+    def retain_prefill(e : Int32, slot : Int32, staged : Array(Pointer(UInt8)), offset : Int32)
+      old = @owner[slot]
+      @slot_of[old] = -1 if old < @n_experts
+      @owner[slot] = @n_experts
+      @stamp[slot] = 0_u64
+      @parts.each_with_index do |p, i|
+        dst = @views[slot][i].dev_ptr.as(Pointer(Void))
+        CUDA.memcpy_async(dst, staged[offset + i].as(Pointer(Void)), p.bytes, CUDA::MemcpyKind::DeviceToDevice,
+          Pointer(Void).null) || raise "expert cache: retaining staged weight failed"
+      end
+      @slot_of[e] = slot
+      @owner[slot] = e
+      # Refining the initial prompt must not count as decode demand for slot balancing.
+      @stamp[slot] = @clock == @seed_clock ? @seed_stamp : @clock
     end
 
     # Once per model, move cold slots between layers with identical layouts.
@@ -369,8 +432,7 @@ module SHAInet
       @parts[part].host + e.to_u64 * @parts[part].bytes
     end
 
-    # For a batched product that copies the uncached experts itself: the device bytes of part `part`
-    # of expert e when it is cached (counted as a hit), else null (counted as streamed, not admitted).
+    # A miss is counted as streamed even if the grouped path later retains it.
     def batch_ptr(e : Int32, part : Int32) : Pointer(UInt8)
       seed_default if @seed_pending
       sync_route_state

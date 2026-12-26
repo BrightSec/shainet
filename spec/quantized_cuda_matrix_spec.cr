@@ -4,10 +4,9 @@ describe SHAInet::QuantizedCudaMatrix do
   it "matches scalar Q8 projections exactly for Qwen4 verify and prefill tails" do
     pending! "no CUDA" unless SHAInet::CUDA.fully_available?
     rng = Random.new(546)
-    k = 8192
-    x = SHAInet::SimpleMatrix.new(17, k)
-    x.data.map! { (rng.rand - 0.5).to_f32 }
-    {256, 260}.each do |n|
+    [{8192, 256}, {8192, 260}, {256, 8192}].each do |(k, n)|
+      x = SHAInet::SimpleMatrix.new(17, k)
+      x.data.map! { (rng.rand - 0.5).to_f32 }
       weight = SHAInet::QuantizedCudaMatrix.new(k, n)
       weight.upload(Array.new(n * k) { rng.rand(-127..127).to_i8 }, Array.new(n * k // 32) { rng.rand.to_f32 })
       expected = (0...x.rows).flat_map { |r| weight.gemv(x.slice_rows(r, 1).to_cuda).to_flat_array }

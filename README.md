@@ -233,6 +233,16 @@ During prefill, device routing returns just the eight selected logits and IDs
 per token. The host still normalizes them and groups tokens by expert. Grouped
 MoE uploads uncached pinned weights directly; mmap weights still use staging
 buffers. `SHAINET_MOE_DIRECT_PREFILL=0` restores packed host copies.
+For groups of 2–32 experts, CUDA unpacks each projection's weights in one
+launch. `SHAINET_MOE_BATCH_DECODE=0` restores per-expert unpacking, also
+used for larger groups and older kernel libraries. This affects prefill,
+not token generation.
+
+Qwen4 prefill also shares Q8 weights and activations across four input rows
+and four output columns in the hyper-connection projections. Set
+`SHAINET_QWEN4_HC_PREFILL=0` to use the previous kernels. Rebuild with
+`./build_cuda_kernels.sh` and recompile the agent or server for both changes.
+
 Text-only sparse prefill selects attention blocks on the GPU for up to 4096
 query rows at a time. `SHAINET_QWEN4_QSA_PREFILL=0` forces host selection.
 Older CUDA libraries fall back to host selection for both operations.
@@ -245,6 +255,14 @@ and overlaps cache fills with the shared expert. The RAM and VRAM budgets
 do not change. `SHAINET_QWEN4_EXPERT_REUSE=0` restores the original LRU
 path. `SHAINET_SPEC_STATS=1` reports the MiB of expert weights loaded by
 decode misses, excluding initial seeding, prefill and PCIe protocol overhead.
+
+Grouped prefill can retain up to 32 already-staged experts per layer and
+slice without another host transfer. Only experts used by at least two
+tokens qualify. Later slices of the initial prompt can replace less-used
+experts after their last read. Once decoding starts, only tails of at most
+64 tokens can replace cold slots unused by that tail. This uses the same
+VRAM budget and requires the DFlash 2 reuse path above. Set
+`SHAINET_QWEN4_PREFILL_REUSE=0` to keep prefill misses temporary.
 
 After the first 64 verification rows (including rejected drafts), DFlash 2
 redistributes expert slots once per loaded model. Layers that used fewer
@@ -314,8 +332,17 @@ when the target rejects early. Try 7 on predictable output and compare
 both drafters. Unset `SHAINET_DFLASH2` to return to MTP; do not set both
 `SHAINET_MTP` and `SHAINET_DFLASH2`.
 
+For repeated text such as code edits, the agent and server first look for
+the current suffix (including the newly sampled token) in the last 4,096
+committed tokens. A match of 12–64 tokens with a complete continuation
+supplies the proposals without running the DFlash 2 draft model. The target
+still verifies every proposal and commits only the accepted prefix.
+`SHAINET_SPEC_STATS=1` reports lookup hits in the agent. Set
+`SHAINET_DFLASH2_LOOKUP=0` to disable lookup. `Network#draft_tokens` only
+uses it when passed `lookup: true`.
+
 At the default DFlash 2 width (`SHAINET_SPEC_K=3`), the agent and server
-verify just the first proposal when the draft selector is unsure.
+verify just the first proposal when lookup misses and the draft selector is unsure.
 The selector estimates confidence from its top 16 transition-adjusted scores
 at each of the first two positions. If the product of the two winning
 probabilities is below 0.5, the target skips the last two proposals.
@@ -336,13 +363,30 @@ instead of spinning before reading draft IDs, verified hidden rows and
 shortlisted scores. It works independently of graphs and can add a little
 wake-up latency.
 
-The selector proposes a greedy path through 16 candidates per position.
-The target still samples each row using its own settings and accepts only
-matching tokens, not the selector's probabilities. This is not the sampling
+By default the selector proposes a greedy path through 16 candidates per
+position. The target samples each row using its own settings and accepts
+only matching tokens, not the selector's probabilities. This is not the sampling
 algorithm or the NVFP4 target used for the model card benchmarks. The
 sidecar is experimental; it can be slower than MTP. For a greedy comparison,
 set `SHAINET_AGENT_GREEDY=1` (top-k 1) or use `temperature: 0` on the server.
 The agent's normal sampling settings are unchanged unless you opt in.
+
+**Experimental probability-based acceptance:** rebuild the kernels and
+agent or server, then set `SHAINET_DFLASH2_SAMPLING=1`. For top-k 2–20
+the host samples a draft from the 16 transition-adjusted candidates at
+each position, conditioned on the preceding sampled token. The proposal
+uses the client's top-k and top-p and 0.75 times its temperature. The
+target distribution `p` keeps the original settings. Given a proposal `x`
+drawn from `q`, the verifier accepts with probability `min(1, p(x)/q(x))`.
+On rejection it samples from normalized `max(p - q, 0)` and ends the block.
+The extra row after a fully accepted block is sampled from the target.
+
+This preserves the target distribution, **not the same text for a given
+seed**. Speed depends on the workload. Greedy decoding, larger top-k,
+presence/frequency penalties, MTP, history matches and older CUDA libraries
+keep the previous path. `Network#draft_tokens` remains deterministic; for
+sampled proposals pass the result of `Network#draft_for_sampling` to
+`VerifyScores#sample` along with the sampler and row.
 
 During verification the agent and server transfer only the target's top-k
 scores and token IDs for k up to 20. Larger k and server presence/frequency
@@ -656,6 +700,15 @@ net.train(
   (file tools + shell, context management, streaming UI) built entirely on
   `Network#run`. Run it against a local instruct model, e.g.
   `SHAINET_Q4=1 SHAINET_MOE_OFFLOAD=1 crystal run examples/agent.cr -Denable_cuda -- /path/to/model-dir`.
+  The agent warms complete prefill chunks of the system prompt while you
+  type the first message. Any partial chunk stays with the user message to
+  preserve quantized batch boundaries. Piped input warms on the first turn.
+  One system-only snapshot stays in host RAM across `/clear` (about 107 MiB
+  for a 2,048-token Qwen4 DFlash 2 prefix with Q4 KV). Changing workspace
+  invalidates it. Nothing is written to disk by this cache. Set
+  `SHAINET_AGENT_SYSTEM_CACHE=0` to disable warmup and snapshot reuse.
+  The terminal decodes new byte-level tokens incrementally, holding back
+  incomplete UTF-8 characters until the next token.
 - OpenAI-compatible API server: `examples/openai_server.cr` serves a loaded
   model over a subset of the OpenAI REST API (`POST /v1/chat/completions` with
   streaming SSE, `GET /v1/models`), so existing OpenAI clients (the `openai`

@@ -7,6 +7,44 @@ private def logits_row(values : Array(Float32)) : SHAInet::SimpleMatrix
 end
 
 describe SHAInet::Sampler do
+  it "corrects sampled drafts to the target distribution across different shortlist supports" do
+    # Temperature and nucleus filtering leave target masses 0.5, 0.3, 0.2.
+    sampler = SHAInet::Sampler.new(temperature: 0.5, top_k: 4, top_p: 0.9, rng: Random.new(236))
+    logits = logits_row([5, 3, 2, 1].map { |w| (0.5 * Math.log(w)).to_f32 })
+    scores = SHAInet::Network::VerifyScores.new(logits, [42, 7, 22, 31])
+    q = SHAInet::Sampler::Distribution.new([7, 42, 99], [0.6, 0.1, 0.3])
+    counts = Hash(Int32, Int32).new(0)
+    accepted = 0
+    trials = 20_000
+    trials.times do
+      id = q.draw(sampler.rng)
+      draft = SHAInet::DFlash2::Draft.new([id], [q])
+      got = scores.sample(sampler, 0, draft).not_nil!
+      counts[got] += 1
+      accepted += 1 if got == id
+    end
+    counts.keys.sort.should eq([7, 22, 42])
+    {42 => 0.5, 7 => 0.3, 22 => 0.2}.each do |id, p|
+      (counts[id] / trials).should be_close(p, 0.015)
+    end
+    (accepted / trials).should be_close(0.4, 0.015) # sum min(p, q)
+  end
+
+  it "handles certain acceptance, disjoint support, the bonus row and missing target scores" do
+    sampler = SHAInet::Sampler.new(top_k: 2, rng: Random.new(42))
+    q = SHAInet::Sampler::Distribution.new([15], [1.0])
+    draft = SHAInet::DFlash2::Draft.new([15], [q])
+    logits = SHAInet::SimpleMatrix.from_a([[0.0, -Float64::INFINITY], [0.0, -Float64::INFINITY]])
+    scores = SHAInet::Network::VerifyScores.new(logits, [15, 0, 19, 0])
+    scores.sample(sampler, 0, draft).should eq(15)
+    scores.sample(sampler, 1, draft).should eq(19)
+    logits.data[0] = Float32::NAN
+    logits.data[1] = 1_f32
+    scores.sample(sampler, 0, draft).should eq(0)
+    logits.data[1] = Float32::INFINITY
+    scores.sample(sampler, 0, draft).should be_nil
+  end
+
   it "penalizes distinct tokens once within the requested window" do
     s = SHAInet::Sampler.new(repetition_penalty: 2.0)
     m = logits_row([4.0_f32, -4.0_f32])

@@ -1040,12 +1040,66 @@ __global__ void qwen4_hc_q8_kernel(const float* __restrict__ x, const signed cha
         }
     }
 }
+
+// Prefill has enough rows to tile both axes. Share each activation across
+// four columns and each weight across four rows, keeping the 256-way sum.
+template<int K>
+__global__ void qwen4_hc_q8_prefill(const float* __restrict__ x, const signed char* __restrict__ q,
+                                     const float* __restrict__ scales, float* __restrict__ y, int n) {
+    const int t = threadIdx.x, col = blockIdx.x * 4, row = blockIdx.y * 4;
+    float acc[4][4][2] = {};
+    #pragma unroll 2
+    for (int b = 0; b < K; b += 256) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int k = b + t + p * 128;
+            float input[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) input[i] = x[(long)(row + i) * K + k];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int offset = (col + j) * K + k;
+                const float v = q[offset], s = scales[offset / Q8_BLK];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) acc[i][j][p] += v * input[i] * s;
+            }
+        }
+    }
+    __shared__ float tmp[16][128];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) tmp[i * 4 + j][t] = acc[i][j][0] + acc[i][j][1];
+    }
+    __syncthreads();
+    const int lane = t & 31;
+    for (int m = t >> 5; m < 16; m += 4) {
+        const float* a = tmp[m] + lane;
+        float v = (a[0] + a[64]) + (a[32] + a[96]);
+        for (int d = 16; d; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
+        if (!lane) y[(long)(row + m / 4) * n + col + m % 4] = v;
+    }
+}
 } // extern "C++"
 
 void gemm_q8_f32(const float* x, const signed char* q, const float* scales,
                  float* y, int M, int N, int K) {
     const bool hc = K == 8192 && (N == 260 || N == 256);
-    if (hc && M >= 8) {
+    static const bool tiled = [] {
+        const char* e = getenv("SHAINET_QWEN4_HC_PREFILL");
+        return !(e && e[0] == '0');
+    }();
+    if (tiled && M > 8 && M / 4 <= 65535 && (hc || (K == 256 && N == 8192))) {
+        const int groups = M / 4;
+        dim3 grid(N / 4, groups);
+        if (hc)
+            qwen4_hc_q8_prefill<8192><<<grid, 128>>>(x, q, scales, y, N);
+        else
+            qwen4_hc_q8_prefill<256><<<grid, 128>>>(x, q, scales, y, N);
+        x += (long)groups * 4 * K;
+        y += (long)groups * 4 * N;
+        M %= 4;
+    } else if (hc && M >= 8) {
         const int groups = M / 8;
         qwen4_hc_q8_kernel<8, 128><<<dim3(N, groups), 128>>>(x, q, scales, y, N);
         x += (long)groups * 8 * K;
@@ -5632,10 +5686,24 @@ __device__ __forceinline__ void mmq_mma16(int* c, unsigned int a0, unsigned int 
 #endif
 }
 
+// Pass the device addresses as kernel arguments. The host staging plan can
+// be reused immediately, without a synchronous pointer-table upload.
+struct MMQWeights {
+    static constexpr int capacity = 32;
+    const unsigned char* ptr[capacity];
+};
+
 template <int TYPE>
-__global__ void mmq_decode_rows_kernel(const unsigned char* __restrict__ w, signed char* __restrict__ wq,
+__global__ void mmq_decode_rows_kernel(MMQWeights weights, signed char* __restrict__ wq,
                                        float* __restrict__ ws, float* __restrict__ wo,
                                        int row0, int rows, int K, int block_bytes) {
+    const unsigned char* w = weights.ptr[blockIdx.y];
+    // Grouped GEMM reserves two scale floats per 32 values, even for
+    // formats using only one. Single-matrix calls always use slot zero.
+    const long offset = (long)blockIdx.y * rows * K;
+    wq += offset;
+    ws += offset / 16;
+    wo += offset / 32;
     __shared__ unsigned int s_grid[512];
     __shared__ unsigned char s_ksigns[128];
     __shared__ unsigned long long s_grid64[MMQ_S16(TYPE) ? 1024 : 1];
@@ -5916,11 +5984,11 @@ void mmq_quantize_swiglu(const float* gate, const float* up, signed char* xq, fl
     mmq_quantize_swiglu_kernel<<<(unsigned int)((warps * 32 + 255) / 256), 256>>>(gate, up, xq, xs, xsum, M, K);
 }
 
-// `ggml_type` is the GGUF type id. Returns 0 for a type this path does not decode.
-int mmq_decode_rows(int ggml_type, const unsigned char* w, signed char* wq, float* ws, float* wo,
-                    int row0, int rows, int K) {
+static int mmq_decode_launch(int ggml_type, const MMQWeights& w, signed char* wq, float* ws, float* wo,
+                             int row0, int rows, int K, int slots) {
     const long items = (long)rows * (K / 256);
-    const int grid = iq_dequant_grid(items);
+    const int blocks = iq_dequant_grid(items * slots);
+    dim3 grid((blocks + slots - 1) / slots, slots);
     switch (ggml_type) {
     case 12: mmq_decode_rows_kernel<MMQ_TYPE_Q4K><<<grid, 256>>>(w, wq, ws, wo, row0, rows, K, 144); return 1;
     case 23: mmq_decode_rows_kernel<MMQ_TYPE_IQ4XS><<<grid, 256>>>(w, wq, ws, wo, row0, rows, K, 136); return 1;
@@ -5931,6 +5999,21 @@ int mmq_decode_rows(int ggml_type, const unsigned char* w, signed char* wq, floa
     case 22: mmq_decode_rows_kernel<MMQ_TYPE_IQ2S><<<grid, 256>>>(w, wq, ws, wo, row0, rows, K, 82); return 1;
     default: return 0;
     }
+}
+
+int mmq_decode_rows(int ggml_type, const unsigned char* w, signed char* wq, float* ws, float* wo,
+                    int row0, int rows, int K) {
+    return mmq_decode_launch(ggml_type, {{w}}, wq, ws, wo, row0, rows, K, 1);
+}
+
+int mmq_decode_grouped(int ggml_type, const unsigned char* const* ptrs, signed char* wq, float* ws,
+                       float* wo, int slots, int rows, int K) {
+    MMQWeights w = {};
+    if (!ptrs || slots < 1 || slots > MMQWeights::capacity || rows < 1 || K < 256 || K % 256) return 0;
+    // ptrs points at the requested projection in interleaved gate/up/down triples.
+    for (int s = 0; s < slots; ++s) w.ptr[s] = ptrs[3 * s];
+    if (!mmq_decode_launch(ggml_type, w, wq, ws, wo, 0, rows, K, slots)) return 0;
+    return cudaGetLastError() == cudaSuccess ? 1 : -1;
 }
 
 extern "C++" {
