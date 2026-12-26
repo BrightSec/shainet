@@ -674,6 +674,15 @@ net.train(
   (file tools + shell, context management, streaming UI) built entirely on
   `Network#run`. Run it against a local instruct model, e.g.
   `SHAINET_Q4=1 SHAINET_MOE_OFFLOAD=1 crystal run examples/agent.cr -Denable_cuda -- /path/to/model-dir`.
+  The agent warms complete prefill chunks of the system prompt while you
+  type the first message. Any partial chunk stays with the user message to
+  preserve quantized batch boundaries. Piped input warms on the first turn.
+  One system-only snapshot stays in host RAM across `/clear` (about 107 MiB
+  for a 2,048-token Qwen4 DFlash 2 prefix with Q4 KV). Changing workspace
+  invalidates it. Nothing is written to disk by this cache. Set
+  `SHAINET_AGENT_SYSTEM_CACHE=0` to disable warmup and snapshot reuse.
+  The terminal decodes new byte-level tokens incrementally, holding back
+  incomplete UTF-8 characters until the next token.
 - OpenAI-compatible API server: `examples/openai_server.cr` serves a loaded
   model over a subset of the OpenAI REST API (`POST /v1/chat/completions` with
   streaming SSE, `GET /v1/models`), so existing OpenAI clients (the `openai`

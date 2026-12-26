@@ -9,12 +9,25 @@ module AgentDemo
   # back an incomplete tail (at most 3 bytes) lets the next token finish it. Bytes that are invalid
   # for good, not merely incomplete, are still scrubbed, so the result is always valid.
   def self.complete_utf8(s : String) : String
+    complete_utf8(s) { }
+  end
+
+  def self.complete_utf8(s : String, &) : String
     return s if s.valid_encoding?
     bytes = s.to_slice
     (1..3).each do |k|
       break if k > bytes.size
-      t = String.new(bytes[0, bytes.size - k])
-      return t if t.valid_encoding?
+      lead = bytes[bytes.size - k]
+      next if lead.in?(0x80..0xbf)
+      width = case lead
+              when 0xc2..0xdf then 2
+              when 0xe0..0xef then 3
+              when 0xf0..0xf4 then 4
+              else                 1
+              end
+      break if k >= width
+      yield s.byte_slice(bytes.size - k)
+      return s.byte_slice(0, bytes.size - k).scrub
     end
     s.scrub
   end
