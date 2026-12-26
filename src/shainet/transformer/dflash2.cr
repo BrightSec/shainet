@@ -10,6 +10,7 @@ module SHAInet
     # output, verifying a shorter prefix costs less work on rejected rows.
     DEFAULT_K = 3
     @@adaptive : Bool = ENV.fetch("SHAINET_DFLASH2_ADAPTIVE", "1") == "1"
+    @@lookup : Bool = ENV.fetch("SHAINET_DFLASH2_LOOKUP", "1") != "0"
 
     def self.adaptive?(max_drafts : Int32) : Bool
       @@adaptive && max_drafts == 3 && CUDA.dflash2_adaptive_available?
@@ -196,9 +197,42 @@ module SHAInet
       @captured = 0
     end
 
-    def draft(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight, *, adaptive : Bool = false) : Array(Int32)
+    # Short matches often end just before a changing field or number.
+    private LOOKUP_MIN =   12
+    private LOOKUP_MAX =   64
+    private LOOKBACK   = 4096
+
+    # Match the committed suffix plus the new anchor against the same
+    # sequence. Prefer the most recent tie and require a full continuation.
+    def self.lookup(history : Array(Int32), anchor : Int32, k : Int32) : Array(Int32)?
+      return unless 1 <= k < BLOCK
+      first = Math.max(0, history.size - LOOKBACK)
+      best = LOOKUP_MIN - 1
+      start = -1
+      (history.size - k - 1).downto(first + LOOKUP_MIN - 1) do |i|
+        next unless history[i] == anchor
+        length = 1
+        while length < LOOKUP_MAX && i - length >= first && history[i - length] == history[history.size - length]
+          length += 1
+        end
+        next unless length > best
+        best = length
+        start = i + 1
+        break if length == LOOKUP_MAX
+      end
+      history[start, k] if start >= 0
+    end
+
+    getter lookup_hits = 0_u64
+
+    def draft(anchor : Int32, k : Int32, embed : EmbeddingLayer, lm : QuantizedWeight, *, adaptive : Bool = false,
+              history : Array(Int32)? = nil) : Array(Int32)
       raise ArgumentError.new("DFlash2 draft needs one anchor and 1..7 proposals") unless 0 <= anchor < VOCAB && 1 <= k < BLOCK
       raise "uncommitted DFlash2 verify window" unless @captured.zero?
+      if @@lookup && history && history.size == @length && (proposals = DFlash2.lookup(history, anchor, k))
+        @lookup_hits += 1
+        return proposals
+      end
       # Only the anchor changes between blocks. Prediction reads but never
       # modifies the embeddings; the other seven rows can stay on the card.
       unless @mask_ready

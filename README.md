@@ -332,8 +332,17 @@ when the target rejects early. Try 7 on predictable output and compare
 both drafters. Unset `SHAINET_DFLASH2` to return to MTP; do not set both
 `SHAINET_MTP` and `SHAINET_DFLASH2`.
 
+For repeated text such as code edits, the agent and server first look for
+the current suffix (including the newly sampled token) in the last 4,096
+committed tokens. A match of 12–64 tokens with a complete continuation
+supplies the proposals without running the DFlash 2 draft model. The target
+still verifies every proposal and commits only the accepted prefix.
+`SHAINET_SPEC_STATS=1` reports lookup hits in the agent. Set
+`SHAINET_DFLASH2_LOOKUP=0` to disable lookup. `Network#draft_tokens` only
+uses it when passed `lookup: true`.
+
 At the default DFlash 2 width (`SHAINET_SPEC_K=3`), the agent and server
-verify just the first proposal when the draft selector is unsure.
+verify just the first proposal when lookup misses and the draft selector is unsure.
 The selector estimates confidence from its top 16 transition-adjusted scores
 at each of the first two positions. If the product of the two winning
 probabilities is below 0.5, the target skips the last two proposals.

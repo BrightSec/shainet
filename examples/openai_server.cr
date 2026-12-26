@@ -647,7 +647,7 @@ module OpenAIServer
         end
 
         base = @net.cached_positions
-        drafts = @net.draft_tokens(x, kk, adaptive: adaptive)
+        drafts = @net.draft_tokens(x, kk, adaptive: adaptive, lookup: true)
         toks = [x] + drafts
         limit_k = sampling.presence.zero? && sampling.frequency.zero? ? sampler.top_k : 0
         scores = @net.verify_for_sampling(toks, limit_k)

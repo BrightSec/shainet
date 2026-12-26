@@ -2319,6 +2319,8 @@ module AgentDemo
       gen_started = Time.instant
       k = AgentDemo.spec_k
       adaptive = SHAInet::DFlash2.adaptive?(k)
+      flash = @net.qwen4.try(&.dflash)
+      lookup_start = flash.try(&.lookup_hits) || 0_u64
       steps = 0
       drafted = 0
       accepted = 0
@@ -2364,7 +2366,7 @@ module AgentDemo
         end
 
         base = @net.cached_positions
-        drafts = @net.draft_tokens(x, kk, adaptive: adaptive)
+        drafts = @net.draft_tokens(x, kk, adaptive: adaptive, lookup: true)
         toks = [x] + drafts
         rows = @net.verify_for_sampling(toks, @sampler.top_k)
         a = 0
@@ -2397,6 +2399,9 @@ module AgentDemo
       if steps > 0 && ENV["SHAINET_SPEC_STATS"]?
         secs = (Time.instant - gen_started).total_seconds
         STDERR.puts "  #{"spec: #{generated.size} tok in #{secs.round(1)} s = #{(generated.size / secs).round(1)} tok/s · #{steps} steps, #{(accepted.to_f / steps).round(2)} drafts kept per step (#{100 * accepted // Math.max(drafted, 1)}%)".colorize(:dark_gray)}"
+        if flash && flash.lookup_hits > lookup_start
+          STDERR.puts "  DFlash2: #{flash.lookup_hits - lookup_start}/#{steps} steps drafted from history".colorize(:dark_gray)
+        end
         report_expert_stats(expert_start)
       end
       {@tokenizer.decode(generated).scrub, generated}
