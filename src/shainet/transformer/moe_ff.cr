@@ -111,9 +111,8 @@ module SHAInet
       sel
     end
 
-    # CPU / quantized path. Each token is routed independently; selected experts
-    # run via SwiGLUFF#forward (which itself dispatches to GPU gemv when its
-    # weights are quantized), and their outputs are summed with the gate weights.
+    # Prefer the device chain, then batch host GGUF experts. Decode and mixed
+    # weights keep the per-token path.
     def forward(x : SimpleMatrix) : SimpleMatrix
       if result = forward_device_decode(x)
         return result
@@ -122,6 +121,9 @@ module SHAInet
         return result
       end
       logits = Profile.measure("ffn.router") { router_logits(x) }
+      if x.rows > 1 && x.cols == @d_model && @router.is_a?(SimpleMatrix) && host_experts?
+        return forward_host_prefill(x, logits)
+      end
       out = SimpleMatrix.zeros(x.rows, @d_model)
       row = SimpleMatrix.new(1, @d_model)
       x.rows.times do |t|
@@ -131,6 +133,54 @@ module SHAInet
           ey = @experts[e].forward(row) # [1, d_model]
           Profile.measure("ffn.combine") do
             @d_model.times { |c| out[t, c] = out[t, c] + w * ey[0, c] }
+          end
+        end
+      end
+      out
+    end
+
+    private def host_experts? : Bool
+      @experts.all? do |ex|
+        ex.gate_proj.is_a?(GGUFHostMatrix) && ex.up_proj.is_a?(GGUFHostMatrix) && ex.down_proj.is_a?(GGUFHostMatrix)
+      end
+    end
+
+    # Bound retained expert outputs to 8 MiB (or one token's routes). All
+    # workspace is local to this call, reused across experts and tiles.
+    private def forward_host_prefill(x : SimpleMatrix, logits : SimpleMatrix) : SimpleMatrix
+      out = SimpleMatrix.zeros(x.rows, @d_model)
+      tile = (8 * 1024 * 1024 // sizeof(Float32) // @d_model // @top_k).clamp(1, Math.min(x.rows, 256))
+      batch = SimpleMatrix.new(tile, @d_model)
+      gating = Array(Tuple(Int32, Float64)).new(tile * @top_k)
+      buckets = Array.new(@num_experts) { [] of Int32 }
+      outputs = Array(SimpleMatrix?).new(@num_experts, nil)
+      cursors = Array.new(@num_experts, 0)
+      (0...x.rows).step(tile) do |start|
+        gating.clear
+        buckets.each(&.clear)
+        outputs.fill(nil)
+        cursors.fill(0)
+        Profile.measure("ffn.topk") do
+          Math.min(tile, x.rows - start).times { |i| top_k_gating(logits, start + i, gating) }
+          gating.each_with_index { |(e, _), i| buckets[e] << (start + i // @top_k) }
+        end
+        buckets.each_with_index do |tokens, e|
+          next if tokens.empty?
+          batch.rows = tokens.size
+          tokens.each_with_index do |t, i|
+            (batch.data.to_unsafe + i * @d_model).copy_from(x.data.to_unsafe + t * @d_model, @d_model)
+          end
+          outputs[e] = @experts[e].forward(batch)
+        end
+        # Replay the router's order, not expert order: the serial path rounds
+        # back to Float32 after every weighted addition.
+        Profile.measure("ffn.combine") do
+          gating.each_with_index do |(e, w), i|
+            t = start + i // @top_k
+            ey = outputs[e].not_nil!
+            r = cursors[e]
+            @d_model.times { |c| out[t, c] = out[t, c] + w * ey[r, c] }
+            cursors[e] += 1
           end
         end
       end

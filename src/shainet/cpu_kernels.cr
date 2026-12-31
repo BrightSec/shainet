@@ -43,7 +43,11 @@ module SHAInet::CPUKernels
     bytes, values = GGUF::BLOCK_SIZE[type]
     stride = (k.to_i64 + values - 1) // values * bytes
     parallel(n, m.to_i64 * k) do |first, last|
-      weights = Pointer(Float32).malloc(k)
+      # Each worker owns its row until the range finishes. Avoid a heap
+      # allocation per projection for common widths without caching pointers
+      # across fibers or sizing a stack allocation from the model.
+      scratch = uninitialized Float32[4096]
+      weights = k <= scratch.size ? scratch.to_unsafe : Pointer(Float32).malloc(k)
       (first...last).each do |col|
         unpack(type, w + col * stride, weights, k)
         m.times do |row|
