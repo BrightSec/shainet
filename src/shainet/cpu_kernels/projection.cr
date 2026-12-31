@@ -1,5 +1,50 @@
 module SHAInet::CPUKernels
   @[AlwaysInline]
+  private def self.project_rows(x, weights, y, m, n, k)
+    row = 0
+    {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:win32) %}
+      if AVX2 && k % 8 == 0
+        while row <= m - 4
+          dot4_avx2(x + row.to_i64 * k, weights, y + row.to_i64 * n, n, k)
+          row += 4
+        end
+      end
+    {% end %}
+    while row < m
+      y[row.to_i64 * n] = dot(x + row.to_i64 * k, weights, k)
+      row += 1
+    end
+  end
+
+  # Reuse a cache-sized slab of input activations across several output
+  # columns. Keep the entire K reduction intact, including its lane order.
+  # Cap both the activation and decoded-weight slabs at 192 KiB each.
+  private TILE_FLOATS = 49152
+
+  private def self.prefill_tiles(type, w, x, y, m, n, k, stride)
+    cols = Math.min(16, TILE_FLOATS // k)
+    rows = (TILE_FLOATS // k // 4) * 4
+    parallel((n - 1) // cols + 1, m.to_i64 * k * cols) do |first, last|
+      tile = uninitialized Float32[TILE_FLOATS]
+      (first...last).each do |idx|
+        start = idx * cols
+        width = Math.min(n - start, cols)
+        width.times do |j|
+          src = w + (start + j) * stride
+          dst = tile.to_unsafe + j * k
+          type.nvfp4? ? unpack_nvfp4(src, dst, k) : unpack(type, src, dst, k)
+        end
+        (0...m).step(rows) do |r|
+          count = Math.min(m - r, rows)
+          width.times do |j|
+            project_rows(x + r.to_i64 * k, tile.to_unsafe + j * k, y + r.to_i64 * n + start + j, count, n, k)
+          end
+        end
+      end
+    end
+  end
+
+  @[AlwaysInline]
   private def self.reduce8(sums : StaticArray(Float32, 8)) : Float32
     ((sums[0] + sums[4]) + (sums[1] + sums[5])) +
       ((sums[2] + sums[6]) + (sums[3] + sums[7]))

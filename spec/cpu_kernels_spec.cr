@@ -89,6 +89,25 @@ describe SHAInet::CPUKernels do
     outputs.each_with_index { |output, index| output.should eq(Array.new(257) { |i| index + i }) }
   end
 
+  it "keeps long prefill tiles and their partial edges identical to one-row decode" do
+    {Format::BF16, Format::NVFP4}.each do |type|
+      k, n, m = 1024, 35, 67
+      bytes, values = SHAInet::GGUF::BLOCK_SIZE[type]
+      data = Bytes.new(k // values * bytes * n) do |i|
+        if type.bf16?
+          i.odd? ? (60 + i % 5).to_u8 : (i * 17).to_u8!
+        else
+          i % 36 < 4 ? (i * 11 % 127).to_u8 : (i * 29 + 3).to_u8!
+        end
+      end
+      weight = SHAInet::GGUFHostMatrix.new(k, n, type, data.to_unsafe, data.size.to_u64, data)
+      x = SHAInet::SimpleMatrix.new(m, k)
+      x.data.map_with_index! { |_, i| Math.sin(i * 0.013).to_f32 }
+      y = weight.gemv(x)
+      m.times { |r| y.slice_rows(r, 1).data.should eq(weight.gemv(x.slice_rows(r, 1)).data) }
+    end
+  end
+
   it "applies both sign nibbles to four- and eight-lane IQ grids, including signed zero" do
     {Format::IQ3_S => 74, Format::IQ2_S => 34}.each do |type, offset|
       block = Bytes.new(SHAInet::GGUF::BLOCK_SIZE[type][0])

@@ -44,6 +44,10 @@ module SHAInet::CPUKernels
     return true if m <= 0 || n <= 0 || k <= 0
     bytes, values = GGUF::BLOCK_SIZE[type]
     stride = (k.to_i64 + values - 1) // values * bytes
+    if m >= 64 && k.in?(256..12288) && k % 64 == 0 && (type.bf16? || type.nvfp4?)
+      prefill_tiles(type, w, x, y, m, n, k, stride)
+      return true
+    end
     parallel(n, m.to_i64 * k) do |first, last|
       # Each worker owns its row until the range finishes. Avoid a heap
       # allocation per projection for common widths without caching pointers
@@ -65,19 +69,7 @@ module SHAInet::CPUKernels
         else
           unpack(type, src, weights, k)
         end
-        row = 0
-        {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:win32) %}
-          if AVX2 && k % 8 == 0
-            while row <= m - 4
-              dot4_avx2(x + row.to_i64 * k, weights, y + row.to_i64 * n + col, n, k)
-              row += 4
-            end
-          end
-        {% end %}
-        while row < m
-          y[row.to_i64 * n + col] = dot(x + row.to_i64 * k, weights, k)
-          row += 1
-        end
+        project_rows(x, weights, y + col, m, n, k)
       end
     end
     true
