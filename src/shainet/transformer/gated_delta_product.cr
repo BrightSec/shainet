@@ -14,6 +14,8 @@ module SHAInet
     end
 
     getter state : State
+    @device_memory : CudaMatrix?
+    @device_history : CudaMatrix?
     @key_width : Int32
     @value_width : Int32
     @heads : Int32
@@ -34,11 +36,16 @@ module SHAInet
     end
 
     def clear!
+      @device_memory.try(&.zero!)
+      @device_history.try(&.zero!)
       @state.memory.data.fill(0_f32)
       @state.history.data.fill(0_f32)
     end
 
     def snapshot : State
+      if memory = @device_memory
+        return State.new(memory.to_simple, @device_history.not_nil!.to_simple)
+      end
       State.new(@state.memory.clone, @state.history.clone)
     end
 
@@ -48,6 +55,34 @@ module SHAInet
       end
       @state.memory.data.to_unsafe.copy_from(saved.memory.data.to_unsafe, @state.memory.data.size)
       @state.history.data.to_unsafe.copy_from(saved.history.data.to_unsafe, @state.history.data.size)
+      if memory = @device_memory
+        restore_device(memory, saved.memory)
+        restore_device(@device_history.not_nil!, saved.history)
+      end
+    end
+
+    private def restore_device(dst, src)
+      dst.raw_data.to_unsafe.copy_from(src.data.to_unsafe, src.data.size)
+      dst.mark_host_modified!
+      dst.sync_to_device!("dory_restore")
+    end
+
+    def forward_device(device : DoryDevice, x : CudaMatrix, result : CudaMatrix)
+      memory = @device_memory ||= @state.memory.to_cuda
+      history = @device_history ||= @state.history.to_cuda
+      conv = device.buffer(:conv, x.rows, @w.conv.channels)
+      gated = device.buffer(:gated, x.rows, @w.output.rows)
+      CUDA.dory_gdp(gated.device_ptr.not_nil!, memory.device_ptr.not_nil!, history.device_ptr.not_nil!,
+        conv.device_ptr.not_nil!, device.constant(@w.conv.weight),
+        device.project(:v, @w.v, x).device_ptr.not_nil!, device.project(:k, @w.k, x).device_ptr.not_nil!,
+        device.project(:q, @w.q, x).device_ptr.not_nil!, device.project(:z, @w.z, x).device_ptr.not_nil!,
+        device.project(:alpha, @w.alpha, x).device_ptr.not_nil!, device.project(:beta, @w.beta, x).device_ptr.not_nil!,
+        device.constant(@w.a), device.constant(@w.dt), device.constant(@w.norm),
+        x.rows, @heads, @groups, @key_width, @value_width, @writes, @w.conv.kernel, @eps)
+      memory.mark_device_dirty!
+      history.mark_device_dirty!
+      gated.mark_device_dirty!
+      device.weight(@w.output).gemv_into(gated, result)
     end
 
     def forward(x : SimpleMatrix, cached : Bool) : SimpleMatrix

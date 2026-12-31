@@ -56,7 +56,7 @@ module SHAInet
     end
 
     record Pass, layers : Array(Layer), entry : Entry?, exit_gate : SimpleMatrix
-    record Snapshot, states : Array(GatedDeltaProduct::State), steps : Int32, last_loop : Bool do
+    record Snapshot, states : Array(GatedDeltaProduct::State), steps : Int32, last_loop : Bool, device : Bool do
       def bytes : Int64
         states.sum(0_i64, &.bytes)
       end
@@ -65,11 +65,12 @@ module SHAInet
     getter attention_blocks = [] of LlamaBlock
     getter max_context : Int32
     getter? last_loop : Bool
+    getter device : DoryDevice?
     @products = [] of GatedDeltaProduct
     @saved : Snapshot?
 
     def initialize(@input_layers : Array(Layer), @passes : Array(Pass), @output_layers : Array(Layer),
-                   @update : Linear, @alpha : Array(Float32), @max_context, @last_loop)
+                   @update : Linear, @alpha : Array(Float32), @max_context, @last_loop, @device : DoryDevice? = nil)
       super(@alpha.size, SHAInet.none)
       (@input_layers + @passes.flat_map(&.layers) + @output_layers).each do |layer|
         case op = layer.op
@@ -87,7 +88,10 @@ module SHAInet
     end
 
     def kv_bytes_per_token : UInt64
-      @attention_blocks.sum(0_u64) { |b| 2_u64 * b.num_kv_heads * b.host_kv_row_bytes }
+      @attention_blocks.sum(0_u64) do |b|
+        width = @device ? b.kv_dtype.row_bytes(b.head_dim) : b.host_kv_row_bytes.to_u64
+        2_u64 * b.num_kv_heads * width
+      end
     end
 
     def check_context!(rows, cached)
@@ -102,6 +106,9 @@ module SHAInet
 
     def forward_sequence(x : SimpleMatrix, cached : Bool) : SimpleMatrix
       start = cached ? @attention_blocks.first.cached_length : 0
+      if cached && (device = @device)
+        return device.forward(x, start, @input_layers, @passes, @output_layers, @update, @alpha)
+      end
       input = @input_layers.reduce(x) { |h, layer| layer.forward(h, cached, start) }
       state = input
       @passes.each do |pass|
@@ -126,11 +133,11 @@ module SHAInet
     end
 
     def snapshot
-      Snapshot.new(@products.map(&.snapshot), steps, last_loop?)
+      Snapshot.new(@products.map(&.snapshot), steps, last_loop?, !@device.nil?)
     end
 
     def compatible?(snap : Snapshot)
-      snap.steps == steps && snap.last_loop == last_loop? && snap.states.size == @products.size &&
+      snap.steps == steps && snap.last_loop == last_loop? && snap.device == !@device.nil? && snap.states.size == @products.size &&
         @products.each_with_index.all? do |op, i|
           saved = snap.states[i]
           saved.memory.data.size == op.state.memory.data.size && saved.history.data.size == op.state.history.data.size
