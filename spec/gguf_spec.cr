@@ -135,21 +135,24 @@ private def dory_fixture(path)
   write_float_gguf(path, "dory2", meta, tensors)
 end
 
-private def with_dory(loops, mode, dtype = "f32", &)
+private def with_dory(loops, mode, dtype = "f32", *, device = false, &)
   old_loops = ENV["SHAINET_DORY_LOOPS"]?
   old_mode = ENV["SHAINET_DORY_KV"]?
   old_dtype = ENV["SHAINET_DORY_KV_DTYPE"]?
+  old_device = ENV["SHAINET_DORY_DEVICE"]?
   path = File.tempname("dory", ".gguf")
   begin
     ENV["SHAINET_DORY_LOOPS"] = loops.to_s
     ENV["SHAINET_DORY_KV"] = mode
     ENV["SHAINET_DORY_KV_DTYPE"] = dtype
+    ENV["SHAINET_DORY_DEVICE"] = device ? "1" : "0"
     dory_fixture(path)
     yield SHAInet::HFLoader.load(path)
   ensure
     ENV["SHAINET_DORY_LOOPS"] = old_loops
     ENV["SHAINET_DORY_KV"] = old_mode
     ENV["SHAINET_DORY_KV_DTYPE"] = old_dtype
+    ENV["SHAINET_DORY_DEVICE"] = old_device
     File.delete?(path)
   end
 end
@@ -158,7 +161,82 @@ private def dory_scores(net, ids)
   net.run(ids, return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix).data
 end
 
+describe SHAInet::DoryWeight do
+  it "matches host decode and prefill with odd output widths and NVFP4 scales", tags: "cuda" do
+    pending! "no Dory CUDA kernels" unless SHAInet::CUDA.dory_available?
+    k, n = 192, 11
+    scratch = SHAInet::DoryWeight::Scratch.new
+    {SHAInet::GGUF::GGMLType::NVFP4, SHAInet::GGUF::GGMLType::BF16}.each do |type|
+      bytes = type.nvfp4? ? 36 * (k // 64) : k * 2
+      packed = Bytes.new(n * bytes) do |i|
+        if type.nvfp4?
+          i % 36 < 4 ? (i * 11 % 127).to_u8 : (i * 29 + 3).to_u8!
+        else
+          i.odd? ? (60 + i % 5).to_u8 : (i * 17).to_u8!
+        end
+      end
+      host = SHAInet::GGUFHostMatrix.new(k, n, type, packed.to_unsafe, packed.size.to_u64, packed, scale: type.nvfp4? ? 0.03125_f32 : 1_f32)
+      dev = SHAInet::DoryWeight.new(host, scratch)
+      {1, 3, 8, 17}.each do |m|
+        x = SHAInet::SimpleMatrix.new(m, k)
+        x.data.map_with_index! { |_, i| Math.sin(i * 0.019).to_f32 }
+        want = host.gemv(x).data
+        scale = want.max_of(&.abs)
+        dev.gemv(x.to_cuda).to_simple.data.each_with_index { |v, i| v.should be_close(want[i], 1e-5 * scale) }
+      end
+    end
+  end
+end
+
 describe SHAInet::DoryStack do
+  it "rejects an explicit device request if the Dory kernels are unavailable" do
+    pending! "Dory CUDA kernels available" if SHAInet::CUDA.dory_available?
+    expect_raises(ArgumentError, /Dory2 kernels/) { with_dory(2, "last_loop", device: true) { } }
+  end
+
+  {"per_loop", "last_loop"}.each do |mode|
+    it "keeps Dory2 #{mode} GDP, convolution and attention in sync through GPU rewind", tags: "cuda" do
+      pending! "no Dory CUDA kernels" unless SHAInet::CUDA.dory_available?
+      old = ENV["SHAINET_KV_DTYPE"]?
+      begin
+        ENV["SHAINET_KV_DTYPE"] = "f32"
+        with_dory(3, mode) do |cpu|
+          with_dory(3, mode, device: true) do |gpu|
+            cpu.use_kv_cache = gpu.use_kv_cache = true
+            cpu.all_logits = gpu.all_logits = true
+            gpu.lm_head_q.should be_a(SHAInet::DoryWeight)
+            first = dory_scores(cpu, [1, 2, 3])
+            dory_scores(gpu, [1, 2, 3]).each_with_index { |v, i| v.should be_close(first[i], 1e-4) }
+            gpu.save_cache!(3)
+            saved = gpu.snapshot_cache
+            cpu.restore_cache_snapshot!(saved).should be_false
+            expected = dory_scores(cpu, [4])
+            next_row = dory_scores(gpu, [4])
+            next_row.each_with_index { |v, i| v.should be_close(expected[i], 1e-4) }
+            gpu.restore_cache!.should eq(3)
+            dory_scores(gpu, [4]).should eq(next_row)
+            gpu.clear_cache!
+            gpu.restore_cache_snapshot!(saved).should be_true
+            dory_scores(gpu, [4]).should eq(next_row)
+            gpu.dory.not_nil!.attention_blocks.each do |block|
+              block.cached_length.should eq(4)
+              block.host_kv_bytes.should eq(0)
+            end
+            gpu.clear_cache!
+            dory_scores(gpu, [1, 2, 3]).each_with_index { |v, i| v.should be_close(first[i], 1e-4) }
+            gpu.clear_cache!
+            cpu.clear_cache!
+            prompt = [1, 3, 2, 4, 3, 0, 1, 2]
+            full = dory_scores(cpu, prompt)
+            dory_scores(gpu, prompt).each_with_index { |v, i| v.should be_close(full[i], 1e-4) }
+          end
+        end
+      ensure
+        ENV["SHAINET_KV_DTYPE"] = old
+      end
+    end
+  end
+
   it "shares only attention history, not convolution or product states, across four loops" do
     with_dory(4, "per_loop") do |per|
       with_dory(4, "last_loop") do |last|

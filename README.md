@@ -190,8 +190,8 @@ is not required. Set `SHAINET_CUBLAS_TF32=1` to allow TF32 back.
 
 `HFLoader.load` accepts the official [NVFP4](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4-GGUF)
 and [BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF)
-GGUF files. Both use native CPU inference and memory-mapped weights, including
-in CUDA builds. No separate model runtime or conversion is needed.
+GGUF files. Both use native CPU inference and memory-mapped weights by
+default. No separate model runtime or conversion is needed.
 
 ```sh
 crystal build --release examples/openai_server.cr -o openai_server
@@ -208,6 +208,7 @@ for a direct answer; this does not change the number of recurrent passes.
 | `SHAINET_DORY_LOOPS` | `1` through `4` | GGUF `dory2.num_loops` (4) |
 | `SHAINET_DORY_KV` | `per_loop` or `last_loop` | GGUF cache mode (`per_loop`) |
 | `SHAINET_DORY_KV_DTYPE` | `f32` or `q8` | `f32` |
+| `SHAINET_DORY_DEVICE` | `1` to use CUDA for cached inference | `0` |
 
 CPU projections, independent GDP groups and cached attention heads share a pool of workers.
 Set `OMP_NUM_THREADS` before starting the process; the count includes the
@@ -227,7 +228,25 @@ FP32) to 48 KiB/token (last-loop FP32) or 12.375 KiB/token (last-loop Q8).
 allocator capacity, snapshots and temporary buffers. The 256K model limit
 is not a guarantee that a given context fits in RAM.
 
-This path does not implement CUDA acceleration or self-speculative decoding.
+For CUDA, rebuild both the kernels and the executable. For example:
+
+```sh
+./build_cuda_kernels.sh
+crystal build --release -Denable_cuda examples/openai_server.cr -o openai_server
+LD_LIBRARY_PATH=".:$LD_LIBRARY_PATH" SHAINET_DORY_DEVICE=1 \
+  SHAINET_DORY_LOOPS=2 SHAINET_DORY_KV=last_loop SHAINET_KV_DTYPE=f16 \
+  SHAINET_SERVER_CONTEXT=16384 ./openai_server /path/to/Dory2.0-4B-NVFP4.gguf
+```
+
+The CUDA path requires the packed projections, workspaces and KV cache
+to fit on one GPU. It decodes NVFP4 directly on the device, including on
+GPUs without FP4 tensor cores. Bulk prefill uses a shared 32 MiB unpack
+buffer and FP32 cuBLAS. Use `net.use_kv_cache = true` in library code.
+Device attention uses `SHAINET_KV_DTYPE`; unset the CPU-only
+`SHAINET_DORY_KV_DTYPE=q8` before enabling CUDA. An explicit CUDA request
+fails at load time if the required kernels are missing. Self-speculative
+decoding is not implemented.
+
 To run the optional checkpoint tests, set `DORY_BF16_GGUF` and/or
 `DORY_NVFP4_GGUF` to local files and run `crystal spec --release spec/gguf_spec.cr`.
 

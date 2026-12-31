@@ -23,6 +23,7 @@ module SHAInet::HFLoader
     @loops : Int32
     @last_loop : Bool
     @q8 : Bool
+    @device : DoryDevice?
     @mix : Bool
     @pattern : String
     @input : Int32
@@ -71,6 +72,11 @@ module SHAInet::HFLoader
              @cond.even? && @rank <= @d && @eps.finite? && @eps > 0
         raise ArgumentError.new("invalid Dory2 layout or attention dimensions")
       end
+      if ENV["SHAINET_DORY_DEVICE"]? == "1"
+        raise ArgumentError.new("Dory2 CUDA uses SHAINET_KV_DTYPE, not the CPU Q8 cache") if @q8
+        raise ArgumentError.new("Dory2 CUDA supports GDP key widths up to 64") if @sk > 64
+        @device = DoryDevice.new
+      end
     end
 
     private def number(key)
@@ -93,12 +99,14 @@ module SHAInet::HFLoader
       HFLoader.read_gguf_f32_tensor_pub(@file, t)
     end
 
-    private def weight(name : String, k : Int32, n : Int32)
+    private def weight(name : String, k : Int32, n : Int32, *, resident = true)
       @weights[name] ||= begin
         t = tensor("#{name}.weight", [k, n])
         scale = t.type.nvfp4? ? values("#{name}.scale", [1]).first : 1_f32
         raise ArgumentError.new("invalid Dory2 scale for #{name}") unless scale.finite? && scale > 0
-        GGUFHostMatrix.new(k, n, t.type, @file.tensor_ptr(t).not_nil!, t.byte_size, scale: scale)
+        w = GGUFHostMatrix.new(k, n, t.type, @file.tensor_ptr(t).not_nil!, t.byte_size, scale: scale)
+        @device.try(&.weight(w)) if resident
+        w
       end
     end
 
@@ -111,11 +119,14 @@ module SHAInet::HFLoader
     private def norm(name)
       result = RMSNorm.new(@d, @eps.to_f64)
       result.gamma = row("#{name}.weight", @d)
+      result.to_gpu! if @device && name != "output_norm"
       result
     end
 
     private def linear(name, k, n)
-      Stack::Linear.new(weight(name, k, n), row("#{name}.bias", n))
+      # Conditioning is precomputed on the host. Only state_update runs
+      # again after loading.
+      Stack::Linear.new(weight(name, k, n, resident: name == "state_update"), row("#{name}.bias", n))
     end
 
     private def condition(step)
@@ -141,15 +152,20 @@ module SHAInet::HFLoader
 
     private def attention(p)
       b = LlamaBlock.new(@d, @heads, 1, @eps.to_f64, num_kv_heads: @kv, head_dim: @hd, allocate: false)
-      b.force_cpu_attention = true
+      b.force_cpu_attention = !@device
       b.enable_host_q8! if @q8
       b.kv_max_context = nil                    # Grow on demand, never reserve 256K on the first token.
       b.rope_freqs = Array.new(@hd // 2, 0_f32) # No positional rotation in Dory2.
-      b.w_q = weight("#{p}.attn_q", @d, @heads * @hd)
-      b.w_k = weight("#{p}.attn_k", @d, @kv * @hd)
-      b.w_v = weight("#{p}.attn_v", @d, @kv * @hd)
-      b.w_o = weight("#{p}.attn_output", @heads * @hd, @d)
+      b.w_q = projection("#{p}.attn_q", @d, @heads * @hd)
+      b.w_k = projection("#{p}.attn_k", @d, @kv * @hd)
+      b.w_v = projection("#{p}.attn_v", @d, @kv * @hd)
+      b.w_o = projection("#{p}.attn_output", @heads * @hd, @d)
       b
+    end
+
+    private def projection(name, k, n) : QuantizedWeight
+      w = weight(name, k, n)
+      @device.try(&.weight(w)) || w
     end
 
     private def product(p)
@@ -215,15 +231,15 @@ module SHAInet::HFLoader
       end
       alpha = values("state_alpha.weight", [@d]).map! { |x| Math.max(x, 0_f32) + Math.log1p(Math.exp(-x.abs)) }
       stack = Stack.new(input, passes, layers(@input + @core, @output, conditions.last),
-        linear("state_update", @d, @d), alpha, context, @last_loop)
+        linear("state_update", @d, @d), alpha, context, @last_loop, @device)
       net.add_dory_stack(stack)
       net.add_layer(:output, vocab, activation_function: SHAInet.identity)
       net.output_layers.first.biases = SimpleMatrix.new(1, vocab)
       net.final_norm = norm("output_norm")
-      net.lm_head_q = weight(@file.tensors.has_key?("output.weight") ? "output" : "token_embd", @d, vocab)
+      net.lm_head_q = projection(@file.tensors.has_key?("output.weight") ? "output" : "token_embd", @d, vocab)
       net.quantize_weights = true
       @file.normal_access!
-      Log.info { "gguf: Dory2 CPU, #{@loops} loops, #{stack.attention_blocks.size} KV caches, #{stack.kv_bytes_per_token} KV bytes/token" }
+      Log.info { "gguf: Dory2 #{@device ? "CUDA" : "CPU"}, #{@loops} loops, #{stack.attention_blocks.size} KV caches, #{stack.kv_bytes_per_token} KV bytes/token" }
       net
     end
   end
