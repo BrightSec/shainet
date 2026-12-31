@@ -21,6 +21,38 @@ private def kernel_block(type : Format) : Bytes
 end
 
 describe SHAInet::CPUKernels do
+  it "applies both sign nibbles to four- and eight-lane IQ grids, including signed zero" do
+    {Format::IQ3_S => 74, Format::IQ2_S => 34}.each do |type, offset|
+      block = Bytes.new(SHAInet::GGUF::BLOCK_SIZE[type][0])
+      decoded = Slice(Float32).new(256)
+      {0_u8 => 0_f32, 188_u8 => -1_f32}.each do |high, scale|
+        block[1] = high
+        8.times do |group|
+          32.times { |i| block[offset + i] = (group * 32 + i).to_u8 }
+          Kernels.dequant_row(type.value.to_i32, block.to_unsafe, decoded.to_unsafe, 256).should be_true
+          decoded.each_with_index do |value, i|
+            expected = block[offset + i // 8].bit(i % 8) == 1 ? -scale : scale
+            value.unsafe_as(UInt32).should eq(expected.unsafe_as(UInt32))
+          end
+        end
+      end
+    end
+  end
+
+  it "keeps GEMV worker rows independent across narrow and wide projections" do
+    {4096, 4097}.each do |k|
+      n = 17
+      w = Bytes.new(k * n * 2) { |i| i.odd? ? (60 + (i // (2 * k)) % 4 * 4).to_u8 : 0_u8 }
+      x = Slice(Float32).new(2 * k) { |i| i < k ? 1_f32 : -1_f32 }
+      y = Slice(Float32).new(2 * n)
+      Kernels.gemv_any_host(Format::F16.value.to_i32, w.to_unsafe, x.to_unsafe, y.to_unsafe, 2, n, k).should be_true
+      n.times do |i|
+        y[i].should eq(k * (1 << (i % 4)))
+        y[n + i].should eq(-y[i])
+      end
+    end
+  end
+
   # Weighted sums from the original C reference. Multiplication by index
   # makes sign, nibble order and sub-block stride errors observable.
   {

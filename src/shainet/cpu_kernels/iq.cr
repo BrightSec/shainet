@@ -1,5 +1,9 @@
 module SHAInet::CPUKernels
-  private IQ4_VALUES = StaticArray[-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
+  private IQ4_VALUES = StaticArray[-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113].map(&.to_f32)
+
+  # Four lanes for each possible sign nibble. XOR with the scale implements
+  # +/-d (including signed zero) without an unpredictable branch per weight.
+  private SIGN_MASKS = Pointer(UInt32).malloc(16 * 4) { |i| (i // 4).bit(i & 3).to_u32 << 31 }
 
   @[AlwaysInline]
   private def self.nibble(p : UInt8*, i : Int32) : Int32
@@ -7,16 +11,25 @@ module SHAInet::CPUKernels
   end
 
   private def self.unpack_iq4(qs : UInt8*, dst : Float32*, d : Float32) : Nil
-    16.times do |i|
-      dst[i] = d * IQ4_VALUES[qs[i] & 15]
-      dst[i + 16] = d * IQ4_VALUES[qs[i] >> 4]
+    4.times do |group|
+      offset = group * 4
+      low = StaticArray(Float32, 4).new { |i| d * IQ4_VALUES[qs[offset + i] & 15] }
+      high = StaticArray(Float32, 4).new { |i| d * IQ4_VALUES[qs[offset + i] >> 4] }
+      (dst + offset).copy_from(low.to_unsafe, 4)
+      (dst + offset + 16).copy_from(high.to_unsafe, 4)
     end
   end
 
   @[AlwaysInline]
   private def self.signed_grid(grid : UInt8*, signs : UInt8, dst : Float32*, d : Float32, size : Int32) : Nil
-    size.times do |i|
-      dst[i] = (signs.bit(i) == 1 ? -d : d) * grid[i]
+    (size // 4).times do |group|
+      masks = SIGN_MASKS + 4 * ((signs >> (group * 4)) & 15).to_i
+      # Load a whole grid before storing so LLVM can vectorize even when
+      # it can't prove that the two pointers don't alias.
+      values = StaticArray(Float32, 4).new do |i|
+        (d.unsafe_as(UInt32) ^ masks[i]).unsafe_as(Float32) * grid[group * 4 + i]
+      end
+      (dst + group * 4).copy_from(values.to_unsafe, 4)
     end
   end
 
@@ -77,7 +90,8 @@ module SHAInet::CPUKernels
   private def self.iq1_grid(index : Int32, negative : Bool, dst : Float32*, scale : Float32) : Nil
     grid = IQ1S_GRID + 8 * index
     delta = negative ? -0.125_f32 : 0.125_f32
-    8.times { |i| dst[i] = scale * (grid[i].to_i8! + delta) }
+    values = StaticArray(Float32, 8).new { |i| scale * (grid[i].to_i8! + delta) }
+    dst.copy_from(values.to_unsafe, 8)
   end
 
   private def self.unpack_iq1s(w : UInt8*, dst : Float32*) : Nil

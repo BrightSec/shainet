@@ -22,7 +22,58 @@ private def router_with_logits(d_model : Int32, logits : Array(Float64)) : SHAIn
   r
 end
 
+private class TrackedHostWeight < SHAInet::GGUFHostMatrix
+  getter batches = [] of Int32
+
+  def gemv(x : SHAInet::SimpleMatrix) : SHAInet::SimpleMatrix
+    @batches << x.rows
+    super
+  end
+end
+
+private def host_expert_weight(seed : Int32)
+  packed = Bytes.new(32 * 18) { |i| (i * 37 + seed * 71).to_u8! }
+  32.times { |i| packed[18 * i, 2].copy_from(Bytes[0, 20]) }
+  TrackedHostWeight.new(32, 32, SHAInet::GGUF::GGMLType::IQ4_NL, packed.to_unsafe, packed.size.to_u64, packed)
+end
+
 describe SHAInet::MoEFF do
+  {true, false}.each do |normalize|
+    it "groups GGUF rows across top-k ranks and matches serial rounding (normalize=#{normalize})" do
+      moe = SHAInet::MoEFF.new(32, 32, 4, 3, norm_topk_prob: normalize)
+      moe.router = router_with_logits(32, [0.0, 2.0, -5.0, 4.0])
+      moe.experts.each_with_index do |ex, e|
+        ex.gate_proj = host_expert_weight(3 * e)
+        ex.up_proj = host_expert_weight(3 * e + 1)
+        ex.down_proj = host_expert_weight(3 * e + 2)
+      end
+
+      # Change routing order, include ties and end on a partial tile.
+      x = SHAInet::SimpleMatrix.new(259, 32)
+      x.data.map_with_index! { |_, i| (i % 19 - 9).to_f32 / 11 }
+      x.rows.times { |t| x[t, 0] = (t % 3 - 1).to_f32 }
+      actual = moe.forward(x)
+      batches = moe.experts[1].gate_proj.as(TrackedHostWeight).batches
+      batches.sum.should eq(x.rows)
+      batches.size.should be > 1
+      batches.size.should be < x.rows
+      x.rows.times do |t|
+        actual.slice_rows(t, 1).data.should eq(moe.forward(x.slice_rows(t, 1)).data)
+      end
+    end
+  end
+
+  it "keeps a mixed host and dense expert on the per-token path" do
+    moe = SHAInet::MoEFF.new(32, 32, 1, 1)
+    gate = host_expert_weight(1)
+    expert = moe.experts.first
+    expert.gate_proj = gate
+    expert.up_proj = host_expert_weight(2)
+    expert.down_proj = SHAInet::SimpleMatrix.ones(32, 32)
+    moe.forward(SHAInet::SimpleMatrix.ones(3, 32))
+    gate.batches.should eq([1, 1, 1])
+  end
+
   it "selects the top-k experts and combines with renormalized softmax weights" do
     d_model = 4
     ff = 3
