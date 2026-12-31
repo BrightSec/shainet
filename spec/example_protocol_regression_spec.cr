@@ -41,6 +41,29 @@ private class ScriptNetwork < SHAInet::Network
   end
 end
 
+private def recurrent_engine(huginn : Bool, script : Array(Int32), *, thinking = false)
+  net = ScriptNetwork.new(script)
+  norm = SHAInet::RMSNorm.new(2)
+  layer = SHAInet::RecurrentStack::Layer.new(SHAInet::LlamaBlock.new(2, 1, 2), norm, norm, 2)
+  adapter = SHAInet::SimpleMatrix.new(4, 2) if huginn
+  net.add_recurrent_stack(SHAInet::RecurrentStack.new([layer], norm, 2, 1024, adapter: adapter))
+  tok = SHAInet::BPETokenizer.new
+  tok.hf_mode = true
+  tokens = huginn ? %w[<|begin_text|> <|begin_header|> <|end_header|> <|end_turn|> <|end_text|>] : %w[<|endoftext|> <|im_start|> <|im_end|> <think> </think>]
+  tokens << "A"
+  tokens.each_with_index do |text, id|
+    tok.vocab[text] = id
+    tok.inv_vocab << text
+  end
+  256.times do |i|
+    text = SHAInet::BPETokenizer.byte_to_unicode(i.to_u8).to_s
+    next if tok.vocab.has_key?(text)
+    tok.vocab[text] = tok.inv_vocab.size
+    tok.inv_vocab << text
+  end
+  {OpenAIServer::Engine.new(net, tok, "fixture", 1024, ouro_thinking: thinking), tok}
+end
+
 private class ByteStreamTokenizer < SHAInet::BPETokenizer
   getter decoded = 0
 
@@ -138,6 +161,55 @@ private def streamed_response_for(pieces : Array(String), with_tool : Bool = fal
 end
 
 describe "example tool and generation regressions" do
+  it "returns ordinary Ouro text as content without injecting Qwen reasoning or an empty thought" do
+    engine, tok = recurrent_engine(false, [5, 2])
+    messages = [OpenAIServer::ChatMessage.new("user", "Hi")]
+    expected = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n"
+    tok.decode(engine.build_prompt(messages)).should eq(expected)
+    engine.thinking_mode("high", true).as(QwenThinking::Mode).enabled.should be_false
+    {"none", nil}.each do |effort|
+      mode = engine.thinking_mode(effort, nil).as(QwenThinking::Mode)
+      stream = ""
+      gen = engine.generate(messages, 3, OpenAIServer.sampling(0.0, nil, nil, nil, nil), mode, [] of String, nil) { |s| stream += s }
+      stream.should eq("A")
+      gen.text.should eq("A")
+      gen.reasoning.should be_empty
+      gen.finish_reason.should eq("stop")
+    end
+  end
+
+  it "opens Ouro-Thinking only on request and keeps a client system turn and assistant history intact" do
+    engine, tok = recurrent_engine(false, [5, 4, 5, 2], thinking: true)
+    messages = [OpenAIServer::ChatMessage.new("system", "Rules"), OpenAIServer::ChatMessage.new("assistant", "Hi")]
+    plain = engine.build_prompt(messages)
+    tok.decode(plain).should eq("<|im_start|>system\nRules<|im_end|>\n<|im_start|>assistant\nHi<|im_end|>\n<|im_start|>assistant\n")
+    mode = engine.thinking_mode(nil, true).as(QwenThinking::Mode)
+    engine.build_prompt(messages, mode: mode).should eq(plain + [3] + tok.encode("\n"))
+    engine.thinking_mode("high", false).as(QwenThinking::Mode).enabled.should be_false
+    gen = engine.generate(messages, 4, OpenAIServer.sampling(0.0, nil, nil, nil, nil), mode, [] of String, nil) { }
+    gen.reasoning.should eq("A")
+    gen.text.should eq("A")
+  end
+
+  it "uses native Huginn headers for past and new turns and stops before either end marker" do
+    messages = [OpenAIServer::ChatMessage.new("user", " Hi "), OpenAIServer::ChatMessage.new("assistant", " OK ")]
+    [3, 4].each do |stop|
+      engine, tok = recurrent_engine(true, [5, stop, 5])
+      expected = "<|begin_text|><|begin_header|>user<|end_header|>\n\nHi<|end_turn|>" \
+                 "<|begin_header|>Huginn<|end_header|>\n\nOK<|end_turn|><|begin_header|>Huginn<|end_header|>\n\n"
+      ids = engine.build_prompt(messages)
+      tok.decode(ids).should eq(expected)
+      ids.count(3).should eq(2)
+      stream = ""
+      mode = engine.thinking_mode(nil, nil).as(QwenThinking::Mode)
+      gen = engine.generate(messages, 3, OpenAIServer.sampling(0.0, nil, nil, nil, nil), mode, [] of String, nil) { |s| stream += s }
+      stream.should eq("A")
+      gen.text.should eq("A")
+      gen.completion_tokens.should eq(1)
+      gen.finish_reason.should eq("stop")
+    end
+  end
+
   it "reuses only complete system slices after clear, preferring the live transcript on later turns" do
     old_slice = ENV["SHAINET_PREFILL_SLICE"]?
     old_cache = ENV["SHAINET_AGENT_SYSTEM_CACHE"]?

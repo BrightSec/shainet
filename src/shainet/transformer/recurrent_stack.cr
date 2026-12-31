@@ -77,6 +77,10 @@ module SHAInet
       @attention_blocks.sum(0_u64) { |b| 2_u64 * b.num_kv_heads * b.kv_dtype.row_bytes(b.head_dim) }
     end
 
+    def huginn? : Bool
+      !@adapter.nil?
+    end
+
     def check_context!(rows : Int32, cached : Bool)
       start = cached ? @attention_blocks.first.cached_length : 0
       if rows <= 0 || rows > @max_context - start

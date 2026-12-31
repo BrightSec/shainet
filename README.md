@@ -478,8 +478,12 @@ logical caches. At 8,192 tokens the caches alone need 12 GiB in CPU FP32,
 Q4 KV and fall back to FP16 when available. `net.recurrent_stack.not_nil!.kv_bytes_per_token`
 reports the cache payload per position. Set `SHAINET_MAX_CONTEXT` to limit
 the sequence length; `SHAINET_KV_MAX_CONTEXT` also reserves cache capacity.
-Use `net.clear_cache!` between independent sequences. These are inference
-paths; loading base weights does not add a chat or tool-use template.
+Use `net.clear_cache!` between independent sequences. The OpenAI server
+formats Ouro chat as ChatML and Huginn chat with its native headers and
+end-of-turn tokens. Neither gets a Qwen reasoning prompt. For Ouro-Thinking,
+keep `tokenizer_config.json` beside `tokenizer.json` and opt in with
+`chat_template_kwargs.enable_thinking: true` or a non-`none` reasoning effort.
+These templates do not give base checkpoints instruction or tool-use training.
 
 ### Text to speech (Qwen3-TTS)
 
