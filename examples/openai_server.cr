@@ -192,26 +192,65 @@ module OpenAIServer
     @im_start : Int32?
     @im_end : Int32?
     @stop_ids : Array(Int32)
+    @huginn : Bool
+    @ouro : Bool
 
     def initialize(@net : SHAInet::Network, @tok : SHAInet::BPETokenizer, @model_name : String,
-                   @max_context : Int32 = 65536)
+                   @max_context : Int32 = 65536, *, @ouro_thinking : Bool = false)
       @net.use_kv_cache = true
+      stack = @net.recurrent_stack
+      @huginn = stack.try(&.huginn?) || false
+      @ouro = !stack.nil? && !@huginn
       # Special tokens used by the supported chat templates (nil when absent).
-      @bos = sp("<|begin_of_text|>")
-      @start_hdr = sp("<|start_header_id|>")
-      @end_hdr = sp("<|end_header_id|>")
-      @eot = sp("<|eot_id|>")
-      @im_start = sp("<|im_start|>")
-      @im_end = sp("<|im_end|>")
+      @bos = sp(@huginn ? "<|begin_text|>" : "<|begin_of_text|>")
+      @start_hdr = sp(@huginn ? "<|begin_header|>" : "<|start_header_id|>")
+      @end_hdr = sp(@huginn ? "<|end_header|>" : "<|end_header_id|>")
+      @eot = sp(@huginn ? "<|end_turn|>" : "<|eot_id|>")
+      @im_start = sp("<|im_start|>") unless @huginn
+      @im_end = sp("<|im_end|>") unless @huginn
+      if @huginn && !(@bos && @start_hdr && @end_hdr && @eot && sp("<|end_text|>"))
+        raise ArgumentError.new("Huginn tokenizer is missing chat control tokens")
+      end
+      if @ouro && !(@im_start && @im_end)
+        raise ArgumentError.new("Ouro tokenizer is missing ChatML control tokens")
+      end
+      @ouro_thinking = false unless @ouro && sp("<think>")
       @nl = @tok.encode("\n")
       @nl2 = @tok.encode("\n\n")
       # End-of-turn / end-of-text ids that always terminate generation.
       @stop_ids = [] of Int32
-      ["<|eot_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>"].each do |name|
+      stops = @huginn ? %w[<|end_turn|> <|end_text|>] : %w[<|eot_id|> <|end_of_text|> <|im_end|> <|endoftext|>]
+      stops.each do |name|
         if id = sp(name)
           @stop_ids << id unless @stop_ids.includes?(id)
         end
       end
+    end
+
+    # Both Ouro variants have a <think> token, but only Ouro-Thinking
+    # advertises an opt-in primer in its chat template.
+    def self.ouro_thinking?(tokenizer_path : String) : Bool
+      config = File.join(File.dirname(tokenizer_path), "tokenizer_config.json")
+      return false unless File.file?(config)
+      template = JSON.parse(File.read(config))["chat_template"]?.try(&.as_s?)
+      !!template.try(&.includes?("enable_thinking"))
+    end
+
+    def thinking_mode(effort : String?, enable_thinking : Bool?) : QwenThinking::Mode | String
+      mode = OpenAIServer.thinking_mode(effort, enable_thinking)
+      return mode if mode.is_a?(String) || !@net.recurrent_stack
+      return mode if @ouro && @ouro_thinking && (enable_thinking || !effort.to_s.empty?)
+      QwenThinking.mode("none")
+    end
+
+    private def default_mode
+      thinking_mode(nil, nil).as(QwenThinking::Mode)
+    end
+
+    private def primer(mode : QwenThinking::Mode) : String
+      return "" unless @im_start && @im_end
+      return @ouro_thinking && mode.enabled ? "<think>\n" : "" if @ouro
+      QwenThinking.primer(mode)
     end
 
     private def markup(text : String) : Array(Int32)
@@ -256,6 +295,20 @@ module OpenAIServer
                    end
       tool_block += ToolProtocol.render_forced_choice(forced_tool) if forced_tool && !tools.empty?
 
+      # Recurrent models use the original roles and no Qwen effort or
+      # reasoning markup. Only Ouro supplies a default first system turn.
+      if @net.recurrent_stack
+        if !tool_block.empty?
+          result << {"system", "", tool_block}
+        elsif @ouro && messages.first?.try(&.role) != "system"
+          result << {"system", "", "You are a helpful assistant."}
+        end
+        messages.each do |m|
+          result << {m.role, "", m.role == "assistant" ? assistant_content(m) : (m.content || "")}
+        end
+        return result
+      end
+
       # One system message: effort line, tool declarations, then the client's own system text. Qwen4's
       # template keeps the client's system messages as their own turns, in place, after its own.
       client_system = messages.select { |m| m.role == "system" }.map { |m| m.content || "" }
@@ -276,13 +329,7 @@ module OpenAIServer
           role, content = QwenThinking.tool_turn(m.content || "")
           result << {role, "", content}
         when "assistant"
-          body = m.content || ""
-          if calls = m.tool_calls
-            calls.each do |c|
-              body += "\n" unless body.empty?
-              body += render_call_xml(c)
-            end
-          end
+          body = assistant_content(m)
           if mode.enabled || QwenThinking.qwen4?
             # Qwen4 renders the (possibly empty) thought on every past turn, thinking on or off.
             head, rest = QwenThinking.assistant_body(m.reasoning_text, body)
@@ -295,6 +342,15 @@ module OpenAIServer
         end
       end
       result
+    end
+
+    private def assistant_content(m : ChatMessage) : String
+      body = m.content || ""
+      m.tool_calls.try &.each do |c|
+        body += "\n" unless body.empty?
+        body += render_call_xml(c)
+      end
+      body
     end
 
     # Re-render a client-supplied tool call as the XML the model emits, so its own prior turn reads
@@ -319,7 +375,7 @@ module OpenAIServer
     def build_prompt(messages : Array(ChatMessage),
                      tools : Array(ToolProtocol::FunctionDef) = [] of ToolProtocol::FunctionDef,
                      forced_tool : String? = nil,
-                     mode : QwenThinking::Mode = QwenThinking.mode(nil)) : Array(Int32)
+                     mode : QwenThinking::Mode = default_mode) : Array(Int32)
       ids = [] of Int32
       im_start, im_end = @im_start, @im_end
       bos, start_hdr, end_hdr, eot = @bos, @start_hdr, @end_hdr, @eot
@@ -345,20 +401,28 @@ module OpenAIServer
         ids << im_start
         ids.concat(@tok.encode("assistant"))
         ids.concat(@nl)
-        # The template's generation prompt: open the thought, or close an empty one to skip it.
-        ids.concat(markup(QwenThinking.primer(mode)))
+        # Ouro's opt-in primer starts with a control token, not ordinary BPE text.
+        if @ouro
+          unless primer(mode).empty?
+            ids << @tok.vocab["<think>"]
+            ids.concat(@nl)
+          end
+        else
+          ids.concat(markup(primer(mode)))
+        end
       elsif bos && start_hdr && end_hdr && eot
         ids << bos
+        assistant = @huginn ? "Huginn" : "assistant"
         rendered.each do |role, head, content|
           ids << start_hdr
-          ids.concat(@tok.encode(role))
+          ids.concat(@tok.encode(role == "assistant" ? assistant : role))
           ids << end_hdr
           ids.concat(@nl2)
-          ids.concat(@tok.encode(head + content))
+          ids.concat(@tok.encode(@huginn ? content.strip : head + content))
           ids << eot
         end
         ids << start_hdr
-        ids.concat(@tok.encode("assistant"))
+        ids.concat(@tok.encode(assistant))
         ids << end_hdr
         ids.concat(@nl2)
       else
@@ -381,7 +445,7 @@ module OpenAIServer
     # no longer possible and the client would get a stream that simply dies. Re-tokenizing the prompt
     # to answer this costs a fraction of one token's generation.
     def context_error(messages : Array(ChatMessage), max_tokens : Int32?,
-                      mode : QwenThinking::Mode = QwenThinking.mode(nil),
+                      mode : QwenThinking::Mode = default_mode,
                       tools : Array(ToolProtocol::FunctionDef) = [] of ToolProtocol::FunctionDef,
                       forced_tool : String? = nil) : String?
       OpenAIServer.context_message(@max_context, build_prompt(messages, tools, forced_tool, mode).size, max_tokens)
@@ -448,7 +512,7 @@ module OpenAIServer
         dec = Time.instant
         generated = [] of Int32
         # The generation prompt already opened the thought, so the text starts inside it.
-        text = mode.enabled && @im_start ? QwenThinking.primer(mode) : ""
+        text = mode.enabled ? primer(mode) : ""
         emitted = 0
         finish = "length"
 
@@ -1254,6 +1318,7 @@ end
     end
     # A GGUF carries its own tokenizer; there is no tokenizer.json beside it. Reading one unconditionally
     # is what turned "this format is not supported here" into a missing-file error about the wrong file.
+    ouro_thinking = false
     tokenizer =
       if gguf_mode
         SHAInet::GGUF.extract_tokenizer(model_dir)
@@ -1262,6 +1327,9 @@ end
         unless File.exists?(path)
           STDERR.puts "Error: tokenizer.json not found at #{path} (set SHAINET_TOKENIZER_PATH to override)."
           exit 1
+        end
+        if (stack = net.recurrent_stack) && !stack.huginn?
+          ouro_thinking = OpenAIServer::Engine.ouro_thinking?(path)
         end
         SHAInet::BPETokenizer.from_hf(path)
       end
@@ -1290,7 +1358,7 @@ end
     if (n = ollama_name) && n.includes?("/")
       model_ids << n.split("/").last
     end
-    llm = OpenAIServer::Engine.new(net, tokenizer, model_name, server_context)
+    llm = OpenAIServer::Engine.new(net, tokenizer, model_name, server_context, ouro_thinking: ouro_thinking)
     llm.spec_k = spec_k
     llm_engine = llm
   end
@@ -1542,7 +1610,7 @@ end
         # Defaults are Qwen3.8's recommended thinking-mode sampling; a client's own values win.
         sampling = OpenAIServer.sampling(request.temperature, request.top_p, request.top_k,
           request.presence_penalty, request.frequency_penalty)
-        effort_mode = OpenAIServer.thinking_mode(request.reasoning_effort, request.enable_thinking)
+        effort_mode = engine.thinking_mode(request.reasoning_effort, request.enable_thinking)
         if effort_mode.is_a?(String)
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "application/json"
@@ -1670,7 +1738,7 @@ end
         sampling = OpenAIServer.sampling(num.call("temperature"), num.call("top_p"),
           rq["top_k"]?.try(&.as_i?), nil, nil)
         effort = rq["reasoning"]?.try { |r| r.as_h? ? r["effort"]?.try(&.as_s?) : nil }
-        effort_mode = OpenAIServer.thinking_mode(effort, nil)
+        effort_mode = engine.thinking_mode(effort, nil)
         if effort_mode.is_a?(String)
           res.status = HTTP::Status::BAD_REQUEST
           res.content_type = "application/json"
