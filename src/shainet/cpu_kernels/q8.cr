@@ -1,4 +1,16 @@
 module SHAInet::CPUKernels
+  # :nodoc:
+  def self.weighted_q8(values : Int8*, scales : Float32*, scores : Float32*, inv : Float32, dst : Float32*, rows : Int32, width : Int32) : Bool
+    {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:win32) %}
+      if AVX2 && rows > 0 && width % 64 == 0
+        rows.times { |i| scores[i] = scores[i] * inv * scales[i] }
+        weighted_q8_avx2(values, scores, dst, rows, width)
+        return true
+      end
+    {% end %}
+    false
+  end
+
   # Quantize activations once per token, never materializing fp32 weights.
   # Bound the activation working set per pass to roughly 384 KiB.
   private def self.gemv_k(type : Type, x : Float32*, w : UInt8*, y : Float32*,

@@ -36,8 +36,27 @@ module SHAInet::CPUKernels
         end
         (0...m).step(rows) do |r|
           count = Math.min(m - r, rows)
-          width.times do |j|
-            project_rows(x + r.to_i64 * k, tile.to_unsafe + j * k, y + r.to_i64 * n + start + j, count, n, k)
+          j = 0
+          {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:win32) %}
+            if AVX2
+              while j + 1 < width
+                weights = tile.to_unsafe + j * k
+                row = r
+                while row <= r + count - 4
+                  dot4x2_avx2(x + row.to_i64 * k, weights, y + row.to_i64 * n + start + j, n, k)
+                  row += 4
+                end
+                if row < r + count
+                  2.times do |c|
+                    project_rows(x + row.to_i64 * k, weights + c * k, y + row.to_i64 * n + start + j + c, r + count - row, n, k)
+                  end
+                end
+                j += 2
+              end
+            end
+          {% end %}
+          (j...width).each do |col|
+            project_rows(x + r.to_i64 * k, tile.to_unsafe + col * k, y + r.to_i64 * n + start + col, count, n, k)
           end
         end
       end
