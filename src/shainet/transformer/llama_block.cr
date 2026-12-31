@@ -1,5 +1,6 @@
 require "../basic/matrix_layer"
 require "../qwen4_qsa_decode"
+require "./host_q8_kv"
 
 module SHAInet
   # LLaMA-style transformer block with KV cache for efficient generation.
@@ -72,6 +73,17 @@ module SHAInet
     @k_cache : Array(Array(Float32)) # [num_kv_heads][seq_len * head_dim]
     @v_cache : Array(Array(Float32))
     @cache_len : Int32 = 0
+    @host_q8 : HostQ8KV?
+
+    def enable_host_q8!
+      raise ArgumentError.new("cannot change a populated KV cache") unless @cache_len.zero? && @gpu_cache_cap.zero?
+      @force_cpu_attention = true
+      @host_q8 = HostQ8KV.new(@num_kv_heads, @head_dim)
+    end
+
+    def host_kv_row_bytes : Int32
+      @host_q8 ? @head_dim + sizeof(Float32) : @head_dim * sizeof(Float32)
+    end
 
     # GPU-resident mirror of the KV cache, laid out [num_kv_heads, capacity,
     # head_dim] per tensor. The CPU cache stays the source of truth: the GPU
@@ -189,6 +201,7 @@ module SHAInet
     end
 
     def clear_cache!
+      @host_q8.try(&.truncate!(0))
       @k_cache.each(&.clear)
       @v_cache.each(&.clear)
       @cache_len = 0
@@ -213,7 +226,9 @@ module SHAInet
       unless 0 <= positions <= have
         raise ArgumentError.new("cannot truncate a #{have}-position KV cache to #{positions}")
       end
-      unless @host_kv_stale
+      if q8 = @host_q8
+        q8.truncate!(positions)
+      elsif !@host_kv_stale
         want = positions * @head_dim
         {@k_cache, @v_cache}.each do |cache|
           cache.each { |arr| arr.truncate(0, want) if arr.size > want }
@@ -235,12 +250,13 @@ module SHAInet
       getter dev_v : Bytes?
       getter dev_rows : Int32
       getter row_bytes : UInt64
+      getter host_q8 : HostQ8KV?
 
-      def initialize(@positions, @host_stale, @host_k, @host_v, @dev_k, @dev_v, @dev_rows, @row_bytes)
+      def initialize(@positions, @host_stale, @host_k, @host_v, @dev_k, @dev_v, @dev_rows, @row_bytes, @host_q8 = nil)
       end
 
       def bytes : Int64
-        total = 0_i64
+        total = @host_q8.try(&.bytes) || 0_i64
         {@host_k, @host_v}.each { |c| c.each { |a| total += a.size.to_i64 * 4 } }
         @dev_k.try { |b| total += b.size }
         @dev_v.try { |b| total += b.size }
@@ -271,7 +287,7 @@ module SHAInet
         end
       end
       KVSnapshot.new(cached_positions, @host_kv_stale, @k_cache.map(&.dup), @v_cache.map(&.dup),
-        dev_k, dev_v, rows, rb)
+        dev_k, dev_v, rows, rb, @host_q8.try(&.copy))
     end
 
     # Put a snapshot back. Returns false, changing nothing, when the device cache can no longer hold
@@ -291,6 +307,7 @@ module SHAInet
       end
       @k_cache = snap.host_k.map(&.dup)
       @v_cache = snap.host_v.map(&.dup)
+      @host_q8 = snap.host_q8.try(&.copy)
       @host_cache_reserved = false
       @host_kv_stale = snap.host_stale?
       @cache_len = snap.positions
@@ -298,6 +315,10 @@ module SHAInet
     end
 
     def can_restore_kv?(snap : KVSnapshot) : Bool
+      return false unless @host_q8.nil? == snap.host_q8.nil?
+      if q8 = snap.host_q8
+        return q8.keys.size == @num_kv_heads && q8.width == @head_dim && q8.size == snap.positions
+      end
       return true unless snap.dev_k && snap.dev_v
       snap.row_bytes == kv_row_bytes && @gpu_cache_cap >= snap.dev_rows &&
         !@gpu_k_cache.null? && !@gpu_v_cache.null?
@@ -685,6 +706,9 @@ module SHAInet
     # not touch it" is assertable directly rather than inferred. Counts capacity, not
     # length, because an eager reservation is exactly the cost this is watching for.
     def host_kv_bytes : UInt64
+      if q8 = @host_q8
+        return q8.bytes.to_u64
+      end
       total = 0_u64
       {@k_cache, @v_cache}.each do |cache|
         cache.each { |arr| total += (arr.size.to_u64 * 4_u64) }
@@ -972,7 +996,7 @@ module SHAInet
       half = rot_dim // 2
       # This is the only path that populates the host mirror, so it is where the
       # reservation belongs: the device paths never read it and must not pay for it.
-      if budget = kv_max_context
+      if !@host_q8 && (budget = kv_max_context)
         reserve_host_cache!(budget) unless @host_cache_reserved
         @host_cache_reserved = true
       end
@@ -993,8 +1017,13 @@ module SHAInet
               rotated[i] = x0 * cos_val - x1 * sin_val
               rotated[i + half] = x1 * cos_val + x0 * sin_val
             end
-            rotated.each { |val| @k_cache[kv_h] << val }
-            head_dim.times { |d| @v_cache[kv_h] << v_new[t, kv_col + d].to_f32 }
+            if q8 = @host_q8
+              q8.keys[kv_h].append(rotated.to_unsafe, head_dim)
+              q8.values[kv_h].append(v_new.data.to_unsafe + t * v_new.cols + kv_col, head_dim)
+            else
+              rotated.each { |val| @k_cache[kv_h] << val }
+              head_dim.times { |d| @v_cache[kv_h] << v_new[t, kv_col + d].to_f32 }
+            end
           end
         end
       end
@@ -1005,8 +1034,10 @@ module SHAInet
 
       if !cells && gpu_attention?
         attention_heads_gpu(q_full, output, new_tokens, start_pos, total_len, scale)
+      elsif q8 = @host_q8
+        attention_heads_cpu(q_full, output, new_tokens, start_pos, total_len, scale, cells, q8.keys, q8.values)
       else
-        attention_heads_cpu(q_full, output, new_tokens, start_pos, total_len, scale, cells)
+        attention_heads_cpu(q_full, output, new_tokens, start_pos, total_len, scale, cells, @k_cache, @v_cache)
       end
 
       apply_attn_gate!(output, x, 0)
@@ -1480,7 +1511,7 @@ module SHAInet
     # silently wrong. Callers switching back to the CPU path must clear_cache! first.
     private def attention_heads_cpu(q_full : SimpleMatrix, output : SimpleMatrix,
                                     new_tokens : Int32, start_pos : Int32,
-                                    total_len : Int32, scale : Float32, cells : Array(Array(Int32)?)? = nil)
+                                    total_len : Int32, scale : Float32, cells : Array(Array(Int32)?)?, keys, values)
       if @host_kv_stale
         raise RuntimeError.new(
           "KV cache lives on the device after device-resident decode; the CPU attention " \
@@ -1508,8 +1539,10 @@ module SHAInet
       @num_heads.times do |h|
         q_col = h * head_dim
         kv_h = h // heads_per_kv
-        kptr = @k_cache[kv_h].to_unsafe
-        vptr = @v_cache[kv_h].to_unsafe
+        key_rows = keys[kv_h]
+        value_rows = values[kv_h]
+        kptr = key_rows.is_a?(HostQ8KV::Rows) ? key_rows.data.to_unsafe : key_rows.to_unsafe
+        vptr = value_rows.is_a?(HostQ8KV::Rows) ? value_rows.data.to_unsafe : value_rows.to_unsafe
 
         new_tokens.times do |i|
           pos = start_pos + i
@@ -1537,13 +1570,15 @@ module SHAInet
           max_val = -Float32::INFINITY
           j = 0
           while j < visible
-            kbase = (selection ? selection[j] : j) * head_dim
+            cell = selection ? selection[j] : j
+            kbase = cell * head_dim
             dot = 0.0_f32
             d = 0
             while d < head_dim
               dot += qrp[d] * kptr[kbase + d]
               d += 1
             end
+            dot *= key_rows.scales[cell] if key_rows.is_a?(HostQ8KV::Rows)
             sv = dot * scale
             scp[j] = sv
             max_val = sv if sv > max_val
@@ -1570,7 +1605,9 @@ module SHAInet
           j = 0
           while j < visible
             w = scp[j] * inv_sum
-            vbase = (selection ? selection[j] : j) * head_dim
+            cell = selection ? selection[j] : j
+            w *= value_rows.scales[cell] if value_rows.is_a?(HostQ8KV::Rows)
+            vbase = cell * head_dim
             d = 0
             while d < head_dim
               outp[d] += w * vptr[vbase + d]
@@ -1741,7 +1778,7 @@ module SHAInet
     # caller has not forced the CPU path (property or SHAINET_CPU_ATTENTION=1).
     # Memoized: fully_available? dlopens.
     private def gpu_attention? : Bool
-      return false if force_cpu_attention?
+      return false if force_cpu_attention? || @host_q8
       avail = @gpu_attn_avail
       if avail.nil?
         avail = !ENV["SHAINET_CPU_ATTENTION"]? && CUDA.fully_available?
@@ -1912,7 +1949,7 @@ module SHAInet
     # does not fill the host mirror's contents, so this reads @cache_len there and
     # falls back to the mirror's length only when the mirror is still the truth.
     private def cached_positions : Int32
-      return @cache_len if @host_kv_stale
+      return @cache_len if @host_kv_stale || @host_q8
       @num_kv_heads > 0 ? @k_cache[0].size // @head_dim : 0
     end
 

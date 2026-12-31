@@ -41,25 +41,27 @@ module SHAInet
       BF16    = 30
       TQ1_0   = 34
       TQ2_0   = 35
+      NVFP4   = 40
     end
 
     # Bytes per block and values per block for supported quant types.
     BLOCK_SIZE = {
-      GGMLType::F32  => {4, 1},
-      GGMLType::F16  => {2, 1},
-      GGMLType::BF16 => {2, 1},
-      GGMLType::Q4_0 => {18, 32},
-      GGMLType::Q4_1 => {20, 32},
-      GGMLType::Q5_0 => {22, 32},
-      GGMLType::Q5_1 => {24, 32},
-      GGMLType::Q8_0 => {34, 32},
-      GGMLType::Q8_1 => {36, 32},
-      GGMLType::Q2_K => {84, 256},
-      GGMLType::Q3_K => {110, 256},
-      GGMLType::Q4_K => {144, 256},
-      GGMLType::Q5_K => {176, 256},
-      GGMLType::Q6_K => {210, 256},
-      GGMLType::Q8_K => {292, 256},
+      GGMLType::F32   => {4, 1},
+      GGMLType::F16   => {2, 1},
+      GGMLType::BF16  => {2, 1},
+      GGMLType::Q4_0  => {18, 32},
+      GGMLType::Q4_1  => {20, 32},
+      GGMLType::Q5_0  => {22, 32},
+      GGMLType::Q5_1  => {24, 32},
+      GGMLType::Q8_0  => {34, 32},
+      GGMLType::Q8_1  => {36, 32},
+      GGMLType::Q2_K  => {84, 256},
+      GGMLType::Q3_K  => {110, 256},
+      GGMLType::Q4_K  => {144, 256},
+      GGMLType::Q5_K  => {176, 256},
+      GGMLType::Q6_K  => {210, 256},
+      GGMLType::Q8_K  => {292, 256},
+      GGMLType::NVFP4 => {36, 64},
       # i-quants. Sizes from ggml-common.h's block structs:
       #   IQ2_XXS  d + qs[QK_K/8] u16                          = 2 + 32      = 66
       #   IQ2_XS   d + qs[QK_K/8] u16 + scales[QK_K/32]        = 2 + 32 + 8  = 74

@@ -13,7 +13,7 @@ module SHAInet
     # Keep the original allocation alive for split projections not backed by mmap.
     @owned : Bytes?
 
-    def initialize(@rows, @cols, @ggml_type, @base, @byte_size, @owned : Bytes? = nil, *, @offset : UInt64 = 0_u64)
+    def initialize(@rows, @cols, @ggml_type, @base, @byte_size, @owned : Bytes? = nil, *, @offset : UInt64 = 0_u64, @scale : Float32 = 1_f32)
       unless GGUFHostMatrix.host_type_supported?(@ggml_type)
         raise ArgumentError.new("GGUFHostMatrix: no CPU GEMV for #{@ggml_type}")
       end
@@ -54,6 +54,9 @@ module SHAInet
            else             CPUKernels.gemv_any_host(@ggml_type.value.to_i32, host_ptr, x, y, m, @cols, @rows)
            end
       raise ArgumentError.new("GGUFHostMatrix: CPU projection failed for #{@ggml_type}") unless ok
+      unless @scale == 1_f32
+        (m * @cols).times { |i| y[i] *= @scale }
+      end
     end
 
     def gemv(x : CudaMatrix) : CudaMatrix
@@ -77,7 +80,7 @@ module SHAInet
       if @@debug
         STDERR.puts "  [gguf host gemv] #{@ggml_type} M=#{x.rows} N=#{@cols} K=#{@rows} bytes=#{@byte_size}"
       end
-      if x.rows >= GGUFHostMatrix.batch_device_min_rows && @@offload_op
+      if x.rows >= GGUFHostMatrix.batch_device_min_rows && @@offload_op && @scale == 1_f32
         if staged = GGUFMatrix.stage_host(@rows, @cols, @ggml_type, host_ptr, @byte_size)
           return staged.gemm_into(x, result)
         end

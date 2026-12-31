@@ -35,7 +35,10 @@ private def write_hybrid_gguf(path : String, tied : Bool)
     tensors["blk.1.attn_#{name}.weight"] = {[4, n], [0_f32] * (4 * n)}
   end
   %w[q k].each { |name| tensors["blk.1.attn_#{name}_norm.weight"] = {[4], [1_f32] * 4} }
+  write_float_gguf(path, "qwen35", meta, tensors)
+end
 
+private def write_float_gguf(path, arch, meta, tensors)
   File.open(path, "w") do |f|
     write = ->(x : UInt32 | UInt64 | Float32) { f.write_bytes(x, IO::ByteFormat::LittleEndian) }
     write.call(0x46554747_u32)
@@ -44,11 +47,23 @@ private def write_hybrid_gguf(path : String, tied : Bool)
     write.call(meta.size.to_u64 + 1)
     write_gguf_string(f, "general.architecture")
     write.call(8_u32)
-    write_gguf_string(f, "qwen35")
+    write_gguf_string(f, arch)
     meta.each do |name, value|
-      write_gguf_string(f, "qwen35.#{name}")
-      write.call(4_u32)
-      write.call(value.to_u32)
+      write_gguf_string(f, "#{arch}.#{name}")
+      case value
+      when Bool
+        write.call(7_u32)
+        f.write_byte(value ? 1_u8 : 0_u8)
+      when String
+        write.call(8_u32)
+        write_gguf_string(f, value)
+      when Float32
+        write.call(6_u32)
+        write.call(value)
+      else
+        write.call(4_u32)
+        write.call(value.to_u32)
+      end
     end
     offset = 0_u64
     tensors.each do |name, (shape, data)|
@@ -62,6 +77,181 @@ private def write_hybrid_gguf(path : String, tied : Bool)
     tensors.each_value do |(_, data)|
       f.write(Bytes.new((32 - f.pos % 32) % 32))
       data.each { |v| write.call(v) }
+    end
+  end
+end
+
+private def dory_fixture(path)
+  meta = {
+    "embedding_length" => 4, "block_count" => 4, "feed_forward_length" => 6, "context_length" => 8,
+    "attention.head_count" => 2, "attention.head_count_kv" => 1, "attention.layer_norm_rms_epsilon" => 1e-5_f32,
+    "attention.key_length" => 2, "attention.value_length" => 2,
+    "ssm.time_step_rank" => 2, "ssm.state_size" => 3, "ssm.inner_size" => 4,
+    "ssm.group_count" => 1, "ssm.conv_kernel" => 3, "ssm.householder_count" => 3,
+    "layer_pattern" => "-M*-", "input_layer_count" => 1, "recurrent_layer_count" => 2,
+    "output_layer_count" => 1, "num_loops" => 2, "recurrent_kv_cache_mode" => "per_loop",
+    "loop_conditioning.hidden_size" => 2, "loop_conditioning.max_loops" => 4,
+    "loop_adapter_rank" => 2, "loop_input_mixing" => true,
+  }
+  shapes = {
+    "token_embd.weight" => [4, 5], "output.weight" => [4, 5], "output_norm.weight" => [4],
+    "state_alpha.weight" => [4], "loop_entry_norm.weight" => [4],
+    "blk.1.ssm_a" => [2], "blk.1.ssm_dt.bias" => [2], "blk.1.ssm_conv1d.weight" => [3, 24],
+    "blk.1.ssm_norm.weight" => [4], "blk.1.ssm_out.weight" => [4, 4],
+    "blk.2.attn_output.weight" => [4, 4],
+  }
+  linear = ->(name : String, k : Int32, n : Int32) do
+    shapes["#{name}.weight"] = [k, n]
+    shapes["#{name}.bias"] = [n]
+  end
+  linear.call("loop_cond_up", 4, 2)
+  linear.call("loop_cond_down", 2, 2)
+  linear.call("state_update", 4, 4)
+  %w[entry_gamma entry_beta exit_gate input_mix].each { |s| linear.call("loop_#{s}", 2, 4) }
+  4.times do |i|
+    shapes["blk.#{i}.attn_norm.weight"] = [4]
+    next if i.zero?
+    %w[gamma beta gate].each { |s| linear.call("blk.#{i}.loop_#{s}", 2, 4) }
+    linear.call("blk.#{i}.loop_adapter_gate", 2, 2)
+    shapes["blk.#{i}.loop_adapter_down.weight"] = [4, 2]
+    shapes["blk.#{i}.loop_adapter_up.weight"] = [2, 4]
+  end
+  {0, 3}.each do |i|
+    shapes["blk.#{i}.ffn_up.weight"] = [4, 6]
+    shapes["blk.#{i}.ffn_down.weight"] = [6, 4]
+  end
+  {"attn_q" => 3, "attn_k" => 9, "attn_v" => 12, "attn_gate" => 4, "ssm_alpha" => 2, "ssm_beta" => 6}.each do |name, n|
+    shapes["blk.1.#{name}.weight"] = [4, n]
+  end
+  %w[q k v].each { |s| shapes["blk.2.attn_#{s}.weight"] = [4, s == "q" ? 4 : 2] }
+  tensors = shapes.map do |name, shape|
+    seed = name.bytes.sum(0)
+    data = Array.new(shape.product) do |i|
+      v = ((seed + i * 41 + i // 3 * 7) % 97 - 48) / 128_f32
+      name.ends_with?("ssm_a") ? -0.5_f32 : name.ends_with?("norm.weight") ? 1_f32 + v : v
+    end
+    {name, {shape, data}}
+  end.to_h
+  write_float_gguf(path, "dory2", meta, tensors)
+end
+
+private def with_dory(loops, mode, dtype = "f32", &)
+  old_loops = ENV["SHAINET_DORY_LOOPS"]?
+  old_mode = ENV["SHAINET_DORY_KV"]?
+  old_dtype = ENV["SHAINET_DORY_KV_DTYPE"]?
+  path = File.tempname("dory", ".gguf")
+  begin
+    ENV["SHAINET_DORY_LOOPS"] = loops.to_s
+    ENV["SHAINET_DORY_KV"] = mode
+    ENV["SHAINET_DORY_KV_DTYPE"] = dtype
+    dory_fixture(path)
+    yield SHAInet::HFLoader.load(path)
+  ensure
+    ENV["SHAINET_DORY_LOOPS"] = old_loops
+    ENV["SHAINET_DORY_KV"] = old_mode
+    ENV["SHAINET_DORY_KV_DTYPE"] = old_dtype
+    File.delete?(path)
+  end
+end
+
+private def dory_scores(net, ids)
+  net.run(ids, return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix).data
+end
+
+describe SHAInet::DoryStack do
+  it "shares only attention history, not convolution or product states, across four loops" do
+    with_dory(4, "per_loop") do |per|
+      with_dory(4, "last_loop") do |last|
+        per.use_kv_cache = last.use_kv_cache = true
+        per.dory.not_nil!.kv_bytes_per_token.should eq(4 * last.dory.not_nil!.kv_bytes_per_token)
+        dory_scores(last, [1, 3]).should eq(dory_scores(per, [1, 3]))
+        last.cached_positions.should eq(2)
+        last.save_cache!(2)
+        saved = last.snapshot_cache
+        saved.dory.not_nil!.states.size.should eq(4)
+        per.restore_cache_snapshot!(saved).should be_false
+        expected = dory_scores(last, [2])
+        expected.should_not eq(dory_scores(per, [2]))
+        last.restore_cache!.should eq(2)
+        dory_scores(last, [2]).should eq(expected)
+        last.clear_cache!
+        last.restore_cache_snapshot!(saved).should be_true
+        dory_scores(last, [2]).should eq(expected)
+        expect_raises(ArgumentError) { dory_scores(last, [1] * 6) }
+        last.cached_positions.should eq(3)
+      end
+    end
+  end
+
+  it "keeps per-loop cached, chunked, and uncached output equivalent" do
+    previous = SHAInet::Network.prefill_rows
+    begin
+      with_dory(3, "per_loop") do |net|
+        net.all_logits = true
+        full = dory_scores(net, [1, 2, 3])
+        full.size.should eq(15)
+        net.cached_positions.should eq(0)
+        net.use_kv_cache = true
+        SHAInet::Network.prefill_rows = 2
+        dory_scores(net, [1, 2, 3]).each_with_index { |y, i| y.should be_close(full[i], 1e-5) }
+        net.clear_cache!
+        [1, 2, 3].flat_map { |id| dory_scores(net, [id]) }.each_with_index { |y, i| y.should be_close(full[i], 1e-5) }
+      end
+    ensure
+      SHAInet::Network.prefill_rows = previous
+    end
+  end
+
+  it "rejects unsupported cache policies and depths" do
+    expect_raises(ArgumentError, /loop count/) { with_dory(5, "per_loop") { } }
+    expect_raises(ArgumentError, /SHAINET_DORY_KV/) { with_dory(2, "shared") { } }
+  end
+
+  it "rewinds quantized history without storing an FP32 mirror" do
+    with_dory(2, "last_loop", "q8") do |net|
+      net.use_kv_cache = true
+      dory_scores(net, [1, 3])
+      snap = net.snapshot_cache
+      snap.kv.first.host_k.first.should be_empty
+      snap.kv.first.bytes.should eq(2 * net.dory.not_nil!.kv_bytes_per_token)
+      net.save_cache!(2)
+      expected = dory_scores(net, [2])
+      net.restore_cache!.should eq(2)
+      dory_scores(net, [2]).should eq(expected)
+      net.clear_cache!
+      net.restore_cache_snapshot!(snap).should be_true
+      dory_scores(net, [2]).should eq(expected)
+      with_dory(2, "last_loop") do |fp|
+        fp.use_kv_cache = true
+        fp.restore_cache_snapshot!(snap).should be_false
+        dory_scores(fp, [1, 3])
+        dory_scores(fp, [2]).each_with_index { |v, i| v.should be_close(expected[i], 0.01) }
+      end
+    end
+  end
+
+  # FP32 NumPy reference, all three positions of the published GGUFs.
+  {"BF16"  => {1, [1784, 1010, 1010], [16.264925, 7.279575, 12.648080]},
+   "NVFP4" => {2, [1049, 1046, 1010], [16.426472, 7.359218, 13.468845]}}.each do |format, (loops, ids, maxima)|
+    it "matches real Dory2 #{format} reference logits at #{loops} loop(s)", tags: "perf" do
+      path = ENV["DORY_#{format}_GGUF"]?
+      pending! "set DORY_#{format}_GGUF" unless path
+      old_loops, old_dtype = ENV["SHAINET_DORY_LOOPS"]?, ENV["SHAINET_DORY_KV_DTYPE"]?
+      begin
+        ENV["SHAINET_DORY_LOOPS"] = loops.to_s
+        ENV["SHAINET_DORY_KV_DTYPE"] = "f32"
+        net = SHAInet::HFLoader.load(path)
+        net.use_kv_cache = net.all_logits = true
+        scores = net.run([1, 42, 17], return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix)
+        ids.each_with_index do |id, i|
+          SHAInet::Sampler.greedy(scores, i).should eq(id)
+          scores[i, id].should be_close(maxima[i], 0.005)
+        end
+        net.cached_positions.should eq(3)
+      ensure
+        ENV["SHAINET_DORY_LOOPS"] = old_loops
+        ENV["SHAINET_DORY_KV_DTYPE"] = old_dtype
+      end
     end
   end
 end

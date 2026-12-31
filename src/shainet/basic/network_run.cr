@@ -83,7 +83,7 @@ module SHAInet
 
     # GPU path - all CudaMatrix operations
     def run(input : CudaMatrix, stealth : Bool = false) : CudaMatrix
-      return run(input.to_simple, stealth).to_cuda if @recurrent_stack
+      return run(input.to_simple, stealth).to_cuda if @recurrent_stack || @dory
       verify_net_before_train
 
       matrix = input
@@ -291,6 +291,7 @@ module SHAInet
 
     def run(input : SimpleMatrix, stealth : Bool = false) : SimpleMatrix
       @recurrent_stack.try(&.check_context!(input.rows, use_kv_cache?))
+      @dory.try(&.check_context!(input.rows, use_kv_cache?))
       limit = Network.prefill_rows
       if limit > 0 && input.rows > limit && use_kv_cache? && !@transformer_layers.empty?
         result : SimpleMatrix? = nil
@@ -321,7 +322,7 @@ module SHAInet
             # Contiguous row-major copy: row `offset + i` of the input is row `i` of the slice.
             slice.data.to_unsafe.copy_from(input.data.to_unsafe + offset.to_i64 * cols, n.to_i64 * cols)
             result = run_unchunked(slice, stealth)
-            if @recurrent_stack && @all_logits
+            if (@recurrent_stack || @dory) && @all_logits
               dest = all_rows ||= SimpleMatrix.new(input.rows, result.cols)
               raise NeuralNetRunError.new("unexpected recurrent output shape") unless result.rows == n && dest.cols == result.cols
               (dest.data.to_unsafe + offset.to_i64 * dest.cols).copy_from(result.data.to_unsafe, result.data.size)
@@ -356,7 +357,7 @@ module SHAInet
         # is the real guard; the budget is just a soft ceiling that causes unnecessary
         # PCIe streaming during prefill.
         prefill_boosted = false
-        if input.rows > 1 && CUDA.fully_available?
+        if input.rows > 1 && !@dory && CUDA.fully_available?
           Q4HostMatrix.prefill_boost!
           prefill_boosted = true
         end
@@ -370,7 +371,7 @@ module SHAInet
             raise NeuralNetRunError.new("Embedding input mismatch") unless matrix.cols == 1
             tokens = (0...matrix.rows).map { |r| matrix[r, 0].to_i }
             matrix = Profile.measure("net.embed") { l.as(EmbeddingLayer).embed_cpu(tokens) }
-          when RecurrentStack
+          when RecurrentStack, DoryStack
             matrix = l.forward_sequence(matrix.as(SimpleMatrix), use_kv_cache?)
           when Qwen4Stack
             if da = dev_act

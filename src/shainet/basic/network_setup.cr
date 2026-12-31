@@ -55,6 +55,15 @@ module SHAInet
     # @hidden_layers; its attention blocks are also in @transformer_layers for the KV cache calls.
     property qwen4 : Qwen4Stack?
     getter recurrent_stack : RecurrentStack?
+    getter dory : DoryStack?
+
+    def add_dory_stack(stack : DoryStack)
+      raise ArgumentError.new("expected a single Dory2 trunk") unless @transformer_layers.empty?
+      @dory = stack
+      @hidden_layers << stack
+      @all_layers << stack
+      stack.attention_blocks.each { |b| @transformer_layers << b }
+    end
 
     def add_recurrent_stack(stack : RecurrentStack)
       raise ArgumentError.new("expected a single recurrent trunk") unless @transformer_layers.empty?
@@ -86,6 +95,7 @@ module SHAInet
     # commit_verify!. Attention blocks append all rows to their KV caches as usual (commit_verify!
     # truncates the rejected ones).
     def verify(tokens : Array(Int32)) : SimpleMatrix
+      raise ArgumentError.new("Dory2 speculative verification is not supported") if @dory
       raise ArgumentError.new("verify takes 1-#{GGUFMatrix::MULTIROW_MAX_ROWS} tokens") unless 0 < tokens.size <= GGUFMatrix::MULTIROW_MAX_ROWS
       prev_all, prev_auto = @all_logits, @mtp_auto
       @all_logits = true
@@ -377,6 +387,7 @@ module SHAInet
       end
       @mtp.try(&.clear_cache!)
       @qwen4.try(&.clear_cache!)
+      @dory.try(&.clear!)
     end
 
     # Position the cache was saved at by save_cache!, or nil when there is no saved point.
@@ -398,6 +409,7 @@ module SHAInet
       CUDA.device_synchronize if CUDA.fully_available?
       gdn_cache_blocks.each(&.save_state!)
       @qwen4.try(&.save_state!)
+      @dory.try(&.save!)
       @saved_mtp_h = @mtp.try(&.pending_h.clone)
       @saved_cache_positions = positions
     end
@@ -418,6 +430,9 @@ module SHAInet
       if q4 = @qwen4
         return unless q4.restore_saved_state!
       end
+      if stack = @dory
+        return unless stack.rewind?
+      end
       blocks.each(&.truncate_cache!(pos))
       gdn_cache_blocks.each(&.restore_saved_state!)
       if (head = @mtp) && (h = @saved_mtp_h)
@@ -430,6 +445,7 @@ module SHAInet
       @saved_cache_positions = nil
       gdn_cache_blocks.each(&.drop_saved_state!)
       @qwen4.try(&.drop_saved_state!)
+      @dory.try(&.drop_saved!)
     end
 
     # The whole sequence state of the network (every KV cache and every recurrent state), copied to
@@ -441,19 +457,20 @@ module SHAInet
       getter gdn : Array(GatedDeltaNetBlock::StateSnapshot)
       getter mtp : (MTPHead::Snapshot | Qwen4MTP::Snapshot)?
       getter qwen4 : Qwen4Stack::Snapshot?
+      getter dory : DoryStack::Snapshot?
 
-      def initialize(@kv, @gdn, @mtp = nil, @qwen4 = nil)
+      def initialize(@kv, @gdn, @mtp = nil, @qwen4 = nil, @dory = nil)
       end
 
       def bytes : Int64
-        kv.sum(&.bytes) + gdn.sum(&.bytes) + (mtp.try(&.bytes) || 0_i64) + (qwen4.try(&.bytes) || 0_i64)
+        kv.sum(&.bytes) + gdn.sum(&.bytes) + (mtp.try(&.bytes) || 0_i64) + (qwen4.try(&.bytes) || 0_i64) + (dory.try(&.bytes) || 0_i64)
       end
     end
 
     def snapshot_cache : CacheSnapshot
       CUDA.device_synchronize if CUDA.fully_available?
       CacheSnapshot.new(llama_cache_blocks.map(&.snapshot_kv), gdn_cache_blocks.map(&.snapshot_state),
-        @mtp.try(&.snapshot), @qwen4.try(&.snapshot))
+        @mtp.try(&.snapshot), @qwen4.try(&.snapshot), @dory.try(&.snapshot))
     end
 
     # Put a snapshot back. All or nothing: returns false, changing nothing, when any block can no
@@ -467,6 +484,10 @@ module SHAInet
       hs = snap.mtp
       return false unless head.nil? == hs.nil?
       return false unless @qwen4.nil? == snap.qwen4.nil?
+      return false unless @dory.nil? == snap.dory.nil?
+      if ds = snap.dory
+        return false unless @dory.try(&.compatible?(ds))
+      end
       if qs = snap.qwen4
         return false unless dflash? == !qs.dflash.nil?
         return false if (flash = qs.dflash) && !flash.valid?(qs.history.size)
@@ -474,6 +495,10 @@ module SHAInet
       return false if head && hs && !mtp_can_restore?(head, hs)
       blocks.each_with_index { |b, i| b.restore_kv!(snap.kv[i]) }
       gdns.each_with_index { |g, i| g.restore_state!(snap.gdn[i]) }
+      if (stack = @dory) && (state = snap.dory)
+        drop_saved_cache!
+        stack.restore!(state)
+      end
       mtp_restore!(head, hs) if head && hs
       if (q4 = @qwen4) && (qs = snap.qwen4)
         q4.restore!(qs)
@@ -517,6 +542,7 @@ module SHAInet
     # dense model fits, at the cost of PCIe traffic on every token (dense weights
     # have no expert sparsity to amortize the transfer).
     def quantize!(bits : Int32 = 8, offload : Bool = false)
+      raise ArgumentError.new("Dory2 uses the original packed host weights") if @dory
       raise ArgumentError.new("unsupported quantization bits: #{bits} (expected 8 or 4)") unless bits == 8 || bits == 4
       raise ArgumentError.new("dense offload currently supports 4-bit only (got #{bits}-bit)") if offload && bits != 4
       unless CUDA.fully_available?

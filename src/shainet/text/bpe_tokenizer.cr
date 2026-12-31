@@ -24,6 +24,7 @@ module SHAInet
       "qwen2"     => %q((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+),
       "llama-bpe" => %q((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+),
       "gpt2"      => %q('s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+),
+      "pixtral"   => %q([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+),
     }
 
     # A pre-token piece that is itself in the vocabulary becomes that token without merging, as
@@ -32,9 +33,9 @@ module SHAInet
 
     # Select the pre-tokenizer for a GGUF `tokenizer.ggml.pre` value. Unknown names leave it unset.
     def pre_tokenizer=(name : String)
+      @ignore_merges = name == "pixtral" || name == "qwen4"
       if name == "qwen4"
         # llama-vocab.cpp: the qwen35 split, plus ignore_merges.
-        @ignore_merges = true
         name = "qwen35"
       end
       if pat = PRE_REGEXES[name]?

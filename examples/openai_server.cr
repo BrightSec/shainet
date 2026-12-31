@@ -249,6 +249,7 @@ module OpenAIServer
 
     private def primer(mode : QwenThinking::Mode) : String
       return "" unless @im_start && @im_end
+      return mode.enabled ? "<think>\n" : "<think></think>" if @net.dory
       return @ouro_thinking && mode.enabled ? "<think>\n" : "" if @ouro
       QwenThinking.primer(mode)
     end
@@ -313,8 +314,9 @@ module OpenAIServer
       # template keeps the client's system messages as their own turns, in place, after its own.
       client_system = messages.select { |m| m.role == "system" }.map { |m| m.content || "" }
       own = QwenThinking.qwen4? ? [tool_block] : [tool_block, client_system.join("\n\n")]
-      system = QwenThinking.with_instruction(own.reject(&.empty?).join("\n\n"), mode)
-      unless system.empty?
+      body = own.reject(&.empty?).join("\n\n")
+      system = @net.dory ? body : QwenThinking.with_instruction(body, mode)
+      if @net.dory || !system.empty?
         # Qwen4: this message is the template's own text, so its <tool_call> markup is encoded as the
         # control token (the head is encoded as markup, the body as plain text).
         result << (QwenThinking.qwen4? ? {"system", system, ""} : {"system", "", system})
@@ -330,7 +332,9 @@ module OpenAIServer
           result << {role, "", content}
         when "assistant"
           body = assistant_content(m)
-          if mode.enabled || QwenThinking.qwen4?
+          if @net.dory
+            result << {"assistant", "<think></think>", body}
+          elsif mode.enabled || QwenThinking.qwen4?
             # Qwen4 renders the (possibly empty) thought on every past turn, thinking on or off.
             head, rest = QwenThinking.assistant_body(m.reasoning_text, body)
             result << {"assistant", head, rest}
@@ -1292,7 +1296,11 @@ end
     end
 
     net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
-    if stack = net.recurrent_stack
+    if dory = net.dory
+      server_context = Math.min(server_context, dory.max_context)
+      STDERR.puts "  Dory2 CPU context: #{server_context} tokens at #{dory.steps} passes"
+      spec_k = 0
+    elsif stack = net.recurrent_stack
       server_context = Math.min(server_context, stack.max_context)
       STDERR.puts "  Recurrent context: #{server_context} tokens at #{stack.steps} passes"
     end

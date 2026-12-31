@@ -4,9 +4,12 @@ module SHAInet
   module HFLoader
     # True when `path` is a GGUF of the Qwen4 MoE architecture (`qwen4exp`).
     def self.gguf_qwen4?(path : String) : Bool
-      GGUF::File.open(path).meta_string("general.architecture") == "qwen4exp"
+      file = GGUF::File.open(path)
+      file.meta_string("general.architecture") == "qwen4exp"
     rescue
       false
+    ensure
+      file.try(&.close)
     end
 
     # The model GGUF in a directory that holds one instead of a SafeTensors checkpoint: the single

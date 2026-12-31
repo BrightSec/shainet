@@ -2,6 +2,22 @@ module SHAInet::CPUKernels
   # In particular for dense F16 rows, don't exponentiate per element.
   private HALF = Pointer(Float32).malloc(65536) { |i| HFLoader.half_to_f32(i.to_u16) }
 
+  # GGML NVFP4: four UE4M3 scales followed by four groups of 16 E2M1
+  # values. The GGUF tensor-wide multiplier is separate from these blocks.
+  private FP4 = StaticArray[0_f32, 0.5_f32, 1_f32, 1.5_f32, 2_f32, 3_f32, 4_f32, 6_f32,
+    0_f32, -0.5_f32, -1_f32, -1.5_f32, -2_f32, -3_f32, -4_f32, -6_f32]
+  private NV_SCALES = Pointer(Float32).malloc(256) do |i|
+    exponent = (i >> 3) & 15
+    mantissa = i & 7
+    if i == 127
+      0_f32
+    elsif exponent.zero?
+      mantissa / 512_f32
+    else
+      (1_f32 + mantissa / 8_f32) * (2_f32 ** (exponent - 7))
+    end
+  end
+
   @[AlwaysInline]
   private def self.u16(p : UInt8*) : UInt16
     p[0].to_u16 | (p[1].to_u16 << 8)
@@ -48,6 +64,15 @@ module SHAInet::CPUKernels
 
   private def self.unpack_block(type : Type, w : UInt8*, dst : Float32*) : Nil
     case type
+    when .nvfp4?
+      4.times do |g|
+        d = NV_SCALES[w[g]]
+        8.times do |i|
+          packed = w[4 + g * 8 + i]
+          dst[g * 16 + i] = FP4[packed & 15] * d
+          dst[g * 16 + 8 + i] = FP4[packed >> 4] * d
+        end
+      end
     when .q8_0?
       d = half(w)
       32.times { |i| dst[i] = d * w[i + 2].to_i8! }
