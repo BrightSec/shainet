@@ -54,6 +54,16 @@ module SHAInet
     # The Qwen4 trunk, when this network is one (HFLoader.load_gguf_qwen4). It sits in
     # @hidden_layers; its attention blocks are also in @transformer_layers for the KV cache calls.
     property qwen4 : Qwen4Stack?
+    getter recurrent_stack : RecurrentStack?
+
+    def add_recurrent_stack(stack : RecurrentStack)
+      raise ArgumentError.new("expected a single recurrent trunk") unless @transformer_layers.empty?
+      @recurrent_stack = stack
+      @hidden_layers << stack
+      @all_layers << stack
+      stack.attention_blocks.each { |b| @transformer_layers << b }
+    end
+
     # Return the final-normed hidden rows of each pass instead of logits (the output layer is not
     # run). For models whose heads the caller applies itself, such as Qwen3-TTS's talker and code
     # predictor.
@@ -515,8 +525,12 @@ module SHAInet
       end
 
       @quantize_weights = true
-      @transformer_layers.each do |l|
-        l.as(LlamaBlock).to_gpu!(quantize: true, bits: bits, offload: offload) if l.is_a?(LlamaBlock)
+      if stack = @recurrent_stack
+        stack.quantize!(bits, offload)
+      else
+        @transformer_layers.each do |l|
+          l.as(LlamaBlock).to_gpu!(quantize: true, bits: bits, offload: offload) if l.is_a?(LlamaBlock)
+        end
       end
       # gated_deltanet blocks are deliberately NOT in @transformer_layers (see add_layer), so
       # walking only that array would leave a hybrid stack's linear-attention layers in fp32 --
@@ -531,7 +545,7 @@ module SHAInet
       # 151936-wide head is ~1.2 GB in fp32), so it is the highest-value single
       # tensor to move off the device.
       out_layer = @output_layers.last?
-      if out_layer
+      if out_layer && !(@recurrent_stack && @lm_head_q)
         w = out_layer.weights
         sm = w.is_a?(SimpleMatrix) ? w : (w.is_a?(CudaMatrix) ? w.to_simple : nil)
         if sm

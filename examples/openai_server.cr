@@ -1228,6 +1228,10 @@ end
     end
 
     net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
+    if stack = net.recurrent_stack
+      server_context = Math.min(server_context, stack.max_context)
+      STDERR.puts "  Recurrent context: #{server_context} tokens at #{stack.steps} passes"
+    end
     # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
     QwenThinking.qwen4 = !net.qwen4.nil?
     # Qwen4's head keeps one draft well and later ones poorly; see AgentDemo::QWEN4_SPEC_K.
