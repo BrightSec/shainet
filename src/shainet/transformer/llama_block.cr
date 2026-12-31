@@ -374,8 +374,17 @@ module SHAInet
     # The attention sub-block alone: an already-normed input in, the attention output (after the
     # gate and w_o) out, with the KV cache advanced. For a caller that owns the residual and the
     # FFN itself (Qwen4's hyper-connections).
-    def attend_cached(normed : SimpleMatrix) : SimpleMatrix
-      attention_cached_cpu(normed)
+    def attend_cached(normed : SimpleMatrix, cells : Array(Array(Int32)?)? = nil) : SimpleMatrix
+      if cells
+        raise ArgumentError.new("expected one selection per query") unless cells.size == normed.rows
+        cells.each_with_index do |selection, i|
+          next unless selection
+          unless 0 < selection.size <= @cache_len + i + 1 && selection.all? { |j| 0 <= j <= @cache_len + i }
+            raise ArgumentError.new("invalid attention selection at row #{i}")
+          end
+        end
+      end
+      attention_cached_cpu(normed, cells)
     end
 
     # The same on the device, for any row count: `x` normed input, `dst` [rows, d_model] receives
@@ -915,11 +924,11 @@ module SHAInet
     end
 
     # --- CPU attention with KV cache (incremental) ---
-    private def attention_cached_cpu(x : SimpleMatrix) : SimpleMatrix
+    private def attention_cached_cpu(x : SimpleMatrix, cells : Array(Array(Int32)?)? = nil) : SimpleMatrix
       # Device-resident prefill first: it keeps Q/K/V, bias, QK-norm, RoPE and w_o on the
       # device instead of reading three projections back and rebuilding a staging blob on
       # the host. w_o is already applied there, so the result is returned as it is.
-      if dev_out = attention_prefill_device(x)
+      if !cells && (dev_out = attention_prefill_device(x))
         return dev_out
       end
 
@@ -981,10 +990,10 @@ module SHAInet
       @cache_len = total_len
       output = SimpleMatrix.new(new_tokens, @q_dim)
 
-      if gpu_attention?
+      if !cells && gpu_attention?
         attention_heads_gpu(q_full, output, new_tokens, start_pos, total_len, scale)
       else
-        attention_heads_cpu(q_full, output, new_tokens, start_pos, total_len, scale)
+        attention_heads_cpu(q_full, output, new_tokens, start_pos, total_len, scale, cells)
       end
 
       apply_attn_gate!(output, x, 0)
@@ -1189,6 +1198,7 @@ module SHAInet
     # this 30B that is 4096 wide against d_model's 2048, so this halves the transfer and
     # removes a round trip.
     private def attention_prefill_device(x : SimpleMatrix) : SimpleMatrix?
+      return unless self.class.prefill_attn_device_enabled? && gpu_attention?
       wo = @w_o
       return unless wo.is_a?(QuantizedWeight)
       xd = attn_ws(@@attn_ws_x, x.rows, @d_model)
@@ -1457,7 +1467,7 @@ module SHAInet
     # silently wrong. Callers switching back to the CPU path must clear_cache! first.
     private def attention_heads_cpu(q_full : SimpleMatrix, output : SimpleMatrix,
                                     new_tokens : Int32, start_pos : Int32,
-                                    total_len : Int32, scale : Float32)
+                                    total_len : Int32, scale : Float32, cells : Array(Array(Int32)?)? = nil)
       if @host_kv_stale
         raise RuntimeError.new(
           "KV cache lives on the device after device-resident decode; the CPU attention " \
@@ -1509,11 +1519,12 @@ module SHAInet
           (qrp + 2 * half).copy_from(qptr + qrow + 2 * half, head_dim - 2 * half) if 2 * half < head_dim
 
           # scores[j] = scale * (q_rot · K_cache[j]); track max for stable softmax.
-          visible = start_pos + i + 1
+          selection = cells.try(&.[i])
+          visible = selection ? selection.size : start_pos + i + 1
           max_val = -Float32::INFINITY
           j = 0
           while j < visible
-            kbase = j * head_dim
+            kbase = (selection ? selection[j] : j) * head_dim
             dot = 0.0_f32
             d = 0
             while d < head_dim
@@ -1546,7 +1557,7 @@ module SHAInet
           j = 0
           while j < visible
             w = scp[j] * inv_sum
-            vbase = j * head_dim
+            vbase = (selection ? selection[j] : j) * head_dim
             d = 0
             while d < head_dim
               outp[d] += w * vptr[vbase + d]
@@ -1755,6 +1766,7 @@ module SHAInet
     # fp32, and the default is fp16. One function rather than a per-caller reading so the loader,
     # which sizes the VRAM reserve from it, and every block, which allocates from it, cannot disagree.
     def self.resolve_kv_dtype : KVDtype
+      return KVDtype::F32 unless CUDA.fully_available?
       want = case ENV["SHAINET_KV_DTYPE"]?.try(&.downcase)
              when "q4", "q4_0", "int4" then KVDtype::Q4
              when "fp8", "f8", "e4m3"  then KVDtype::FP8

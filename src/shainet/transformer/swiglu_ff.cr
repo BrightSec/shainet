@@ -233,6 +233,7 @@ module SHAInet
     end
 
     private def matmul(x : SimpleMatrix, w : SimpleMatrix | CudaMatrix | QuantizedWeight) : SimpleMatrix
+      return w.gemv(x) if w.is_a?(GGUFHostMatrix)
       if w.is_a?(QuantizedWeight)
         if x.rows == 1
           xb = (@q8_in_bufs[x.cols] ||= CudaMatrix.new(1, x.cols))

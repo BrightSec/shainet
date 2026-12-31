@@ -150,7 +150,14 @@ net.use_kv_cache = true
 tokenizer = SHAInet::GGUF.extract_tokenizer("qwen3.5:27b")
 ```
 
-The loader sums the real GGUF tensor sizes, measures free VRAM, and places as many
+**CPU only:** Build without `-Denable_cuda`, for example
+`crystal build --release examples/agent.cr -o agent`. Qwen3.5 and Qwen4 GGUF
+inference uses native Crystal kernels; no CUDA toolkit, OpenMP runtime or
+separate CPU kernel library is required. Set `OMP_NUM_THREADS` to cap CPU
+workers. The KV cache uses FP32, and MTP and DFlash2 drafting are disabled.
+Use `SHAINET_MAX_CONTEXT` to limit cache memory.
+
+With CUDA, the loader sums the real GGUF tensor sizes, measures free VRAM, and places as many
 layers on the card as fit, leaving the rest resident in host RAM. On a 16 GB card a
 27B Q4_K/Q6_K model places 52 of 64 layers plus `lm_head`.
 
@@ -189,7 +196,7 @@ greedy tokens, and llama.cpp's own chat template reproduced token for token.
 net = SHAInet::HFLoader.load("~/models/qwen4/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf")
 ```
 
-Everything except the routed experts goes to the GPU, about 2 GB. The experts
+With CUDA, everything except the routed experts goes to the GPU, about 2 GB. The experts
 (14.8 GB at IQ3_S) do not fit next to it on a 16 GB card. Instead, each layer gets
 a device cache over the mmap holding the same share of the free VRAM, about 190 of
 its 256 experts. A miss copies one expert (1-2 MB) and replaces the least recently
