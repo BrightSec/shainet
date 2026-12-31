@@ -5,7 +5,7 @@ module SHAInet
   # Load supported models directly from HuggingFace SafeTensors files.
   # No Python, no PyTorch — pure Crystal.
   module HFLoader
-    SUPPORTED_MODELS = ["llama", "mistral", "qwen2", "qwen3", "qwen3_moe", "qwen3_5"]
+    SUPPORTED_MODELS = ["llama", "mistral", "qwen2", "qwen3", "qwen3_moe", "qwen3_5", "ouro", "huginn_raven"]
 
     # Optional progress reporting for the layer loop. A 30B takes about nine minutes to
     # load and quantize, which is indistinguishable from a hang without this. Set to nil to
@@ -85,6 +85,8 @@ module SHAInet
       end
 
       case model_type
+      when "ouro", "huginn_raven"
+        load_recurrent(model_dir, json, quantize, bits)
       when "llama", "mistral", "qwen2", "qwen3", "qwen3_moe"
         load_llama(model_dir, quantize: quantize, bits: bits)
       when "qwen3_5"

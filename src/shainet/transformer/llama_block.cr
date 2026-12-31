@@ -171,9 +171,22 @@ module SHAInet
       @v_cache = Array.new(@num_kv_heads) { Array(Float32).new }
     end
 
-    # Persistent single-row GEMV workspaces for decode (M=1), keyed by width.
-    # Reused across tokens to avoid per-call cudaMalloc/cudaFree churn. Never
-    # freed during inference, so they cannot be GC-collected mid-GEMM.
+    # A recurrent pass shares the trained tensors, never the cache, device
+    # pointers or scratch. A shallow copy would also double-free the KV buffers.
+    def initialize(source : LlamaBlock)
+      super(source.d_model, SHAInet.none)
+      @d_model, @num_heads, @num_kv_heads = source.d_model, source.num_heads, source.num_kv_heads
+      @head_dim, @q_dim = source.head_dim, source.q_dim
+      @rope_theta, @rope_freqs, @rotary_dim = source.rope_theta, source.rope_freqs, source.rotary_dim
+      @qk_norm_eps = source.@qk_norm_eps
+      @q_norm, @k_norm = source.q_norm, source.k_norm
+      @norm1, @norm2, @ffn = source.norm1, source.norm2, source.ffn
+      @w_q, @w_k, @w_v, @w_o = source.w_q, source.w_k, source.w_v, source.w_o
+      @w_gate_attn = source.w_gate_attn
+      @b_q, @b_k, @b_v = source.b_q, source.b_k, source.b_v
+      @k_cache = Array.new(@num_kv_heads) { Array(Float32).new }
+      @v_cache = Array.new(@num_kv_heads) { Array(Float32).new }
+    end
 
     def clear_cache!
       @k_cache.each(&.clear)
@@ -886,7 +899,7 @@ module SHAInet
       @@attn_gate_silu = ENV.fetch("SHAINET_ATTN_GATE_ACT", "sigmoid") == "silu"
     end
 
-    private def attention_full_cpu(x : SimpleMatrix) : SimpleMatrix
+    def attention_full_cpu(x : SimpleMatrix) : SimpleMatrix
       seq_len = x.rows
       head_dim = @head_dim
       scale = (1.0 / Math.sqrt(head_dim.to_f64)).to_f32
@@ -1790,7 +1803,16 @@ module SHAInet
     # Fixed at the first allocation and kept for the buffers' lifetime, so a resize never has to
     # reinterpret existing contents.
     def kv_dtype : KVDtype
-      @kv_dtype ||= LlamaBlock.resolve_kv_dtype
+      @kv_dtype ||= begin
+        dtype = LlamaBlock.resolve_kv_dtype
+        # The Q4 cache rotates keys with a Hadamard transform. Huginn's
+        # 96-wide heads, for example, cannot use this kernel.
+        if dtype.q4? && !(@head_dim.in?(32..1024) && @head_dim.popcount == 1)
+          CUDA.kv_f16_kernels_available? ? KVDtype::F16 : KVDtype::F32
+        else
+          dtype
+        end
+      end
     end
 
     # Whether the device KV cache is kept in fp16.

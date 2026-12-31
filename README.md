@@ -435,19 +435,51 @@ the model's `config.json`:
 ```crystal
 require "shainet"
 
-# Auto-detects the architecture (llama / mistral / qwen2 / qwen3 / qwen3_moe / qwen3_5)
+# Auto-detects the architecture from config.json.
 net = SHAInet::HFLoader.load("/path/to/model-dir")
 
 # Optionally quantize weights to int8 at load time (Q8):
 net = SHAInet::HFLoader.load("/path/to/model-dir", quantize: true, bits: 8)
 ```
 
-Supported architectures: **LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5**.
+Supported architectures: **LLaMA, Mistral, Qwen2, Qwen3, Qwen3-MoE, Qwen3.5, Ouro, Huginn**.
 Supported tensor dtypes: F16, BF16, F32, F64.
 
 For a full chat loop (tokenizer, KV-cache decoding, sampling) see
 `examples/llama_chat.cr`; for a tool-using coding agent built on `Network#run`
 see `examples/agent.cr`.
+
+### Looped language models
+
+Load the Hugging Face SafeTensors directory, not a GGUF conversion. For
+[Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B), for example:
+
+```crystal
+dir = "/path/to/Ouro-1.4B"
+net = SHAInet::HFLoader.load(dir, quantize: SHAInet::CUDA.fully_available?, bits: 8)
+net.use_kv_cache = true
+tok = SHAInet::BPETokenizer.from_hf(File.join(dir, "tokenizer.json"))
+ids = tok.encode("The capital of France is")
+scores = net.run(ids, return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix)
+puts tok.decode([SHAInet::Sampler.greedy(scores)])
+```
+
+Ouro runs `total_ut_steps` passes. It applies RMSNorm after every pass and
+uses `early_exit_step` (zero-based) or `early_exit_threshold` to select the
+output per token. Selection does **not** skip computation: later passes still
+fill their own KV histories. [Huginn](https://huggingface.co/tomg-group-umd/huginn-0125)
+runs its prelude and coda once and reinjects the prelude through the adapter
+on each of `mean_recurrence` passes. Initial latents use position-seeded
+truncated normal samples for repeatable cache rewinds, not PyTorch's RNG.
+
+Weights are shared; KV is not. Ouro-1.4B has 24 physical layers and 96
+logical caches. At 8,192 tokens the caches alone need 12 GiB in CPU FP32,
+6 GiB in FP16 or 1.875 GiB in CUDA Q4. Huginn's 96-wide heads cannot use
+Q4 KV and fall back to FP16 when available. `net.recurrent_stack.not_nil!.kv_bytes_per_token`
+reports the cache payload per position. Set `SHAINET_MAX_CONTEXT` to limit
+the sequence length; `SHAINET_KV_MAX_CONTEXT` also reserves cache capacity.
+Use `net.clear_cache!` between independent sequences. These are inference
+paths; loading base weights does not add a chat or tool-use template.
 
 ### Text to speech (Qwen3-TTS)
 

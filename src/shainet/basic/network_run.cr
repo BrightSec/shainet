@@ -83,6 +83,7 @@ module SHAInet
 
     # GPU path - all CudaMatrix operations
     def run(input : CudaMatrix, stealth : Bool = false) : CudaMatrix
+      return run(input.to_simple, stealth).to_cuda if @recurrent_stack
       verify_net_before_train
 
       matrix = input
@@ -289,9 +290,11 @@ module SHAInet
     end
 
     def run(input : SimpleMatrix, stealth : Bool = false) : SimpleMatrix
+      @recurrent_stack.try(&.check_context!(input.rows, use_kv_cache?))
       limit = Network.prefill_rows
       if limit > 0 && input.rows > limit && use_kv_cache? && !@transformer_layers.empty?
         result : SimpleMatrix? = nil
+        all_rows : SimpleMatrix? = nil
         offset = 0
         cols = input.cols
         slices = (input.rows + limit - 1) // limit
@@ -318,14 +321,19 @@ module SHAInet
             # Contiguous row-major copy: row `offset + i` of the input is row `i` of the slice.
             slice.data.to_unsafe.copy_from(input.data.to_unsafe + offset.to_i64 * cols, n.to_i64 * cols)
             result = run_unchunked(slice, stealth)
+            if @recurrent_stack && @all_logits
+              dest = all_rows ||= SimpleMatrix.new(input.rows, result.cols)
+              raise NeuralNetRunError.new("unexpected recurrent output shape") unless result.rows == n && dest.cols == result.cols
+              (dest.data.to_unsafe + offset.to_i64 * dest.cols).copy_from(result.data.to_unsafe, result.data.size)
+            end
             offset += n
             done_slices += 1
           end
         ensure
           @prefill_progress = outer
         end
-        # The last slice carries the last position, which is the only one the head keeps.
-        return result.not_nil!
+        # Unless all logits were requested, only the last position survives.
+        return all_rows || result.not_nil!
       end
 
       run_unchunked(input, stealth)
@@ -362,6 +370,8 @@ module SHAInet
             raise NeuralNetRunError.new("Embedding input mismatch") unless matrix.cols == 1
             tokens = (0...matrix.rows).map { |r| matrix[r, 0].to_i }
             matrix = Profile.measure("net.embed") { l.as(EmbeddingLayer).embed_cpu(tokens) }
+          when RecurrentStack
+            matrix = l.forward_sequence(matrix.as(SimpleMatrix), use_kv_cache?)
           when Qwen4Stack
             if da = dev_act
               matrix = device_row_to_host(da)
@@ -1748,6 +1758,7 @@ module SHAInet
 
     # CPU path - all SimpleMatrix operations
     private def safe_output_transform(matrix : SimpleMatrix, weights : SimpleMatrix) : SimpleMatrix
+      return matrix * weights if @all_logits && @recurrent_stack
       # For transformer architectures, use only the last token's representation
       if !@transformer_layers.empty?
         # Extract last token (row) from transformer output for language modeling

@@ -2908,6 +2908,9 @@ end
   bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
   offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
   net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
+  if stack = net.recurrent_stack
+    agent_context = Math.min(agent_context, stack.max_context)
+  end
   # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
   QwenThinking.qwen4 = !net.qwen4.nil?
   if net.qwen4 && AgentDemo.spec_k > 0 && !ENV.has_key?("SHAINET_SPEC_K")
