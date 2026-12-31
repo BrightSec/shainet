@@ -18,6 +18,7 @@ module SHAInet
       fun cudaMemGetInfo(free : Pointer(LibC::SizeT), total : Pointer(LibC::SizeT)) : Int32
       fun cudaDeviceSynchronize : Int32
       fun cudaGetDevice(device : Pointer(Int32)) : Int32
+      fun cudaGetDeviceCount(count : Pointer(Int32)) : Int32
       fun cudaDeviceGetAttribute(value : Pointer(Int32), attr : Int32, device : Int32) : Int32
       fun cudaStreamCreateWithFlags(stream : Pointer(Pointer(Void)), flags : UInt32) : Int32
       fun cudaMemcpyAsync(dst : Pointer(Void), src : Pointer(Void), count : LibC::SizeT, kind : Int32, stream : Pointer(Void)) : Int32
@@ -75,7 +76,7 @@ module SHAInet
       T = 1
     end
 
-    # Check if CUDA runtime and cuBLAS libraries can be opened.
+    # Installed libraries alone do not imply a usable device.
     @@checked = false
     @@available = false
 
@@ -92,7 +93,8 @@ module SHAInet
       else
         LibC.dlclose(rt)
         LibC.dlclose(blas)
-        @@available = true
+        count = 0
+        @@available = LibCUDARuntime.cudaGetDeviceCount(pointerof(count)).zero? && count > 0
       end
 
       @@available

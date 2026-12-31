@@ -1220,6 +1220,7 @@ end
     # VRAM for it (it drops the head rather than push trunk layers to the CPU). SHAINET_SPEC_K sets the
     # draft tokens per step (default 3); 0 turns speculation off.
     spec_k = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 3).clamp(0, 7)
+    spec_k = 0 unless SHAInet::CUDA.fully_available?
     if gguf_mode && spec_k > 0 && !ENV["SHAINET_MTP"]? && !ENV["SHAINET_DFLASH2"]?
       if sidecar = SHAInet::HFLoader.find_mtp_sidecar(model_dir)
         ENV["SHAINET_MTP"] = sidecar
@@ -1230,7 +1231,7 @@ end
     # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
     QwenThinking.qwen4 = !net.qwen4.nil?
     # Qwen4's head keeps one draft well and later ones poorly; see AgentDemo::QWEN4_SPEC_K.
-    if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
+    if net.qwen4 && spec_k > 0 && !ENV.has_key?("SHAINET_SPEC_K")
       spec_k = net.dflash? ? SHAInet::DFlash2::DEFAULT_K : 1
     end
     if net.dflash?

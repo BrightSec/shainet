@@ -6,13 +6,13 @@ module SHAInet
   # other 24 in fp32 and the model too large to load at all. Both block types now dispatch here,
   # so there is one implementation of the decode fast path rather than two that drift.
   #
-  # The three arms exist because they have genuinely different costs:
+  # Host GGUF weights consume SimpleMatrix directly. The remaining arms have different costs:
   #
   #   QuantizedWeight - dequantized inside the GEMM kernel. At M=1 (decode) it reuses persistent
   #                     device buffers keyed by width, because allocating and freeing a pair of
   #                     device matrices per projection per layer per token dominated the step.
   #   CudaMatrix      - resident fp32, straight cuBLAS SGEMM.
-  #   SimpleMatrix    - host fallback, which is also the CPU-only build's only path.
+  #   SimpleMatrix    - host fp32 fallback.
   #
   # The buffer hashes are keyed by matrix width, and a transformer has a small fixed set of
   # widths, so the count is bounded by the architecture rather than by how long the process runs.
@@ -42,6 +42,7 @@ module SHAInet
     end
 
     def gpu_matmul(x : SimpleMatrix, w : SimpleMatrix | CudaMatrix | QuantizedWeight) : SimpleMatrix
+      return w.gemv(x) if w.is_a?(GGUFHostMatrix)
       if w.is_a?(QuantizedWeight)
         if x.rows == 1
           # Decode (M=1): reuse persistent device buffers, no per-call alloc/free.
@@ -104,18 +105,12 @@ module SHAInet
         result_gpu.free!
         result
       else
-        # Host fp32 matmul -- AVX2+OpenMP when available
         m = x.rows
         k = x.cols
         n = w.cols
-        if CPUKernels.available? && m * n > 1024
-          c_ptr = Pointer(Float32).malloc(m * n)
-          CPUKernels.sgemm(
-            x.data.to_unsafe, w.data.to_unsafe, c_ptr,
-            m, n, k,
-          )
+        if m * n > 1024 && k == w.rows
           result = SimpleMatrix.new(m, n)
-          result.data.to_unsafe.copy_from(c_ptr, m * n)
+          CPUKernels.sgemm(x.data.to_unsafe, w.data.to_unsafe, result.data.to_unsafe, m, n, k)
           result
         else
           x * w

@@ -348,7 +348,7 @@ module SHAInet
         # is the real guard; the budget is just a soft ceiling that causes unnecessary
         # PCIe streaming during prefill.
         prefill_boosted = false
-        if input.rows > 1
+        if input.rows > 1 && CUDA.fully_available?
           Q4HostMatrix.prefill_boost!
           prefill_boosted = true
         end
@@ -498,7 +498,11 @@ module SHAInet
         # is skipped: it walked the whole vocab row per token.
         bias_on_device = false
         matrix = Profile.measure("net.lm_head") do
-          if lq = @lm_head_q
+          if (lq = @lm_head_q).is_a?(GGUFHostMatrix)
+            hidden = matrix.as(SimpleMatrix)
+            hidden = hidden.slice_rows(hidden.rows - 1, 1) unless @all_logits || hidden.rows <= 1
+            lq.gemv(hidden)
+          elsif lq
             row_bias = matrix.as(SimpleMatrix).rows >= 1 ? b : nil
             bias_on_device = !row_bias.nil?
             gpu_lm_head_q(matrix.as(SimpleMatrix), lq, row_bias, all_rows: @all_logits)

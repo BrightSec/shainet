@@ -61,7 +61,7 @@ module SHAInet
     # Returns nil when the file has no MTP block. The head's weights go to the device individually
     # (about 270 MB for the 27B), so call this after the trunk is placed.
     def self.load_gguf_mtp(path : String, max_context : Int32? = nil) : (MTPHead | Qwen4MTP)?
-      return if @@mtp_declined
+      return if @@mtp_declined || !CUDA.fully_available?
       gf = GGUF::File.open(path)
       arch = gf.meta_string("general.architecture") || raise "GGUF missing general.architecture"
       if arch == "qwen4exp"
@@ -93,8 +93,7 @@ module SHAInet
       block = holder.hidden_layers.last.as(LlamaBlock)
       block.kv_max_context = max_context if max_context
 
-      eh = load_gguf_weight(gf, gf.tensors["blk.#{idx}.nextn.eh_proj.weight"], true)
-      eh_q = eh.as?(QuantizedWeight) || raise "MTP eh_proj did not load as a quantized device weight"
+      eh_q = load_gguf_weight(gf, gf.tensors["blk.#{idx}.nextn.eh_proj.weight"], true)
       norm = ->(name : String) do
         n = RMSNorm.new(d, eps)
         n.gamma = read_gguf_f32_matrix(gf, gf.tensors[name], 1, d)
@@ -154,18 +153,18 @@ module SHAInet
 
         net = Network.new
         net.add_layer(:input, 1)
-        net.add_layer(:embedding, d, vocab_size: 1) # Dummy; real embedding set below # Qwen3.5 vocab
+        net.add_layer(:embedding, d, vocab_size: 1) # The table stays in the GGUF mapping.
 
         # Embedding: may be Q4_K or F32 in GGUF
         emb_layer = net.hidden_layers.find(&.is_a?(EmbeddingLayer)).as(EmbeddingLayer)
         emb_info = gf.tensors["token_embd.weight"]
-        load_gguf_embedding(gf, emb_info, emb_layer, d)
-        # If q4k_embedding was set, the 5 GB fp32 matrix from add_layer is never used.
-        # Replace it with a tiny dummy to free the memory immediately.
-        if emb_layer.q4k_embedding
-          emb_layer.embeddings = SimpleMatrix.new(1, d)
-          GC.collect
+        # GGUF omits the output tensor when the vocabulary projection is tied.
+        lm_info = gf.tensors["output.weight"]? || emb_info
+        vocab = emb_info.shape[1].to_i32
+        unless emb_info.shape == [d, vocab] && lm_info.shape == emb_info.shape
+          raise ArgumentError.new("gguf: expected embedding and output weights of shape [#{d}, #{vocab}]")
         end
+        load_gguf_embedding(gf, emb_info, emb_layer, d)
 
         @@progress.try &.call(0, num_transformer_layers)
 
@@ -186,9 +185,10 @@ module SHAInet
           next unless idx < num_transformer_layers
           layer_bytes[idx] += info.byte_size
         end
-        lm_head_bytes = gf.tensors["output.weight"].byte_size
+        lm_head_bytes = lm_info.byte_size
 
-        gpu_layers = num_transformer_layers
+        gpu_layers = 0
+        cuda = CUDA.fully_available?
         # The reserve is not slack: it has to cover everything that is NOT weights, and the parts
         # that matter scale with CONTEXT. Sizing it as a constant is what made a long conversation
         # die mid-turn -- 52 layers placed, then an OOM around 8000 tokens on a card that had loaded
@@ -220,7 +220,7 @@ module SHAInet
         # than a per-token term. That is what makes the reserve winnable: while the workspace grew
         # with context, every megabyte added to the reserve was absorbed by the same growth, and a
         # full-context session failed at ~15979 tokens regardless.
-        split_attn = ENV.fetch("SHAINET_SPLIT_ATTN", "1") != "0" && CUDA.attention_split_kv_available?
+        split_attn = cuda && ENV.fetch("SHAINET_SPLIT_ATTN", "1") != "0" && CUDA.attention_split_kv_available?
         ws_per_token = split_attn ? 0_i64 : n_heads.to_i64 * 256 * 4
         ws_fixed = split_attn ? 64_i64 * 1024 * 1024 : 0_i64
         # The fixed term is not a fudge: per-layer SSM state is 3.1 MB (48 heads x 128 x 128 x 4 B)
@@ -260,7 +260,7 @@ module SHAInet
         # An MTP draft head is loaded after the trunk (load_gguf_mtp), so its weights and its own KV
         # cache have to be in the reserve, or the trunk takes that room and the head's cache runs out
         # mid-conversation.
-        mtp_bytes = mtp_reserve_bytes(ENV["SHAINET_MTP"]? || path, max_context, 2_i64 * n_kv_heads * kv_row_bytes)
+        mtp_bytes = cuda ? mtp_reserve_bytes(ENV["SHAINET_MTP"]? || path, max_context, 2_i64 * n_kv_heads * kv_row_bytes) : 0_i64
         derived += mtp_bytes
         derived_mb = (derived // (1024 * 1024)).to_i
 
@@ -275,12 +275,12 @@ module SHAInet
         Log.info do
           "gguf: reserve #{reserve_mb} MB for #{max_context}-token context " \
           "(KV #{kv_mb} MB + workspace #{ws_mb} MB + fixed/margin)"
-        end
-        if CUDA.fully_available?
+        end if cuda
+        if cuda
           if info = CUDA.memory_info
             place = ->(reserve_bytes : Int64) do
               budget = (info[:free].to_i64) - reserve_bytes
-              # lm_head is always placed on the device, so it comes out of the budget first.
+              # Reserve the head before deciding how many layers fit with it.
               budget -= lm_head_bytes.to_i64
               fits = 0
               (num_transformer_layers - 1).downto(0) do |i|
@@ -318,25 +318,19 @@ module SHAInet
           end
         end
         cpu_layers = num_transformer_layers - gpu_layers
-        # A host-resident layer of an i-quant model is not "a bit slower", it is catastrophic, and the
-        # number is worth saying out loud because the symptom otherwise looks like the model being bad.
-        #
-        # The k-quants have a fused AVX2 GEMV on the host. The i-quants do not: they fall back to
-        # dequantizing a whole row through the scalar reference per output row, single-threaded.
-        # Measured on this model's own tensors at M=1, per token, for ONE layer: attn_qkv (IQ2_S)
-        # 363 ms, ffn_up (IQ2_XXS) 378 ms, ffn_down (IQ2_S) 377 ms, ssm_out (IQ4_XS) 32 ms -- about
-        # 1150 ms for a single layer, against roughly 85 ms per token for all 64 when they are resident.
-        # One layer short of full residency is therefore a 14x slowdown, not a rounding error.
-        if cpu_layers > 0 && CUDA.fully_available?
+        if cpu_layers > 0 && cuda
           Log.warn do
-            "gguf: #{cpu_layers} layer(s) did NOT fit on the GPU. For an i-quant model each host " \
-            "layer costs roughly a second per token (no fused AVX2 path for these types), so expect " \
-            "decode to be far slower than a fully resident run. Free VRAM, or lower the context with " \
+            "gguf: #{cpu_layers} layer(s) did NOT fit on the GPU. Host projections can slow " \
+            "decode. Free VRAM, or lower the context with " \
             "SHAINET_MAX_CONTEXT to shrink the KV reserve, to get all layers on the card."
           end
         end
-        placed_mb = (layer_bytes[cpu_layers, gpu_layers].sum(0_u64) + (gpu_layers > 0 ? lm_head_bytes : 0_u64)) // (1024 * 1024)
-        Log.info { "gguf: #{gpu_layers}/#{num_transformer_layers} layers on GPU (#{placed_mb} MB placed), #{cpu_layers} on CPU (reserve #{reserve_mb} MB)" }
+        if cuda
+          placed_mb = (layer_bytes[cpu_layers, gpu_layers].sum(0_u64) + (gpu_layers > 0 ? lm_head_bytes : 0_u64)) // (1024 * 1024)
+          Log.info { "gguf: #{gpu_layers}/#{num_transformer_layers} layers on GPU (#{placed_mb} MB placed), #{cpu_layers} on CPU (reserve #{reserve_mb} MB)" }
+        else
+          Log.info { "gguf: #{cpu_layers} layers and LM head on CPU" }
+        end
 
         # Bulk CUDA allocation: one malloc + one memcpy for ALL GPU tensors.
         # This replaces 416 individual malloc+memcpy calls (was 292s, Ollama does 7.58s).
@@ -344,7 +338,7 @@ module SHAInet
         # all GPU-layer tensors + lm_head and copy it in one shot.
         gpu_pool_ptr = Pointer(UInt8).null
         gpu_pool_map = Hash(UInt64, UInt64).new
-        if gpu_layers > 0 && CUDA.fully_available? && gf.mmap?
+        if gpu_layers > 0 && gf.mmap?
           # Collect all tensor byte ranges for GPU layers
           gpu_tensor_ranges = [] of {UInt64, UInt64} # {offset_in_tensor_data, byte_size}
           types.each_with_index do |_t, idx|
@@ -361,8 +355,7 @@ module SHAInet
             end
           end
           # lm_head
-          lm_info = gf.tensors["output.weight"]
-          gpu_tensor_ranges << {lm_info.offset, lm_info.byte_size}
+          gpu_tensor_ranges << {lm_info.offset, lm_info.byte_size} if GGUFMatrix.device_type_supported?(lm_info.type)
 
           if gpu_tensor_ranges.size > 0
             pool_size = gpu_tensor_ranges.sum(&.[1])
@@ -395,15 +388,14 @@ module SHAInet
             load_gguf_full_attn_layer(gf, net, idx, d, ff, eps, n_heads, n_kv_heads,
               head_dim, rope_theta, partial_rotary, on_gpu, gpu_pool_ptr, gpu_pool_map)
           end
-          GC.collect unless on_gpu
           @@progress.try &.call(idx + 1, num_transformer_layers)
         end
 
-        # Output layer
-        net.add_layer(:output, 248320, activation_function: SHAInet.identity)
-        net.fully_connect
+        # The packed LM head replaces the dense projection. fully_connect
+        # would allocate an unused random [d, vocab] Float32 matrix.
+        net.add_layer(:output, vocab, activation_function: SHAInet.identity)
         output_layer = net.output_layers.first
-        output_layer.biases = SimpleMatrix.new(1, 248320)
+        output_layer.biases = SimpleMatrix.new(1, vocab)
 
         # Final norm
         fn_info = gf.tensors["output_norm.weight"]
@@ -415,8 +407,7 @@ module SHAInet
         net.final_norm = final_norm
 
         # lm_head
-        lm_info = gf.tensors["output.weight"]
-        net.lm_head_q = load_gguf_weight_device(gf, lm_info, gpu_pool_ptr, gpu_pool_map)
+        net.lm_head_q = load_gguf_weight(gf, lm_info, gpu_layers > 0, gpu_pool_ptr, gpu_pool_map)
         net.quantize_weights = true
 
         emb_layer.to_host! if ENV.fetch("SHAINET_EMBED_HOST", "1") != "0"
@@ -438,6 +429,7 @@ module SHAInet
           layer.kv_max_context = max_context if layer.responds_to?(:kv_max_context=)
         end
 
+        gf.normal_access! if cpu_layers > 0
         tune_prefill_chunk(kv_per_token, max_context, mtp_bytes)
         warn_unconsumed_tensors(gf, num_transformer_layers)
         Log.info { "gguf: loaded #{num_transformer_layers} layers from #{path}" }
@@ -449,10 +441,17 @@ module SHAInet
       end
     end
 
-    # Load a GGUF tensor as either GGUFMatrix (device) or SimpleMatrix (host dequanted).
+    # Resolve host placement before considering device-only format conversion.
     private def self.load_gguf_weight(gf : GGUF::File, info : GGUF::TensorInfo, on_gpu : Bool = true,
                                       gpu_pool : Pointer(UInt8) = Pointer(UInt8).null,
-                                      pool_map : Hash(UInt64, UInt64) = Hash(UInt64, UInt64).new) : QuantizedWeight | SimpleMatrix | CudaMatrix
+                                      pool_map : Hash(UInt64, UInt64) = Hash(UInt64, UInt64).new) : QuantizedWeight
+      unless on_gpu && CUDA.fully_available?
+        ptr = gf.tensor_ptr(info) || gf.read_tensor_raw(info)
+        return GGUFHostMatrix.new(info.shape[0].to_i32, info.shape[1].to_i32, info.type, ptr, info.byte_size)
+      end
+      if info.type.q8_0? || !quantized_gguf_type?(info.type)
+        return gguf_projection(Qwen4Tensor.new(gf, info))
+      end
       # A QUANTIZED type with no fast kernel is transcoded ONCE here rather than reaching a GEMV that
       # cannot read it.
       #
@@ -469,26 +468,10 @@ module SHAInet
       # tokens; it had simply lost its gates and norms, which showed up as a logit distribution with no
       # peak at all (best 9.32 against a 10th-best of 7.45, where the working model gives 24.16 and
       # 7.16).
-      if quantized_gguf_type?(info.type) && !GGUFMatrix.device_type_supported?(info.type)
+      unless GGUFMatrix.device_type_supported?(info.type)
         return transcode_gguf_weight(gf, info)
       end
 
-      unless on_gpu
-        if GGUFHostMatrix.host_type_supported?(info.type)
-          if mmap_ptr = gf.tensor_ptr(info)
-            rows = info.shape[0].to_i32
-            cols = info.shape.size > 1 ? info.shape[1].to_i32 : 1
-            return GGUFHostMatrix.new(rows, cols, info.type, mmap_ptr, info.byte_size)
-          end
-        else
-          # There is no CPU GEMV for the i-quant formats, only the scalar reference used for
-          # transcoding. Rather than fall back to a dequantize-per-token path that would be far slower
-          # than the host streaming it replaces, this tensor goes to the device. That is sound for the
-          # models this matters for: the whole reason to use a GSQ-RCO build is that it fits.
-          Log.debug { "gguf: #{info.name} is #{info.type} with no host kernel; placing on device" }
-          return load_gguf_weight_device(gf, info, gpu_pool, pool_map)
-        end
-      end
       load_gguf_weight_device(gf, info, gpu_pool, pool_map)
     end
 
@@ -642,7 +625,7 @@ module SHAInet
     #
     # Q4CudaMatrix is used rather than a fp32 or fp16 upload because those would defeat the point: the
     # tail is ~0.91 GiB at 2-3 bits, and fp16 would take it to ~5.6 GiB. Q4 lands near 1.37 GiB.
-    private def self.transcode_gguf_weight(gf : GGUF::File, info : GGUF::TensorInfo) : QuantizedWeight | SimpleMatrix | CudaMatrix
+    private def self.transcode_gguf_weight(gf : GGUF::File, info : GGUF::TensorInfo) : QuantizedWeight
       k = info.shape[0].to_i32
       n = info.shape.size > 1 ? info.shape[1].to_i32 : 1
       values = read_gguf_f32_tensor(gf, info)
@@ -654,8 +637,7 @@ module SHAInet
         k.times { |i| m[i, c] = values[base + i].to_f64 }
       end
       Log.debug { "gguf: transcoded #{info.name} from #{info.type} to Q4 (#{k}x#{n})" }
-      return Q4CudaMatrix.from_simple(m) if CUDA.fully_available?
-      m
+      Q4CudaMatrix.from_simple(m)
     end
 
     private def self.load_gguf_weight_device(gf : GGUF::File, info : GGUF::TensorInfo,
@@ -865,13 +847,11 @@ module SHAInet
     private def self.load_gguf_embedding(gf : GGUF::File, info : GGUF::TensorInfo,
                                          emb_layer : EmbeddingLayer, d : Int32)
       vocab = info.shape[1].to_i32
-      if (info.type == GGUF::GGMLType::Q4_K || info.type == GGUF::GGMLType::Q6_K) && (ptr = gf.tensor_ptr(info))
-        # Keep the Q4_K data mmap'd and dequant per-row during embed_cpu.
-        # This turns a 5-minute full dequant into a ~0.01 ms per-row lookup.
+      if info.type.q4_k? && (ptr = gf.tensor_ptr(info))
         emb_layer.q4k_embedding = {ptr, info.byte_size, vocab, d}
-        Log.info { "gguf: embedding kept as Q4_K (#{vocab} x #{d}), per-row dequant" }
+      elsif CPUKernels.supported?(info.type) && (ptr = gf.tensor_ptr(info))
+        emb_layer.row_embedding = {ptr, info.type, vocab, d}
       else
-        # F32 or no mmap: full dequant to fp32
         data = read_gguf_f32_tensor(gf, info)
         host_emb = SimpleMatrix.new(vocab, d)
         vocab.times { |v| d.times { |j| host_emb[v, j] = data[v * d + j].to_f64 } }
@@ -921,8 +901,12 @@ module SHAInet
       alpha_c = alpha_info.shape.size > 1 ? alpha_info.shape[1].to_i32 : 1
       block.w_alpha = read_gguf_f32_matrix(gf, alpha_info, alpha_r, alpha_c)
       block.w_beta = read_gguf_f32_matrix(gf, beta_info, alpha_r, alpha_c)
-      block.w_alpha = block.w_alpha.as(SimpleMatrix).to_cuda if CUDA.fully_available?
-      block.w_beta = block.w_beta.as(SimpleMatrix).to_cuda if CUDA.fully_available?
+      # In a mixed chain the small gates and norms stay on the device,
+      # even for projections whose packed weights live on the host.
+      if CUDA.fully_available?
+        block.w_alpha = block.w_alpha.as(SimpleMatrix).to_cuda
+        block.w_beta = block.w_beta.as(SimpleMatrix).to_cuda
+      end
 
       # GGUF lays the fused projection out flat as [q * num_k_heads, k * num_k_heads,
       # v * num_v_heads]; llama.cpp then widens q/k to num_v_heads with ggml_repeat, which TILES.
@@ -985,9 +969,11 @@ module SHAInet
       n2_info = gf.tensors["blk.#{idx}.post_attention_norm.weight"]
       block.norm1.gamma = read_gguf_f32_matrix(gf, n1_info, 1, d)
       block.norm2.gamma = read_gguf_f32_matrix(gf, n2_info, 1, d)
-      block.norm1.to_gpu!
-      block.norm2.to_gpu!
-      block.out_norm.to_gpu!
+      if CUDA.fully_available?
+        block.norm1.to_gpu!
+        block.norm2.to_gpu!
+        block.out_norm.to_gpu!
+      end
 
       # FFN
       ffn = block.ffn
@@ -1111,8 +1097,10 @@ module SHAInet
       n2_info = gf.tensors["blk.#{idx}.post_attention_norm.weight"]
       block.norm1.gamma = read_gguf_f32_matrix(gf, n1_info, 1, d)
       block.norm2.gamma = read_gguf_f32_matrix(gf, n2_info, 1, d)
-      block.norm1.to_gpu!
-      block.norm2.to_gpu!
+      if CUDA.fully_available?
+        block.norm1.to_gpu!
+        block.norm2.to_gpu!
+      end
 
       # FFN
       ffn = block.ffn.as(SwiGLUFF)
@@ -1185,6 +1173,7 @@ module SHAInet
       k_bytes = k_out.to_u64 * bytes_per_row
       v_bytes = v_out.to_u64 * bytes_per_row
 
+      raise ArgumentError.new("invalid #{info.name} dimensions") unless info.shape == [in_dim, q_out + k_out + v_out]
       if !gpu_pool.null? && (pool_off = pool_map[info.offset]?) && GGUFMatrix.device_type_supported?(info.type)
         # Device pool: create sub-views
         base = gpu_pool + pool_off
@@ -1192,21 +1181,11 @@ module SHAInet
         k = GGUFMatrix.from_pool(in_dim, k_out, info.type, base + q_bytes, k_bytes)
         v = GGUFMatrix.from_pool(in_dim, v_out, info.type, base + q_bytes + k_bytes, v_bytes)
         {q, k, v}
-      elsif (mmap_ptr = gf.tensor_ptr(info)) && !GGUFMatrix.device_type_supported?(info.type)
-        # No device kernel for this type: transcode each of the three pieces. The sub-views are just
-        # row ranges of the same buffer, so each can be wrapped independently.
-        {wrap_or_transcode(in_dim, q_out, info.type, mmap_ptr, q_bytes, on_gpu),
-         wrap_or_transcode(in_dim, k_out, info.type, mmap_ptr + q_bytes, k_bytes, on_gpu),
-         wrap_or_transcode(in_dim, v_out, info.type, mmap_ptr + q_bytes + k_bytes, v_bytes, on_gpu)}
-      elsif !on_gpu && (mmap_ptr = gf.tensor_ptr(info))
-        # Host mmap: sub-views
-        q = GGUFHostMatrix.new(in_dim, q_out, info.type, mmap_ptr, q_bytes)
-        k = GGUFHostMatrix.new(in_dim, k_out, info.type, mmap_ptr + q_bytes, k_bytes)
-        v = GGUFHostMatrix.new(in_dim, v_out, info.type, mmap_ptr + q_bytes + k_bytes, v_bytes)
-        {q, k, v}
       else
-        # Fallback: load the whole tensor and split
-        raise "split_gguf_qkv: no pool or mmap available"
+        ptr = gf.tensor_ptr(info) || gf.read_tensor_raw(info)
+        {wrap_or_transcode(in_dim, q_out, info.type, ptr, q_bytes, on_gpu),
+         wrap_or_transcode(in_dim, k_out, info.type, ptr + q_bytes, k_bytes, on_gpu),
+         wrap_or_transcode(in_dim, v_out, info.type, ptr + q_bytes + k_bytes, v_bytes, on_gpu)}
       end
     end
   end

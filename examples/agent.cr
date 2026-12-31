@@ -2882,6 +2882,7 @@ end
   agent_context = (ENV["SHAINET_AGENT_CONTEXT"]? || "131072").to_i
   ENV["SHAINET_MAX_CONTEXT"] ||= agent_context.to_s
   ENV["SHAINET_KV_DTYPE"] ||= "q4"
+  AgentDemo.spec_k = 0 unless SHAInet::CUDA.fully_available?
   # Find the MTP draft head before loading, so the loader reserves VRAM for it.
   if gguf_mode && AgentDemo.spec_k > 0 && !ENV["SHAINET_MTP"]? && !ENV["SHAINET_DFLASH2"]?
     if sidecar = AgentDemo.find_mtp_sidecar(model_dir)
@@ -2909,7 +2910,7 @@ end
   net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
   # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
   QwenThinking.qwen4 = !net.qwen4.nil?
-  if net.qwen4 && !ENV.has_key?("SHAINET_SPEC_K")
+  if net.qwen4 && AgentDemo.spec_k > 0 && !ENV.has_key?("SHAINET_SPEC_K")
     AgentDemo.spec_k = net.dflash? ? SHAInet::DFlash2::DEFAULT_K : AgentDemo::QWEN4_SPEC_K
   end
   net.use_kv_cache = true

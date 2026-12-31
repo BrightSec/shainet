@@ -174,6 +174,7 @@ module SHAInet
       @tail_rows = 0
       getter n_pooled = 0
       @pooled : CudaMatrix? = nil
+      @host_pooled : Array(Float32)?
       @scores : CudaMatrix? = nil
       @qdev : CudaMatrix? = nil
       # select_rows workspaces, shared by every layer (one runs at a time).
@@ -185,6 +186,7 @@ module SHAInet
       @@angles_key = {} of Int32 => {Int32, Int32, Int32, Float64}
 
       def initialize(@q_proj, @k_proj, @q_norm, @k_norm, @heads, @dim, @kpool, @blocks, @rot, @theta, @eps)
+        @host_pooled = [] of Float32 if @k_proj.is_a?(GGUFHostMatrix)
       end
 
       def positions : Int32
@@ -217,16 +219,21 @@ module SHAInet
         @tail_rows = (n - @raw.size // @dim).clamp(0, @tail_rows)
         @raw.truncate(0, n * @dim) if n * @dim < @raw.size
         @n_pooled = Math.min(@n_pooled, n // @kpool)
+        @host_pooled.try(&.truncate(0, @n_pooled * @dim))
       end
 
       def clear!
         @raw.clear
+        @host_pooled.try(&.clear)
         @tail_rows = 0
         @n_pooled = 0
       end
 
       # The pooled keys in host memory, for a snapshot.
       def pooled_host : Array(Float32)
+        if host = @host_pooled
+          return host.dup
+        end
         n = @n_pooled * @dim
         out_keys = Array(Float32).new(n, 0.0_f32)
         if (b = @pooled) && n > 0
@@ -239,6 +246,11 @@ module SHAInet
       def restore!(raw : Array(Float32), n_pooled : Int32, pooled : Array(Float32))
         @raw = raw.dup
         @tail_rows = 0
+        if @host_pooled
+          @host_pooled = pooled.dup
+          @n_pooled = n_pooled
+          return
+        end
         @n_pooled = 0
         return if n_pooled == 0
         b = pooled_buf(n_pooled)
@@ -258,7 +270,8 @@ module SHAInet
         raw.concat(keys)
         done = positions // @kpool
         return if done <= @n_pooled
-        pooled = pooled_buf(done)
+        host = @host_pooled
+        pooled = pooled_buf(done) unless host
         row = Array(Float32).new(@dim, 0.0_f32)
         (@n_pooled...done).each do |j|
           row.fill(0.0_f32)
@@ -268,11 +281,17 @@ module SHAInet
           end
           @dim.times { |i| row[i] /= @kpool }
           norm_rope!(row, 0, @k_norm, j * @kpool)
-          (pooled.raw_data.to_unsafe + j * @dim).copy_from(row.to_unsafe, @dim)
+          if host
+            host.concat(row)
+          else
+            (pooled.not_nil!.raw_data.to_unsafe + j * @dim).copy_from(row.to_unsafe, @dim)
+          end
         end
-        bytes = (done - @n_pooled).to_u64 * @dim * 4
-        CUDA.memcpy((pooled.device_ptr.not_nil! + @n_pooled * @dim).as(Pointer(Void)),
-          (pooled.raw_data.to_unsafe + @n_pooled * @dim).as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice)
+        if pooled
+          bytes = (done - @n_pooled).to_u64 * @dim * 4
+          CUDA.memcpy((pooled.device_ptr.not_nil! + @n_pooled * @dim).as(Pointer(Void)),
+            (pooled.raw_data.to_unsafe + @n_pooled * @dim).as(Pointer(Void)), bytes, CUDA::MemcpyKind::HostToDevice)
+        end
         @n_pooled = done
       end
 
@@ -331,6 +350,28 @@ module SHAInet
       def select(q : Array(Float32), p : Int32) : Array(Int32)
         @heads.times { |h| norm_rope!(q, h * @dim, @q_norm, p) }
         nv = Math.min((p + 1) // @kpool, @n_pooled)
+        scores = if host = @host_pooled
+                   scale = (1.0 / Math.sqrt(@dim)).to_f32
+                   Array.new(nv) do |j|
+                     total = 0_f32
+                     @heads.times do |h|
+                       dot = 0_f32
+                       @dim.times { |i| dot += q[h * @dim + i] * host[j * @dim + i] }
+                       total += dot if dot > 0
+                     end
+                     total * scale
+                   end
+                 else
+                   device_scores(q, nv)
+                 end
+        picked = Qwen4Stack.top_indices(scores, @blocks)
+        cells = Array(Int32).new(picked.size * @kpool + @kpool)
+        picked.each { |j| @kpool.times { |m| cells << j * @kpool + m } }
+        ((p + 1) % @kpool).times { |k| cells << p - k }
+        cells
+      end
+
+      private def device_scores(q : Array(Float32), nv : Int32)
         qd = (@qdev ||= CudaMatrix.new(1, @heads * @dim))
         qd.raw_data.to_unsafe.copy_from(q.to_unsafe, @heads * @dim)
         qd.mark_host_modified!
@@ -345,11 +386,7 @@ module SHAInet
         scores = Array(Float32).new(nv, 0.0_f32)
         CUDA.memcpy(scores.to_unsafe.as(Pointer(Void)), sc.device_ptr.not_nil!.as(Pointer(Void)), nv.to_u64 * 4,
           CUDA::MemcpyKind::DeviceToHost)
-        picked = Qwen4Stack.top_indices(scores, @blocks)
-        cells = Array(Int32).new(picked.size * @kpool + @kpool)
-        picked.each { |j| @kpool.times { |m| cells << j * @kpool + m } }
-        ((p + 1) % @kpool).times { |k| cells << p - k }
-        cells
+        scores
       end
 
       # All indexers in a pass normally share these angles. Computing them on the host once
@@ -1126,8 +1163,17 @@ module SHAInet
         blk = case m = l.mixer
               when GatedDeltaNetBlock then Profile.measure("qwen4.gdn") { m.mix(mixed) }
               else
-                l.qsa.try { |q| q.append!(gpu_matmul(mixed, q.k_proj)) }
-                Profile.measure("qwen4.attn") { m.as(LlamaBlock).attend_cached(mixed) }
+                cells = nil
+                if q = l.qsa
+                  q.append!(gpu_matmul(mixed, q.k_proj))
+                  if q.k_proj.is_a?(GGUFHostMatrix) && q.sparse?(start + t - 1)
+                    queries = gpu_matmul(mixed, q.q_proj)
+                    cells = Array.new(t) do |r|
+                      q.select(queries.data[r * queries.cols, queries.cols], start + r) if q.sparse?(start + r)
+                    end
+                  end
+                end
+                Profile.measure("qwen4.attn") { m.as(LlamaBlock).attend_cached(mixed, cells) }
               end
         tap(l.mixer.is_a?(GatedDeltaNetBlock) ? "linear_attn_out-#{il}" : "attn_output-#{il}", blk.data)
         Profile.measure("qwen4.hc_combine") { hc_combine(res, blk, inject.not_nil!, t) }

@@ -1,155 +1,147 @@
-module SHAInet
-  # Dynamic binding to libshainet_cpu_kernels.so (AVX2 Q4_K/Q6_K GEMV
-  # and fp32 SGEMM). Loaded at runtime via dlopen -- optional, Crystal
-  # scalar fallback used when missing.
-  module CPUKernels
-    alias GemvProc = Proc(
-      Pointer(Float32), Pointer(UInt8), Pointer(Float32),
-      Int32, Int32, Int32, Nil,
-    )
-    alias SgemmProc = Proc(
-      Pointer(Float32), Pointer(Float32), Pointer(Float32),
-      Int32, Int32, Int32, Nil,
-    )
+require "wait_group"
+require "./gguf_loader"
+require "./native/iq_tables"
+require "./cpu_kernels/dequant"
+require "./cpu_kernels/iq"
+require "./cpu_kernels/q8"
 
-    # Scalar reference dequant for one row of an i-quant tensor. Used for the embedding (per-row,
-    # on demand) and for transcoding tensors whose type has no fast kernel yet.
-    alias DequantRowProc = Proc(Pointer(UInt8), Pointer(Float32), Int32, Nil)
-    # Type-dispatched variant: (ggml_type, weights, out, K) -> 1 on success, 0 if unhandled.
-    alias DequantAnyProc = Proc(Int32, Pointer(UInt8), Pointer(Float32), Int32, Int32)
+module SHAInet::CPUKernels
+  private alias Type = GGUF::GGMLType
 
-    # Parallel generic host GEMV: (ggml_type, weights, x, y, m, n, k) -> 1 on success, 0 if the type
-    # has no reference dequant.
-    alias GemvAnyProc = Proc(Int32, Pointer(UInt8), Pointer(Float32), Pointer(Float32), Int32, Int32, Int32, Int32)
+  def self.available? : Bool
+    true
+  end
 
-    @@handle : Pointer(Void)?
-    @@gemv_q4k : GemvProc?
-    @@gemv_q6k : GemvProc?
-    @@sgemm : SgemmProc?
-    @@dequant_iq4xs_row : DequantRowProc?
-    @@dequant_any_row : DequantAnyProc?
-    @@gemv_any_host : GemvAnyProc?
-    @@checked = false
-
-    # Dequantize K values of one IQ4_XS row into `out`. Returns false when the kernel is missing.
-    def self.dequant_iq4xs_row(w : Pointer(UInt8), out_ptr : Pointer(Float32), k : Int32) : Bool
-      ensure_loaded
-      if fn = @@dequant_iq4xs_row
-        fn.call(w, out_ptr, k)
-        return true
-      end
+  # GGUF::BLOCK_SIZE also includes formats for which there is no CPU decoder.
+  def self.supported?(type : GGUF::GGMLType) : Bool
+    case type
+    when .f32?, .f16?, .bf16?, .q8_0?, .q2_k?, .q4_k?, .q5_k?, .q6_k?,
+         .iq1_s?, .iq1_m?, .iq2_xxs?, .iq2_xs?, .iq2_s?, .iq3_xxs?, .iq3_s?, .iq4_nl?, .iq4_xs?
+      true
+    else
       false
-    end
-
-    # Dequantize K values of one row of ANY supported quantized type into `out`. `ggml_type` is the
-    # GGUF type number. Returns false when the type has no reference implementation, which is what
-    # lets the loader decide between a device kernel and a load-time transcode.
-    def self.dequant_row(ggml_type : Int32, w : Pointer(UInt8), out_ptr : Pointer(Float32), k : Int32) : Bool
-      ensure_loaded
-      if fn = @@dequant_any_row
-        return fn.call(ggml_type, w, out_ptr, k) != 0
-      end
-      false
-    end
-
-    # Generic host GEMV, parallel over output rows. Returns false when the C kernel is unavailable or
-    # the type has no reference dequant, so the caller can fall back to the scalar loop.
-    def self.gemv_any_host(ggml_type : Int32, w : Pointer(UInt8), x : Pointer(Float32),
-                           y : Pointer(Float32), m : Int32, n : Int32, k : Int32) : Bool
-      ensure_loaded
-      if fn = @@gemv_any_host
-        return fn.call(ggml_type, w, x, y, m, n, k) != 0
-      end
-      false
-    end
-
-    def self.available? : Bool
-      ensure_loaded
-      !!@@handle
-    end
-
-    private def self.ensure_loaded
-      return if @@checked
-      @@checked = true
-      handle = LibC.dlopen(
-        "libshainet_cpu_kernels.so", LibC::RTLD_LAZY
-      )
-      return unless handle
-      @@handle = handle
-
-      sym = LibC.dlsym(handle, "gemv_any_host")
-      @@gemv_any_host = GemvAnyProc.new(sym, Pointer(Void).null) if sym
-
-      sym = LibC.dlsym(handle, "dequant_any_row")
-      @@dequant_any_row = DequantAnyProc.new(sym, Pointer(Void).null) if sym
-
-      sym = LibC.dlsym(handle, "dequant_iq4xs_row")
-      @@dequant_iq4xs_row = DequantRowProc.new(sym, Pointer(Void).null) if sym
-
-      sym = LibC.dlsym(handle, "gemv_q4k_cpu")
-      if sym
-        @@gemv_q4k = GemvProc.new(
-          sym, Pointer(Void).null
-        )
-      end
-      sym = LibC.dlsym(handle, "gemv_q6k_cpu")
-      if sym
-        @@gemv_q6k = GemvProc.new(
-          sym, Pointer(Void).null
-        )
-      end
-      sym = LibC.dlsym(handle, "sgemm_cpu")
-      if sym
-        @@sgemm = SgemmProc.new(
-          sym, Pointer(Void).null
-        )
-      end
-    end
-
-    def self.gemv_q4k(
-      x : Pointer(Float32), w : Pointer(UInt8),
-      y : Pointer(Float32),
-      m : Int32, n : Int32, k : Int32,
-    ) : Bool
-      ensure_loaded
-      fn = @@gemv_q4k
-      if fn
-        fn.call(x, w, y, m, n, k)
-        true
-      else
-        false
-      end
-    end
-
-    def self.gemv_q6k(
-      x : Pointer(Float32), w : Pointer(UInt8),
-      y : Pointer(Float32),
-      m : Int32, n : Int32, k : Int32,
-    ) : Bool
-      ensure_loaded
-      fn = @@gemv_q6k
-      if fn
-        fn.call(x, w, y, m, n, k)
-        true
-      else
-        false
-      end
-    end
-
-    # fp32 SGEMM: C[M,N] = A[M,K] * B[K,N], AVX2+OpenMP
-    def self.sgemm(
-      a : Pointer(Float32), b : Pointer(Float32),
-      c : Pointer(Float32),
-      m : Int32, n : Int32, k : Int32,
-    ) : Bool
-      ensure_loaded
-      fn = @@sgemm
-      if fn
-        fn.call(a, b, c, m, n, k)
-        true
-      else
-        false
-      end
     end
   end
+
+  def self.dequant_iq4xs_row(w : Pointer(UInt8), out_ptr : Pointer(Float32), k : Int32) : Bool
+    dequant_row(Type::IQ4_XS.value.to_i32, w, out_ptr, k)
+  end
+
+  def self.dequant_row(ggml_type : Int32, w : Pointer(UInt8), out_ptr : Pointer(Float32), k : Int32) : Bool
+    type = Type.new(ggml_type.to_u32!)
+    return false unless supported?(type)
+    unpack(type, w, out_ptr, k) if k > 0
+    true
+  end
+
+  # X[M,K] * W[N,K]^T. Decode each weight row once, sharing it across tokens.
+  def self.gemv_any_host(ggml_type : Int32, w : Pointer(UInt8), x : Pointer(Float32),
+                         y : Pointer(Float32), m : Int32, n : Int32, k : Int32) : Bool
+    type = Type.new(ggml_type.to_u32!)
+    return false unless supported?(type)
+    return true if m <= 0 || n <= 0 || k <= 0
+    bytes, values = GGUF::BLOCK_SIZE[type]
+    stride = (k.to_i64 + values - 1) // values * bytes
+    parallel(n, m.to_i64 * k) do |first, last|
+      weights = Pointer(Float32).malloc(k)
+      (first...last).each do |col|
+        unpack(type, w + col * stride, weights, k)
+        m.times do |row|
+          y[row.to_i64 * n + col] = dot(x + row.to_i64 * k, weights, k)
+        end
+      end
+    end
+    true
+  end
+
+  def self.gemv_q4k(x : Pointer(Float32), w : Pointer(UInt8), y : Pointer(Float32),
+                    m : Int32, n : Int32, k : Int32) : Bool
+    gemv_k(Type::Q4_K, x, w, y, m, n, k)
+  end
+
+  def self.gemv_q6k(x : Pointer(Float32), w : Pointer(UInt8), y : Pointer(Float32),
+                    m : Int32, n : Int32, k : Int32) : Bool
+    gemv_k(Type::Q6_K, x, w, y, m, n, k)
+  end
+
+  # Independent lanes let LLVM vectorize without reassociating fp32 additions.
+  private def self.dot(a : Float32*, b : Float32*, k : Int32) : Float32
+    sums = StaticArray(Float32, 8).new(0_f32)
+    i = 0
+    while i <= k - 8
+      {% for lane in 0...8 %}
+        sums[{{ lane }}] += a[i &+ {{ lane }}] * b[i &+ {{ lane }}]
+      {% end %}
+      i &+= 8
+    end
+    sum = ((sums[0] + sums[4]) + (sums[1] + sums[5])) +
+          ((sums[2] + sums[6]) + (sums[3] + sums[7]))
+    while i < k
+      sum += a[i] * b[i]
+      i &+= 1
+    end
+    sum
+  end
+
+  # Row-major C[M,N] = A[M,K] * B[K,N]. Tile wide outputs even when M = 1.
+  def self.sgemm(a : Pointer(Float32), b : Pointer(Float32), c : Pointer(Float32),
+                 m : Int32, n : Int32, k : Int32) : Bool
+    return true if m <= 0 || n <= 0
+    tiles = (n - 1) // 256 + 1
+    parallel(m * tiles, Math.min(n, 256).to_i64 * k) do |first, last|
+      (first...last).each do |tile|
+        row, col = tile.divmod(tiles)
+        start = col * 256
+        width = Math.min(256, n - start)
+        dst = c + row.to_i64 * n + start
+        dst.clear(width)
+        src = a + row.to_i64 * k
+        k.times do |i|
+          scale = src[i]
+          weights = b + i.to_i64 * n + start
+          width.times { |j| dst[j] += scale * weights[j] }
+        end
+      end
+    end
+    true
+  end
+
+  # The default Crystal context can be single-threaded. Share a bounded
+  # parallel context across calls without resizing the application's context.
+  {% if Fiber.has_constant?("ExecutionContext") %}
+    private WORKERS = (ENV["OMP_NUM_THREADS"]?.try(&.to_i?) || Fiber::ExecutionContext.default_workers_count).clamp(1, System.cpu_count)
+    private POOL    = Fiber::ExecutionContext::Parallel.new("shainet-cpu", WORKERS)
+
+    private def self.parallel(count : Int32, cost : Int64, &job : Int32, Int32 ->) : Nil
+      # Avoid scheduling a whole pool for a short projection. Aim for at
+      # least 32K scalar operations per worker, even with many output rows.
+      workers = Math.min(WORKERS, count)
+      if cost < 32768
+        workers = Math.min(workers, cost * count // 32768).to_i32
+      end
+      if workers <= 1
+        job.call(0, count)
+        return
+      end
+      done = WaitGroup.new(workers)
+      failure = Atomic(Exception?).new(nil)
+      workers.times do |i|
+        POOL.spawn do
+          job.call((count.to_i64 * i // workers).to_i32, (count.to_i64 * (i + 1) // workers).to_i32)
+        rescue ex
+          failure.set(ex)
+        ensure
+          done.done
+        end
+      end
+      done.wait
+      if ex = failure.get
+        raise ex
+      end
+    end
+  {% else %}
+    private def self.parallel(count : Int32, cost : Int64, &) : Nil
+      yield 0, count
+    end
+  {% end %}
 end

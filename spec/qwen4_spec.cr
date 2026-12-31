@@ -77,6 +77,36 @@ describe SHAInet::Qwen4Stack do
   end
 
   describe "QSA" do
+    it "scores host keys causally and preserves the partial block across rewind and restore" do
+      data = Bytes.new(16)
+      w = SHAInet::GGUFHostMatrix.new(2, 2, SHAInet::GGUF::GGMLType::F32, data.to_unsafe, 16_u64, data)
+      norm = [1_f32, 1_f32]
+      qsa = SHAInet::Qwen4Stack::QSA.new(w, w, norm, norm, 1, 2, 2, 1, 0, 10000.0, 1e-6_f32)
+      qsa.append!([1_f32, 0_f32] * 2 + [0_f32, 1_f32] * 3)
+      qsa.select([0_f32, 1_f32], 2).should eq([0, 1, 2])
+      qsa.select([0_f32, 1_f32], 4).should eq([2, 3, 4])
+      raw, pooled = qsa.raw.dup, qsa.pooled_host
+      qsa.truncate!(3)
+      qsa.pooled_host.size.should eq(2)
+      qsa.append!([0_f32, 1_f32])
+      qsa.pooled_host.should eq(pooled)
+      qsa.clear!
+      qsa.pooled_host.should be_empty
+      qsa.restore!(raw, 2, pooled)
+      qsa.select([1_f32, 0_f32], 4).should eq([0, 1, 4])
+    end
+
+    it "uses each host query's own V cells and rejects future cells before advancing the cache" do
+      block = SHAInet::LlamaBlock.new(2, 1, 2)
+      eye = SHAInet::SimpleMatrix.new(2, 2)
+      eye[0, 0] = eye[1, 1] = 1_f32
+      block.w_v = block.w_o = eye
+      expect_raises(ArgumentError) { block.attend_cached(eye, [[1], nil]) }
+      block.cached_length.should eq(0)
+      block.attend_cached(eye, [nil, [0]]).data.should eq([1, 0, 1, 0])
+      block.attend_cached(eye, [[1], [2]] of Array(Int32)?).data.should eq([0, 1, 1, 0])
+    end
+
     it "goes sparse only past blocks * kpool + kpool - 1 tokens" do
       SHAInet::Qwen4Stack::QSA.sparse_at?(2050, 4, 512).should be_false
       SHAInet::Qwen4Stack::QSA.sparse_at?(2051, 4, 512).should be_true
@@ -678,7 +708,7 @@ describe "Qwen4-35B-A3B", tags: "perf" do
   it "greedy-decodes what llama.cpp does" do
     path = ENV["QWEN4_GGUF"]?
     pending! "set QWEN4_GGUF to the Qwen4-35B-A3B GGUF" unless path && File.exists?(path)
-    pending! "no CUDA" unless SHAInet::CUDA.fully_available?
+    before = SHAInet::CudaMatrix.sync_stats[:matrix_creation_count]
     net = SHAInet::HFLoader.load_gguf_qwen4(path)
     net.use_kv_cache = true
     toks = [760, 6511, 314, 9338, 369]
@@ -695,5 +725,6 @@ describe "Qwen4-35B-A3B", tags: "perf" do
     end
     gen[0, 8].should eq([11751, 13, 561, 6511, 314, 9338, 369, 524])
     [53347, 6924].should contain(gen[8])
+    SHAInet::CudaMatrix.sync_stats[:matrix_creation_count].should eq(before) unless SHAInet::CUDA.fully_available?
   end
 end

@@ -42,8 +42,8 @@ module SHAInet
 
     # Load Qwen4-35B-A3B (GGUF `qwen4exp`) as a Network: embedding, a Qwen4Stack, and the LM head.
     #
-    # Everything but the routed experts goes to the device. The experts (15 GB at IQ3_S) get what
-    # VRAM is left after the reserve, as a per-layer cache over the mmap (qwen4_place_experts).
+    # CUDA caches experts in the VRAM left after the reserve. CPU inference
+    # reads all projections, including the selected experts, from the mmap.
     def self.load_gguf_qwen4(path : String) : Network
       files = gguf_shards(path).map { |p| GGUF::File.open(p) }
       gf = files.first
@@ -85,7 +85,8 @@ module SHAInet
       Log.info { "gguf: qwen4exp #{n_layers} layers, d=#{d}, #{n_exp} experts top #{top_k}, hc=#{hc}, ctx #{max_context}" }
 
       t = ->(name : String) { tensors[name]? || raise "GGUF missing tensor #{name}" }
-      dev = ->(name : String) { qwen4_dev_weight(t.call(name)) }
+      cuda = CUDA.fully_available?
+      weight = ->(name : String) { gguf_projection(t.call(name)) }
       f32 = ->(name : String) { x = t.call(name); read_gguf_f32_tensor(x.file, x.info) }
 
       net = Network.new
@@ -93,13 +94,16 @@ module SHAInet
       net.add_layer(:embedding, d, vocab_size: 1)
       emb_layer = net.hidden_layers.find(&.is_a?(EmbeddingLayer)).as(EmbeddingLayer)
       emb = t.call("token_embd.weight")
+      lm = tensors["output.weight"]? || emb
       vocab = emb.info.shape[1].to_i32
-      speculate = (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 1) > 0
+      unless emb.info.shape == [d, vocab] && lm.info.shape == emb.info.shape
+        raise ArgumentError.new("gguf: expected embedding and output weights of shape [#{d}, #{vocab}]")
+      end
+      speculate = cuda && (ENV["SHAINET_SPEC_K"]?.try(&.to_i?) || 1) > 0
       flash_dir = ENV["SHAINET_DFLASH2"]? if speculate
       if flash_dir
         raise ArgumentError.new("choose only one of SHAINET_MTP and SHAINET_DFLASH2") if ENV["SHAINET_MTP"]?
-        unless d == DFlash2::WIDTH && vocab == DFlash2::VOCAB && n_layers == 40 &&
-               t.call("output.weight").info.shape == [d, vocab] && ENV["SHAINET_QWEN4_DEVICE"]? != "0"
+        unless d == DFlash2::WIDTH && vocab == DFlash2::VOCAB && n_layers == 40 && ENV["SHAINET_QWEN4_DEVICE"]? != "0"
           raise ArgumentError.new("DFlash2 requires Qwen4-35B-A3B with the device path enabled")
         end
         # Allocate before sizing the expert cache, and fail early on a bad checkpoint.
@@ -109,13 +113,13 @@ module SHAInet
       emb_layer.embeddings = SimpleMatrix.new(1, d)
 
       hc_mixer = ->(prefix : String, inject : Bool) do
-        down = inject ? dev.call("#{prefix}_down_inject.weight") : dev.call("#{prefix}_down.weight")
-        Qwen4Stack::HC.new(f32.call("#{prefix}_norm.weight"), down, dev.call("#{prefix}_up.weight"), lo, inject)
+        down = inject ? weight.call("#{prefix}_down_inject.weight") : weight.call("#{prefix}_down.weight")
+        Qwen4Stack::HC.new(f32.call("#{prefix}_norm.weight"), down, weight.call("#{prefix}_up.weight"), lo, inject)
       end
 
       expert_tensors = [] of {MoEFF, Array(Qwen4Tensor)}
       ple_ram = nil.as(PinnedWeights?)
-      if !ple_layers.empty? && ENV["SHAINET_QWEN4_PLE_RAM"]? == "1"
+      if cuda && !ple_layers.empty? && ENV["SHAINET_QWEN4_PLE_RAM"]? == "1"
         table = t.call("per_layer_token_embd.weight")
         src = table.file.tensor_ptr(table.info).not_nil!
         if pin = PinnedWeights.allocate_bytes(table.info.byte_size)
@@ -134,18 +138,19 @@ module SHAInet
                   qwen4_attn(tensors, p, d, eps, n_heads, n_kv, head_dim, theta, rot, max_context)
                 end
         moe = MoEFF.new(d, ff_exp, n_exp, top_k, true)
-        moe.router = read_gguf_f32_matrix(t.call("#{p}.ffn_gate_inp.weight").file, t.call("#{p}.ffn_gate_inp.weight").info, d, n_exp).to_cuda
+        router = read_gguf_f32_matrix(t.call("#{p}.ffn_gate_inp.weight").file, t.call("#{p}.ffn_gate_inp.weight").info, d, n_exp)
+        moe.router = cuda ? router.to_cuda : router
         expert_tensors << {moe, %w[gate up down].map { |w| t.call("#{p}.ffn_#{w}_exps.weight") }}
         shared = SwiGLUFF.new(d, ff_sh, allocate: false)
-        shared.gate_proj = dev.call("#{p}.ffn_gate_shexp.weight")
-        shared.up_proj = dev.call("#{p}.ffn_up_shexp.weight")
-        shared.down_proj = dev.call("#{p}.ffn_down_shexp.weight")
+        shared.gate_proj = weight.call("#{p}.ffn_gate_shexp.weight")
+        shared.up_proj = weight.call("#{p}.ffn_up_shexp.weight")
+        shared.down_proj = weight.call("#{p}.ffn_down_shexp.weight")
         layer = Qwen4Stack::Layer.new(hc_mixer.call("#{p}.hc_attn", true), hc_mixer.call("#{p}.hc_ffn", true),
           mixer, moe, shared, f32.call("#{p}.ffn_gate_inp_shexp.weight"))
         layer.ple = qwen4_ple(gf, tensors, p, d, hc, ple_ram) if ple_layers.includes?(il)
         # SHAINET_QWEN4_QSA=0 attends densely at every length, for A/B runs.
         if (kpool = ratios[il]? || 0) > 0 && tensors.has_key?("#{p}.indexer.k_proj.weight") && ENV["SHAINET_QWEN4_QSA"]? != "0"
-          layer.qsa = Qwen4Stack::QSA.new(dev.call("#{p}.indexer.q_proj.weight"), dev.call("#{p}.indexer.k_proj.weight"),
+          layer.qsa = Qwen4Stack::QSA.new(weight.call("#{p}.indexer.q_proj.weight"), weight.call("#{p}.indexer.k_proj.weight"),
             f32.call("#{p}.indexer.q_norm.weight"), f32.call("#{p}.indexer.k_norm.weight"),
             idx_heads, idx_dim, kpool, idx_top_k // kpool, rot, theta, eps)
         end
@@ -162,17 +167,16 @@ module SHAInet
       if !flash_dir && nextn > 0 && speculate && tensors.has_key?("#{mp}.nextn.eh_proj.weight")
         mtp_layer = build_layer.call(n_layers)
       end
-      head = Qwen4Stack::HC.new(f32.call("output_hc_norm.weight"), dev.call("output_hc_down.weight"),
-        dev.call("output_hc_up.weight"), lo, false)
+      head = Qwen4Stack::HC.new(f32.call("output_hc_norm.weight"), weight.call("output_hc_down.weight"),
+        weight.call("output_hc_up.weight"), lo, false)
 
-      lm = t.call("output.weight")
-      lm_head = qwen4_dev_weight(lm)
+      lm_head = gguf_projection(lm)
 
       # VRAM the experts must leave free: the KV cache of the attention layers at max_context plus a
       # fixed part for the prefill workspaces (activations at Network.prefill_rows, the MoE gather
       # buffers, the GEMM scratch). SHAINET_QWEN4_RESERVE_MB overrides.
       n_attn = recurrent.first(n_layers).count(false) + (mtp_layer ? 1 : 0)
-      kv = 2_i64 * n_kv * LlamaBlock.resolve_kv_dtype.row_bytes(head_dim).to_i64 * n_attn * max_context
+      kv = cuda ? 2_i64 * n_kv * LlamaBlock.resolve_kv_dtype.row_bytes(head_dim).to_i64 * n_attn * max_context : 0_i64
       # The QSA pooled keys: one [dim] row per block of kpool tokens, in buffers that grow by doubling.
       kpool_max = ratios.max? || 0
       kv += kpool_max > 0 ? 2_i64 * n_attn * (max_context // kpool_max) * idx_dim * 4 : 0_i64
@@ -180,7 +184,7 @@ module SHAInet
       # length, so long slices amortize the copies (and give the expert GEMMs more rows).
       # SHAINET_PREFILL_CHUNK overrides.
       chunk = ENV["SHAINET_PREFILL_CHUNK"]?.try(&.to_i?) || PREFILL_CHUNK
-      Network.prefill_rows = chunk if Network.prefill_rows < chunk
+      Network.prefill_rows = chunk if cuda && Network.prefill_rows < chunk
       reserve = if env = ENV["SHAINET_QWEN4_RESERVE_MB"]?
                   env.to_i64 * 1024 * 1024
                 else
@@ -194,9 +198,31 @@ module SHAInet
                   # agent turn prefills. Leave room for both and the dynamic vision projector.
                   kv + (672_i64 + chunk // 4 + (flash_dir ? 640 : mtp_layer ? 128 : 0)) * 1024 * 1024
                 end
-      Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
-
-      qwen4_place_experts(expert_tensors, n_exp, reserve, !flash.nil?)
+      if cuda
+        Log.info { "gguf: qwen4exp reserve #{reserve // (1024 * 1024)} MB (KV #{kv // (1024 * 1024)} MB at #{max_context} tokens)" }
+        qwen4_place_experts(expert_tensors, n_exp, reserve, !flash.nil?)
+      else
+        @@qwen4_caches.clear
+        expert_tensors.each do |moe, parts|
+          gate, up, down = parts.map do |part|
+            info = part.info
+            raise ArgumentError.new("invalid expert count in #{info.name}") unless info.shape.size == 3 && info.shape[2] == n_exp
+            bytes = info.byte_size // n_exp
+            ptr = part.file.tensor_ptr(info) || part.file.read_tensor_raw(info)
+            # Keep one base per tensor: thousands of distinct pointers into
+            # large mappings can exhaust Boehm's page blacklist.
+            Array.new(n_exp) do |e|
+              GGUFHostMatrix.new(info.shape[0].to_i32, info.shape[1].to_i32, info.type, ptr, bytes, offset: bytes * e)
+            end
+          end
+          moe.experts.each_with_index do |ex, e|
+            ex.gate_proj = gate[e]
+            ex.up_proj = up[e]
+            ex.down_proj = down[e]
+          end
+        end
+        Log.info { "gguf: qwen4exp projections and experts on CPU" }
+      end
       files.each(&.normal_access!)
 
       stack = Qwen4Stack.new(d, hc, eps, layers, head, flash)
@@ -204,8 +230,8 @@ module SHAInet
       if ml = mtp_layer
         stack.mtp_layer = ml
         stack.mtp_head = Qwen4Stack::HC.new(f32.call("#{mp}.nextn.hc_head_norm.weight"),
-          dev.call("#{mp}.nextn.hc_head_down.weight"), dev.call("#{mp}.nextn.hc_head_up.weight"), lo, false)
-        stack.mtp_eh = dev.call("#{mp}.nextn.eh_proj.weight")
+          weight.call("#{mp}.nextn.hc_head_down.weight"), weight.call("#{mp}.nextn.hc_head_up.weight"), lo, false)
+        stack.mtp_eh = weight.call("#{mp}.nextn.eh_proj.weight")
         stack.mtp_enorm = f32.call("#{mp}.nextn.enorm.weight")
         stack.mtp_hnorm = f32.call("#{mp}.nextn.hnorm.weight")
         @@qwen4_mtp = Qwen4MTP.new(stack)
@@ -214,7 +240,6 @@ module SHAInet
       stack.attention_blocks.each { |b| net.transformer_layers << b }
       net.qwen4 = stack
       net.add_layer(:output, vocab, activation_function: SHAInet.identity)
-      net.fully_connect
       net.output_layers.first.biases = SimpleMatrix.new(1, vocab)
       net.lm_head_q = lm_head
       net.quantize_weights = true
@@ -223,17 +248,20 @@ module SHAInet
       net
     end
 
-    # A device weight for a non-expert tensor (or `rows` output rows of it from `row0`).
-    private def self.qwen4_dev_weight(x : Qwen4Tensor, row0 : Int32 = 0, rows : Int32? = nil) : QuantizedWeight
+    # A projection or a contiguous slice of its output rows.
+    private def self.gguf_projection(x : Qwen4Tensor, row0 : Int32 = 0, rows : Int32? = nil) : QuantizedWeight
       info = x.info
       k = info.shape[0].to_i32
       n_all = info.shape.size > 1 ? info.shape[1].to_i32 : 1
       n = rows || n_all
+      raise ArgumentError.new("invalid row range in #{info.name}") unless row0 >= 0 && n > 0 && row0 + n <= n_all
       bs, vs = GGUF::BLOCK_SIZE[info.type]
       row_bytes = ((k + vs - 1) // vs).to_u64 * bs
       ptr = (x.file.tensor_ptr(info) || raise "#{info.name} is not mmap-backed") + row0.to_u64 * row_bytes
       bytes = n.to_u64 * row_bytes
-      if GGUFMatrix.device_type_supported?(info.type)
+      if !CUDA.fully_available?
+        GGUFHostMatrix.new(k, n, info.type, ptr, bytes)
+      elsif GGUFMatrix.device_type_supported?(info.type)
         GGUFMatrix.new(k, n, info.type, ptr, bytes)
       elsif info.type.q8_0?
         qwen4_q8_0(k, n, ptr)
@@ -243,13 +271,7 @@ module SHAInet
         buf = Pointer(Float32).malloc(k)
         n.times do |c|
           row = ptr + c.to_u64 * row_bytes
-          case info.type
-          when .f32?  then buf.copy_from(row.as(Pointer(Float32)), k)
-          when .bf16? then k.times { |i| bits = (row + i * 2).as(Pointer(UInt16)).value.to_u32 << 16; buf[i] = pointerof(bits).as(Pointer(Float32)).value }
-          when .f16?  then k.times { |i| buf[i] = half_to_f32((row + i * 2).as(Pointer(UInt16)).value) }
-          else
-            raise "#{info.name}: no dequant for #{info.type}" unless CPUKernels.dequant_row(info.type.value.to_i32, row, buf, k)
-          end
+          raise "#{info.name}: no dequant for #{info.type}" unless CPUKernels.dequant_row(info.type.value.to_i32, row, buf, k)
           k.times { |i| m.data[i * n + c] = buf[i] }
         end
         DenseCudaWeight.from_simple(m)
@@ -284,11 +306,11 @@ module SHAInet
       k_dim = k_heads * state
       v_dim = v_heads * state
       qkvz = tensors["#{p}.attn_qkv_gate.weight"]
-      block.w_q = qwen4_dev_weight(qkvz, 0, k_dim)
-      block.w_k = qwen4_dev_weight(qkvz, k_dim, k_dim)
-      block.w_v = qwen4_dev_weight(qkvz, 2 * k_dim, v_dim)
-      block.w_gate = qwen4_dev_weight(qkvz, 2 * k_dim + v_dim, v_dim)
-      block.w_o = qwen4_dev_weight(tensors["#{p}.ssm_out.weight"])
+      block.w_q = gguf_projection(qkvz, 0, k_dim)
+      block.w_k = gguf_projection(qkvz, k_dim, k_dim)
+      block.w_v = gguf_projection(qkvz, 2 * k_dim, v_dim)
+      block.w_gate = gguf_projection(qkvz, 2 * k_dim + v_dim, v_dim)
+      block.w_o = gguf_projection(tensors["#{p}.ssm_out.weight"])
 
       # [d, beta (v_heads) | alpha (v_heads)]
       ba = tensors["#{p}.ssm_beta_alpha.weight"]
@@ -301,8 +323,9 @@ module SHAInet
           alpha.data[i * v_heads + h] = vals[(v_heads + h) * d + i]
         end
       end
-      block.w_beta = beta.to_cuda
-      block.w_alpha = alpha.to_cuda
+      cuda = CUDA.fully_available?
+      block.w_beta = cuda ? beta.to_cuda : beta
+      block.w_alpha = cuda ? alpha.to_cuda : alpha
 
       a_t = tensors["#{p}.ssm_a"]
       dt_t = tensors["#{p}.ssm_dt.bias"]
@@ -327,7 +350,7 @@ module SHAInet
 
       nm = tensors["#{p}.ssm_norm.weight"]
       block.out_norm.gamma = read_gguf_f32_matrix(nm.file, nm.info, 1, state)
-      block.out_norm.to_gpu!
+      block.out_norm.to_gpu! if cuda
       block
     end
 
@@ -337,12 +360,12 @@ module SHAInet
       block = LlamaBlock.new(d, n_heads, 1, eps.to_f64, theta, n_kv, head_dim, allocate: false)
       block.rotary_dim = rot if rot < head_dim
       q = tensors["#{p}.attn_q.weight"]
-      wq, wg = split_gguf_q_gate(q.file, q.info, n_heads, head_dim, true)
+      wq, wg = split_gguf_q_gate(q.file, q.info, n_heads, head_dim, CUDA.fully_available?)
       block.w_q = wq
       block.w_gate_attn = wg
-      block.w_k = qwen4_dev_weight(tensors["#{p}.attn_k.weight"])
-      block.w_v = qwen4_dev_weight(tensors["#{p}.attn_v.weight"])
-      block.w_o = qwen4_dev_weight(tensors["#{p}.attn_output.weight"])
+      block.w_k = gguf_projection(tensors["#{p}.attn_k.weight"])
+      block.w_v = gguf_projection(tensors["#{p}.attn_v.weight"])
+      block.w_o = gguf_projection(tensors["#{p}.attn_output.weight"])
       qn = tensors["#{p}.attn_q_norm.weight"]
       kn = tensors["#{p}.attn_k_norm.weight"]
       block.q_norm = read_gguf_f32_tensor(qn.file, qn.info)
@@ -365,7 +388,7 @@ module SHAInet
       ngram = gf.meta_u32("#{a}.ple.ngram_size").not_nil!.to_i32
       kernel = gf.meta_u32("#{a}.ple.conv_kernel").not_nil!.to_i32
       Qwen4Stack::PLE.new(
-        qwen4_dev_weight(tensors["#{p}.ple_key.weight"]), qwen4_dev_weight(tensors["#{p}.ple_value.weight"]),
+        gguf_projection(tensors["#{p}.ple_key.weight"]), gguf_projection(tensors["#{p}.ple_value.weight"]),
         f32.call("#{p}.ple_norm_key.weight"), f32.call("#{p}.ple_norm_query.weight"), f32.call("#{p}.ple_norm_conv.weight"),
         conv, kernel, ngram,
         table.file.tensor_ptr(table.info).not_nil!, table.info.type, row_bytes, head_dim,

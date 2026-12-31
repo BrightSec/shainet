@@ -6,6 +6,96 @@ private def write_gguf_string(io : IO, s : String)
   io.write(s.to_slice)
 end
 
+# A two-layer hybrid with a real GDN split and a gated attention split.
+# Zero residual branches make the expected logits independent of the kernels.
+private def write_hybrid_gguf(path : String, tied : Bool)
+  meta = {
+    "embedding_length" => 4, "block_count" => 2, "feed_forward_length" => 4,
+    "attention.head_count" => 1, "attention.head_count_kv" => 1,
+    "full_attention_interval" => 2, "ssm.time_step_rank" => 1,
+    "ssm.state_size" => 4, "ssm.inner_size" => 4, "ssm.group_count" => 1,
+  }
+  tensors = {} of String => {Array(Int32), Array(Float32)}
+  emb = [1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0].map(&.to_f32)
+  tensors["token_embd.weight"] = {[4, 3], emb}
+  tensors["output.weight"] = {[4, 3], emb.map { |v| -v }} unless tied
+  tensors["output_norm.weight"] = {[4], [1_f32] * 4}
+  2.times do |i|
+    %w[attn_norm post_attention_norm].each { |name| tensors["blk.#{i}.#{name}.weight"] = {[4], [1_f32] * 4} }
+    %w[ffn_gate ffn_up ffn_down].each { |name| tensors["blk.#{i}.#{name}.weight"] = {[4, 4], [0_f32] * 16} }
+  end
+  tensors["blk.0.ssm_a"] = {[1], [-1_f32]}
+  tensors["blk.0.ssm_dt.bias"] = {[1], [0_f32]}
+  tensors["blk.0.ssm_norm.weight"] = {[4], [1_f32] * 4}
+  {"attn_qkv" => 12, "attn_gate" => 4, "ssm_out" => 4, "ssm_alpha" => 1, "ssm_beta" => 1, "ssm_conv1d" => 12}.each do |name, n|
+    tensors["blk.0.#{name}.weight"] = {[4, n], [0_f32] * (4 * n)}
+  end
+  %w[q k v output].each do |name|
+    n = name == "q" ? 8 : 4
+    tensors["blk.1.attn_#{name}.weight"] = {[4, n], [0_f32] * (4 * n)}
+  end
+  %w[q k].each { |name| tensors["blk.1.attn_#{name}_norm.weight"] = {[4], [1_f32] * 4} }
+
+  File.open(path, "w") do |f|
+    write = ->(x : UInt32 | UInt64 | Float32) { f.write_bytes(x, IO::ByteFormat::LittleEndian) }
+    write.call(0x46554747_u32)
+    write.call(3_u32)
+    write.call(tensors.size.to_u64)
+    write.call(meta.size.to_u64 + 1)
+    write_gguf_string(f, "general.architecture")
+    write.call(8_u32)
+    write_gguf_string(f, "qwen35")
+    meta.each do |name, value|
+      write_gguf_string(f, "qwen35.#{name}")
+      write.call(4_u32)
+      write.call(value.to_u32)
+    end
+    offset = 0_u64
+    tensors.each do |name, (shape, data)|
+      write_gguf_string(f, name)
+      write.call(shape.size.to_u32)
+      shape.each { |dim| write.call(dim.to_u64) }
+      write.call(0_u32)
+      write.call(offset)
+      offset += ((data.size * 4 + 31) // 32 * 32).to_u64
+    end
+    tensors.each_value do |(_, data)|
+      f.write(Bytes.new((32 - f.pos % 32) % 32))
+      data.each { |v| write.call(v) }
+    end
+  end
+end
+
+describe SHAInet::HFLoader do
+  [true, false].each do |tied|
+    it "prefills and decodes a CPU-only hybrid with #{tied ? "tied" : "explicit"} output weights" do
+      pending! "CPU only" if SHAInet::CUDA.fully_available?
+      path = File.tempname("hybrid", ".gguf")
+      begin
+        write_hybrid_gguf(path, tied)
+        before = SHAInet::CudaMatrix.sync_stats[:matrix_creation_count]
+        net = SHAInet::HFLoader.load(path)
+        SHAInet::HFLoader.load_gguf_mtp(path).should be_nil
+        net.lm_head_q.should be_a(SHAInet::GGUFHostMatrix)
+        net.use_kv_cache = true
+        net.all_logits = true
+        sign = tied ? 1 : -1
+        prefill = net.run([0, 1], return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix)
+        prefill.data.size.should eq(6)
+        [2, 0, 2, 0, 2, 2].each_with_index { |v, i| prefill.data[i].should be_close(sign * v, 1e-4) }
+        net.all_logits = false
+        decode = net.run([2], return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix)
+        decode[0, 2].should be_close(sign * Math.sqrt(8), 1e-4)
+        net.clear_cache!
+        net.run([0, 1], return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix).data.should eq(prefill.data.last(3))
+        SHAInet::CudaMatrix.sync_stats[:matrix_creation_count].should eq(before)
+      ensure
+        File.delete?(path)
+      end
+    end
+  end
+end
+
 private def build_test_gguf(path : String)
   File.open(path, "w") do |f|
     # Header: magic, version, tensor_count, kv_count
