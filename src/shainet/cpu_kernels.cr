@@ -15,7 +15,7 @@ module SHAInet::CPUKernels
   # GGUF::BLOCK_SIZE also includes formats for which there is no CPU decoder.
   def self.supported?(type : GGUF::GGMLType) : Bool
     case type
-    when .f32?, .f16?, .bf16?, .q8_0?, .q2_k?, .q4_k?, .q5_k?, .q6_k?,
+    when .f32?, .f16?, .bf16?, .nvfp4?, .q8_0?, .q2_k?, .q4_k?, .q5_k?, .q6_k?,
          .iq1_s?, .iq1_m?, .iq2_xxs?, .iq2_xs?, .iq2_s?, .iq3_xxs?, .iq3_s?, .iq4_nl?, .iq4_xs?
       true
     else

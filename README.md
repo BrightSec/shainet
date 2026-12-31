@@ -186,6 +186,43 @@ For full fp32 determinism SHAInet sets `CUBLAS_PEDANTIC_MATH` on its cuBLAS
 handles, so TF32 tensor cores are not used for SGEMM and `NVIDIA_TF32_OVERRIDE=0`
 is not required. Set `SHAINET_CUBLAS_TF32=1` to allow TF32 back.
 
+### NVIDIA Nemotron Labs Dory2.0 4B (GGUF `dory2`)
+
+`HFLoader.load` accepts the official [NVFP4](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4-GGUF)
+and [BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF)
+GGUF files. Both use native CPU inference and memory-mapped weights, including
+in CUDA builds. No separate model runtime or conversion is needed.
+
+```sh
+crystal build --release examples/openai_server.cr -o openai_server
+SHAINET_DORY_LOOPS=2 SHAINET_DORY_KV=last_loop SHAINET_DORY_KV_DTYPE=q8 \
+  SHAINET_SERVER_CONTEXT=8192 ./openai_server /path/to/Dory2.0-4B-NVFP4.gguf
+```
+
+The settings below are read at load time. The examples use the embedded
+tokenizer. The server accepts `chat_template_kwargs.enable_thinking: false`
+for a direct answer; this does not change the number of recurrent passes.
+
+| Setting | Values | Default |
+|---|---|---|
+| `SHAINET_DORY_LOOPS` | `1` through `4` | GGUF `dory2.num_loops` (4) |
+| `SHAINET_DORY_KV` | `per_loop` or `last_loop` | GGUF cache mode (`per_loop`) |
+| `SHAINET_DORY_KV_DTYPE` | `f32` or `q8` | `f32` |
+
+`last_loop` retains the final pass's keys and values for the next chunk or
+decode step. Each pass still has its own convolution and Gated DeltaProduct
+state. Compared with `per_loop`, outputs can change across chunk boundaries.
+Q8 uses one FP32 scale per key or value head per token and is lossy.
+At four loops the attention cache payload falls from 120 KiB/token (per-loop
+FP32) to 48 KiB/token (last-loop FP32) or 12.375 KiB/token (last-loop Q8).
+`net.dory.not_nil!.kv_bytes_per_token` excludes weights, recurrent state,
+allocator capacity, snapshots and temporary buffers. The 256K model limit
+is not a guarantee that a given context fits in RAM.
+
+This path does not implement CUDA acceleration or self-speculative decoding.
+To run the optional checkpoint tests, set `DORY_BF16_GGUF` and/or
+`DORY_NVFP4_GGUF` to local files and run `crystal spec --release spec/gguf_spec.cr`.
+
 ### Qwen4-35B-A3B (GGUF `qwen4exp`)
 
 The same `HFLoader.load` call takes Qwen4-35B-A3B GGUFs, split files included (pass

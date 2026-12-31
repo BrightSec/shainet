@@ -21,6 +21,21 @@ private def kernel_block(type : Format) : Bytes
 end
 
 describe SHAInet::CPUKernels do
+  it "decodes NVFP4 subblocks, including subnormal scales and the separate tensor scale" do
+    block = Bytes.new(36, 0xf7_u8)
+    block[0, 4].copy_from(Bytes[56, 64, 1, 0])
+    row = Slice(Float32).new(64)
+    Kernels.dequant_row(40, block.to_unsafe, row.to_unsafe, 64).should be_true
+    [1_f32, 2_f32, 1_f32 / 512, 0_f32].each_with_index do |scale, group|
+      row[group * 16].should eq(6 * scale)
+      row[group * 16 + 8].should eq(-6 * scale)
+    end
+    weight = SHAInet::GGUFHostMatrix.new(64, 1, Format::NVFP4, block.to_unsafe, 36_u64, block, scale: 0.25_f32)
+    x = SHAInet::SimpleMatrix.new(2, 64)
+    x[0, 0] = x[1, 24] = 1_f32
+    weight.gemv(x).data.should eq([1.5_f32, -3_f32])
+  end
+
   it "applies both sign nibbles to four- and eight-lane IQ grids, including signed zero" do
     {Format::IQ3_S => 74, Format::IQ2_S => 34}.each do |type, offset|
       block = Bytes.new(SHAInet::GGUF::BLOCK_SIZE[type][0])

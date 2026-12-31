@@ -1682,6 +1682,7 @@ module AgentDemo
       ids = transcript_ids(images)
       ids << @im_start
       ids.concat(@tokenizer.encode("assistant\n"))
+      ids.concat(@tokenizer.encode("<think>\n")) if @net.dory
       ids
     end
 
@@ -1702,6 +1703,7 @@ module AgentDemo
       body = "#{@system_block}\n\n<WORKSPACE>\nAll relative paths resolve " \
              "against #{AgentDemo.workspace}\nThis is a #{AgentDemo.host_os} host. You are already in that " \
              "directory — do not cd to it, and never search the filesystem for it.\n</WORKSPACE>"
+      return render_message("system", body) if @net.dory
       return render_message("system", QwenThinking.with_instruction(body, THINKING)) unless QwenThinking.qwen4?
       # Qwen4's template: its own system turn (effort line and tools, encoded as markup so <tool_call>
       # is the control token), then the agent's instructions as a second system turn.
@@ -1718,7 +1720,7 @@ module AgentDemo
     # descriptions, ~2.4K tokens) and the assistant primer. Compaction targets are measured on top of
     # this; a target below it can only be met by deleting the whole conversation.
     def overhead_tokens : Int32
-      system_ids.size + 1 + @tokenizer.encode("assistant\n").size
+      system_ids.size + 1 + @tokenizer.encode("assistant\n").size + (@net.dory ? @tokenizer.encode("<think>\n").size : 0)
     end
 
     private def append_image(ids, m, image, images)
@@ -1825,7 +1827,11 @@ module AgentDemo
     private def no_think_primer : Array(Int32)
       ids = [@im_start]
       ids.concat(@tokenizer.encode("assistant\n"))
-      ids.concat(QwenThinking.qwen4? ? @tokenizer.encode_template(QwenThinking.off_primer) : @tokenizer.encode(QwenThinking.off_primer))
+      if @net.dory
+        ids.concat(@tokenizer.encode("<think></think>"))
+      else
+        ids.concat(QwenThinking.qwen4? ? @tokenizer.encode_template(QwenThinking.off_primer) : @tokenizer.encode(QwenThinking.off_primer))
+      end
       ids
     end
 
@@ -2223,6 +2229,11 @@ module AgentDemo
       logits = prefill(prompt, images)
       generated = [] of Int32
       renderer = echo ? AgentDemo::StreamRenderer.new(STDERR) : nil
+      # Dory's opening thought is already in the KV cache. Include it in
+      # rendered text and the assistant IDs replayed on subsequent turns.
+      if @net.dory && echo
+        renderer.try(&.feed("<think>\n"))
+      end
       expert_start = decode_expert_stats
       gen_started = Time.instant
       max_tokens.times do
@@ -2283,6 +2294,7 @@ module AgentDemo
       # scrub: a broken model can emit tokens that decode to invalid UTF-8, which
       # would crash downstream regex/parsing. The raw ids go back too: the decoded text is
       # for humans and parsing, the ids are what the KV cache actually holds.
+      generated = @tokenizer.encode("<think>\n") + generated if @net.dory && echo
       {@tokenizer.decode(generated).scrub, generated}
     end
 
@@ -2908,9 +2920,10 @@ end
   bits = ENV.fetch("SHAINET_Q8", "0") == "1" ? 8 : 4
   offload = ENV.fetch("SHAINET_MOE_OFFLOAD", "0") == "1"
   net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
-  if stack = net.recurrent_stack
-    agent_context = Math.min(agent_context, stack.max_context)
+  if context = net.recurrent_stack.try(&.max_context) || net.dory.try(&.max_context)
+    agent_context = Math.min(agent_context, context)
   end
+  AgentDemo.spec_k = 0 if net.dory
   # Qwen4's chat template differs from Qwen3.5/3.8's (see QwenThinking).
   QwenThinking.qwen4 = !net.qwen4.nil?
   if net.qwen4 && AgentDemo.spec_k > 0 && !ENV.has_key?("SHAINET_SPEC_K")
