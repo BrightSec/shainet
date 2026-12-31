@@ -1517,6 +1517,15 @@ module SHAInet
           "KV cache lives on the device after device-resident decode; the CPU attention " \
           "path would read placeholder rows. Call clear_cache! before switching paths.")
       end
+      # Append has finished, so all heads can read the same KV rows.
+      # Each range owns its softmax scratch and disjoint output columns.
+      cost = new_tokens.to_i64 * total_len * @head_dim * 2
+      CPUKernels.parallel(@num_heads, cost) do |first, last|
+        attention_head_range(q_full, output, new_tokens, start_pos, total_len, scale, cells, keys, values, first, last)
+      end
+    end
+
+    private def attention_head_range(q_full, output, new_tokens, start_pos, total_len, scale, cells, keys, values, first, last)
       head_dim = @head_dim
       heads_per_kv = @num_heads // @num_kv_heads
 
@@ -1528,15 +1537,21 @@ module SHAInet
       optr = output.data.to_unsafe
       # Reusable scratch buffers (avoid per-head/per-token allocations).
       q_rot = Array(Float32).new(head_dim, 0.0_f32)
-      scores = Array(Float32).new(total_len, 0.0_f32)
+      # Dory's zero frequencies leave Q unchanged. Only batch complete
+      # groups with contiguous causal prefixes; cap scratch at 8 MiB/head.
+      batched_rows = 0
+      if keys.is_a?(Array(HostQ8KV::Rows)) && !cells && head_dim <= 128 && total_len <= 262144 &&
+         new_tokens >= 8 && @rope_freqs.try(&.all?(&.zero?))
+        batched_rows = new_tokens // 8 * 8
+      end
+      scores = Array(Float32).new(batched_rows > 0 ? 8 * total_len : total_len, 0.0_f32)
       out = Array(Float32).new(head_dim, 0.0_f32)
       # Raw pointers bypass Array bounds-checks in the hot inner loops and let
       # the compiler vectorize the dot-product / weighted-sum reductions.
       qrp = q_rot.to_unsafe
-      scp = scores.to_unsafe
       outp = out.to_unsafe
 
-      @num_heads.times do |h|
+      (first...last).each do |h|
         q_col = h * head_dim
         kv_h = h // heads_per_kv
         key_rows = keys[kv_h]
@@ -1548,41 +1563,51 @@ module SHAInet
           pos = start_pos + i
           qrow = i * dm + q_col
 
-          # RoPE-rotate this token's Q head directly into q_rot (HF half-split).
-          coords = @images.try(&.position(pos))
-          idx = 0
-          while idx < half
-            freq = inv_freq(idx)
-            angle = ((coords ? coords[idx % 3] : pos) * freq).to_f32
-            c = Math.cos(angle).to_f32
-            s = Math.sin(angle).to_f32
-            x0 = qptr[qrow + idx]
-            x1 = qptr[qrow + idx + half]
-            qrp[idx] = x0 * c - x1 * s
-            qrp[idx + half] = x1 * c + x0 * s
-            idx += 1
-          end
-          (qrp + 2 * half).copy_from(qptr + qrow + 2 * half, head_dim - 2 * half) if 2 * half < head_dim
-
           # scores[j] = scale * (q_rot · K_cache[j]); track max for stable softmax.
           selection = cells.try(&.[i])
           visible = selection ? selection.size : start_pos + i + 1
           max_val = -Float32::INFINITY
-          j = 0
-          while j < visible
-            cell = selection ? selection[j] : j
-            kbase = cell * head_dim
-            dot = 0.0_f32
-            d = 0
-            while d < head_dim
-              dot += qrp[d] * kptr[kbase + d]
-              d += 1
+          scp = scores.to_unsafe
+          if i < batched_rows && key_rows.is_a?(HostQ8KV::Rows)
+            key_rows.score8(qptr + qrow, dm, head_dim, visible + 7, scp, total_len) if i % 8 == 0
+            scp += (i % 8) * total_len
+            visible.times do |j|
+              sv = scp[j] * key_rows.scales[j] * scale
+              scp[j] = sv
+              max_val = sv if sv > max_val
             end
-            dot *= key_rows.scales[cell] if key_rows.is_a?(HostQ8KV::Rows)
-            sv = dot * scale
-            scp[j] = sv
-            max_val = sv if sv > max_val
-            j += 1
+          else
+            # RoPE-rotate this token's Q head directly into q_rot (HF half-split).
+            coords = @images.try(&.position(pos))
+            idx = 0
+            while idx < half
+              freq = inv_freq(idx)
+              angle = ((coords ? coords[idx % 3] : pos) * freq).to_f32
+              c = Math.cos(angle).to_f32
+              s = Math.sin(angle).to_f32
+              x0 = qptr[qrow + idx]
+              x1 = qptr[qrow + idx + half]
+              qrp[idx] = x0 * c - x1 * s
+              qrp[idx + half] = x1 * c + x0 * s
+              idx += 1
+            end
+            (qrp + 2 * half).copy_from(qptr + qrow + 2 * half, head_dim - 2 * half) if 2 * half < head_dim
+            j = 0
+            while j < visible
+              cell = selection ? selection[j] : j
+              kbase = cell * head_dim
+              dot = 0.0_f32
+              d = 0
+              while d < head_dim
+                dot += qrp[d] * kptr[kbase + d]
+                d += 1
+              end
+              dot *= key_rows.scales[cell] if key_rows.is_a?(HostQ8KV::Rows)
+              sv = dot * scale
+              scp[j] = sv
+              max_val = sv if sv > max_val
+              j += 1
+            end
           end
 
           # softmax over visible positions
@@ -1597,6 +1622,10 @@ module SHAInet
           inv_sum = 1.0_f32 / exp_sum
 
           # out = sum_j (softmax_j) * V_cache[j]
+          if !selection && value_rows.is_a?(HostQ8KV::Rows) &&
+             CPUKernels.weighted_q8(value_rows.data.to_unsafe, value_rows.scales.to_unsafe, scp, inv_sum, optr + qrow, visible, head_dim)
+            next
+          end
           d = 0
           while d < head_dim
             outp[d] = 0.0_f32

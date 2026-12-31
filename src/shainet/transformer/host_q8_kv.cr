@@ -19,6 +19,31 @@ module SHAInet
         @scales.truncate(0, n)
       end
 
+      # Score eight consecutive unrotated queries together. Use SIMD lanes
+      # for independent queries, not partial sums: the reduction order is
+      # identical to token-at-a-time decode. Each query reads only its
+      # causal prefix from the resulting score rows.
+      def score8(q : Float32*, stride : Int32, width : Int32, visible : Int32, scores : Float32*, pitch : Int32)
+        packed = uninitialized Float32[1024]
+        width.times do |d|
+          8.times { |r| packed[d * 8 + r] = q[r * stride + d] }
+        end
+        key = @data.to_unsafe
+        visible.times do |j|
+          sums = StaticArray(Float32, 8).new(0_f32)
+          src = packed.to_unsafe
+          width.times do |d|
+            v = key[d].to_f32
+            {% for i in 0...8 %}
+              sums[{{ i }}] += src[{{ i }}] * v
+            {% end %}
+            src += 8
+          end
+          8.times { |r| scores[r * pitch + j] = sums[r] }
+          key += width
+        end
+      end
+
       def copy
         rows = Rows.new
         rows.data.concat(@data)

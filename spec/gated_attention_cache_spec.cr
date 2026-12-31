@@ -59,6 +59,24 @@ end
 CGA_REL = 1e-3
 
 describe "LlamaBlock prefill / decode agreement" do
+  it "matches explicit causal selections across Q8 query tiles, a partial tile and decode" do
+    block = cga_block(false, d: 32, heads: 4, kv: 2, hd: 128)
+    block.rope_freqs = Array.new(64, 0_f32)
+    block.enable_host_q8!
+    prefix = cga_fill!(SHAInet::SimpleMatrix.new(17, 32), 30)
+    prompt = cga_fill!(SHAInet::SimpleMatrix.new(35, 32), 31)
+    token = cga_fill!(SHAInet::SimpleMatrix.new(1, 32), 32)
+    block.attend_cached(prefix)
+    got = block.attend_cached(prompt)
+    next_row = block.attend_cached(token)
+    block.clear_cache!
+    block.attend_cached(prefix)
+    cells = Array(Array(Int32)?).new(prompt.rows) { |i| (0..(prefix.rows + i)).to_a }
+    block.attend_cached(prompt, cells).data.should eq(got.data)
+    last = [(0..(prefix.rows + prompt.rows)).to_a] of Array(Int32)?
+    block.attend_cached(token, last).data.should eq(next_row.data)
+  end
+
   it "agrees between forward and a cached prefill on an ungated block" do
     # The control: if this fails the harness is wrong, not the gate.
     x = cga_fill!(SHAInet::SimpleMatrix.new(5, 32), 20)
