@@ -336,7 +336,7 @@ module SHAInet
         id = q.draw(sampler.rng)
         distributions << q
         proposals << id
-        vector = 1 + r * CANDIDATES + ids.index(id).not_nil!
+        vector = 1 + r * CANDIDATES + ids.index!(id)
       end
       Draft.new(proposals, distributions)
     end

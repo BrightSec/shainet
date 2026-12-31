@@ -23,7 +23,7 @@ describe SHAInet::Sampler do
       counts[got] += 1
       accepted += 1 if got == id
     end
-    counts.keys.sort.should eq([7, 22, 42])
+    counts.keys.sort!.should eq([7, 22, 42])
     {42 => 0.5, 7 => 0.3, 22 => 0.2}.each do |id, p|
       (counts[id] / trials).should be_close(p, 0.015)
     end
