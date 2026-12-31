@@ -36,6 +36,59 @@ describe SHAInet::CPUKernels do
     weight.gemv(x).data.should eq([1.5_f32, -3_f32])
   end
 
+  it "matches unpacked projections for fused decode, four-row tiles and trailing tokens" do
+    n, k = 37, 2048
+    x = SHAInet::SimpleMatrix.new(7, k)
+    x.data.map_with_index! { |_, i| (Math.sin(i * 0.13) * 0.75).to_f32 }
+    {Format::NVFP4, Format::BF16}.each do |type|
+      bytes, values = SHAInet::GGUF::BLOCK_SIZE[type]
+      stride = k // values * bytes
+      # Deliberately misalign the first row. Each FP4 block has four
+      # different scales and all 16 codes appear in both nibble positions.
+      packed = Bytes.new(n * stride + 1)
+      buf = packed.to_unsafe + 1
+      (n * stride).times do |i|
+        buf[i] = if type.bf16?
+                   i.even? ? (i * 29).to_u8! : (60 + (i // 2) % 6).to_u8
+                 elsif i % 36 < 4
+                   ((i * 13 + 3) % 127).to_u8
+                 else
+                   (i * 71 + 17).to_u8!
+                 end
+      end
+      weight = SHAInet::GGUFHostMatrix.new(k, n, type, buf, (n * stride).to_u64, packed)
+      decoded = Slice(Float32).new(k * n)
+      n.times do |c|
+        Kernels.dequant_row(type.value.to_i32, buf + c * stride, decoded.to_unsafe + c * k, k).should be_true
+      end
+      fp32 = SHAInet::GGUFHostMatrix.new(k, n, Format::F32, decoded.to_unsafe.as(UInt8*), decoded.bytesize.to_u64)
+      batch = weight.gemv(x)
+      x.rows.times do |r|
+        input = x.slice_rows(r, 1)
+        expected = fp32.gemv(input).data
+        weight.gemv(input).data.should eq(expected)
+        batch.slice_rows(r, 1).data.should eq(expected)
+      end
+    end
+  end
+
+  it "joins failed tiles and keeps the worker queues usable by concurrent callers" do
+    expect_raises(ArgumentError, "tile error") do
+      Kernels.parallel(27, 200_000_i64) { |first, _| raise ArgumentError.new("tile error") if first.zero? }
+    end
+    outputs = Array.new(3) { Array.new(257, 0) }
+    WaitGroup.wait do |wg|
+      outputs.each_with_index do |output, index|
+        wg.spawn do
+          Kernels.parallel(output.size, 200_000_i64) do |first, last|
+            (first...last).each { |i| output[i] += index + i }
+          end
+        end
+      end
+    end
+    outputs.each_with_index { |output, index| output.should eq(Array.new(257) { |i| index + i }) }
+  end
+
   it "applies both sign nibbles to four- and eight-lane IQ grids, including signed zero" do
     {Format::IQ3_S => 74, Format::IQ2_S => 34}.each do |type, offset|
       block = Bytes.new(SHAInet::GGUF::BLOCK_SIZE[type][0])
@@ -55,7 +108,7 @@ describe SHAInet::CPUKernels do
   end
 
   it "keeps GEMV worker rows independent across narrow and wide projections" do
-    {4096, 4097}.each do |k|
+    {12288, 12289}.each do |k|
       n = 17
       w = Bytes.new(k * n * 2) { |i| i.odd? ? (60 + (i // (2 * k)) % 4 * 4).to_u8 : 0_u8 }
       x = Slice(Float32).new(2 * k) { |i| i < k ? 1_f32 : -1_f32 }
@@ -161,7 +214,7 @@ describe SHAInet::CPUKernels do
   end
 
   it "overwrites row-major SGEMM output across worker and column tile boundaries" do
-    m, n, k = 5, 517, 27
+    m, n, k = 5, 517, 137
     a = Slice(Float32).new(m * k) { |i| (i % 7 - 3).to_f32 }
     b = Slice(Float32).new(n * k) { |i| (i % 11 - 5).to_f32 }
     c = Slice(Float32).new(m * n, Float32::NAN)

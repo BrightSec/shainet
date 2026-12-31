@@ -2,6 +2,8 @@ require "wait_group"
 require "./gguf_loader"
 require "./native/iq_tables"
 require "./cpu_kernels/dequant"
+require "./cpu_kernels/projection"
+require "./cpu_kernels/avx2"
 require "./cpu_kernels/iq"
 require "./cpu_kernels/q8"
 
@@ -46,12 +48,35 @@ module SHAInet::CPUKernels
       # Each worker owns its row until the range finishes. Avoid a heap
       # allocation per projection for common widths without caching pointers
       # across fibers or sizing a stack allocation from the model.
-      scratch = uninitialized Float32[4096]
+      scratch = uninitialized Float32[12288]
       weights = k <= scratch.size ? scratch.to_unsafe : Pointer(Float32).malloc(k)
       (first...last).each do |col|
-        unpack(type, w + col * stride, weights, k)
-        m.times do |row|
+        src = w + col * stride
+        if m == 1 && type.bf16? && k % 8 == 0
+          y[col] = dot_bf16(x, src, k)
+          next
+        end
+        if type.nvfp4? && k % 64 == 0
+          if m == 1
+            y[col] = dot_nvfp4(x, src, k)
+            next
+          end
+          unpack_nvfp4(src, weights, k)
+        else
+          unpack(type, src, weights, k)
+        end
+        row = 0
+        {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:win32) %}
+          if AVX2 && k % 8 == 0
+            while row <= m - 4
+              dot4_avx2(x + row.to_i64 * k, weights, y + row.to_i64 * n + col, n, k)
+              row += 4
+            end
+          end
+        {% end %}
+        while row < m
           y[row.to_i64 * n + col] = dot(x + row.to_i64 * k, weights, k)
+          row += 1
         end
       end
     end
@@ -78,8 +103,7 @@ module SHAInet::CPUKernels
       {% end %}
       i &+= 8
     end
-    sum = ((sums[0] + sums[4]) + (sums[1] + sums[5])) +
-          ((sums[2] + sums[6]) + (sums[3] + sums[7]))
+    sum = reduce8(sums)
     while i < k
       sum += a[i] * b[i]
       i &+= 1
@@ -110,41 +134,76 @@ module SHAInet::CPUKernels
     true
   end
 
-  # The default Crystal context can be single-threaded. Share a bounded
-  # parallel context across calls without resizing the application's context.
+  # A single Parallel context can give an entire burst of short jobs to one
+  # scheduler. Each mailbox here wakes a distinct, otherwise sleeping thread.
   {% if Fiber.has_constant?("ExecutionContext") %}
     private WORKERS = (ENV["OMP_NUM_THREADS"]?.try(&.to_i?) || Fiber::ExecutionContext.default_workers_count).clamp(1, System.cpu_count)
-    private POOL    = Fiber::ExecutionContext::Parallel.new("shainet-cpu", WORKERS)
+    private LOCK    = Mutex.new
+    @@pool = [] of Channel(Proc(Nil))
 
-    private def self.parallel(count : Int32, cost : Int64, &job : Int32, Int32 ->) : Nil
-      # Avoid scheduling a whole pool for a short projection. Aim for at
-      # least 32K scalar operations per worker, even with many output rows.
-      workers = Math.min(WORKERS, count)
-      if cost < 32768
-        workers = Math.min(workers, cost * count // 32768).to_i32
+    private def self.pool(size)
+      LOCK.synchronize do
+        # Publish a new array on growth: callers may still be dispatching
+        # to the old one, so its backing store must not be reallocated.
+        if size > @@pool.size
+          larger = @@pool.dup
+          (@@pool.size...size).each { |i| larger << start_worker(i) }
+          @@pool = larger
+        end
+        @@pool
       end
-      if workers <= 1
+    end
+
+    private def self.start_worker(i)
+      queue = Channel(Proc(Nil)).new(1)
+      Fiber::ExecutionContext::Isolated.new("shainet-cpu-#{i}") do
+        loop { queue.receive.call }
+      end
+      queue
+    end
+
+    # :nodoc:
+    def self.parallel(count : Int32, cost : Int64, &job : Int32, Int32 ->) : Nil
+      # Waking a thread is not worthwhile for very small projections.
+      workers = Math.min(WORKERS, count)
+      if cost < 131072
+        workers = Math.min(workers, cost * count // 131072).to_i32
+      end
+      # A worker must not dispatch another job to its own mailbox.
+      if workers <= 1 || Fiber::ExecutionContext.current?.is_a?(Fiber::ExecutionContext::Isolated)
         job.call(0, count)
         return
       end
+      # Spread long projections across fast and slow cores without waiting
+      # for the slowest fixed partition. Keep tiles large enough for locality.
+      tile = Math.max((count - 1) // (workers * 8) + 1, (131072 // cost).to_i32.clamp(1, count))
+      next_tile = Atomic(Int64).new(0)
       done = WaitGroup.new(workers)
       failure = Atomic(Exception?).new(nil)
-      workers.times do |i|
-        POOL.spawn do
-          job.call((count.to_i64 * i // workers).to_i32, (count.to_i64 * (i + 1) // workers).to_i32)
+      work = -> do
+        begin
+          loop do
+            first = next_tile.add(tile.to_i64, :relaxed)
+            break if first >= count
+            job.call(first.to_i32, Math.min(first + tile, count).to_i32)
+          end
         rescue ex
           failure.set(ex)
         ensure
           done.done
         end
       end
+      pool = self.pool(workers - 1)
+      (workers - 1).times { |i| pool[i].send(work) }
+      work.call
       done.wait
       if ex = failure.get
         raise ex
       end
     end
   {% else %}
-    private def self.parallel(count : Int32, cost : Int64, &) : Nil
+    # :nodoc:
+    def self.parallel(count : Int32, cost : Int64, &) : Nil
       yield 0, count
     end
   {% end %}

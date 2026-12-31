@@ -209,6 +209,13 @@ for a direct answer; this does not change the number of recurrent passes.
 | `SHAINET_DORY_KV` | `per_loop` or `last_loop` | GGUF cache mode (`per_loop`) |
 | `SHAINET_DORY_KV_DTYPE` | `f32` or `q8` | `f32` |
 
+CPU projections and independent GDP head groups share a pool of workers.
+Set `OMP_NUM_THREADS` before starting the process; the count includes the
+calling thread. Start with one worker per physical core and compare with
+fewer workers on hybrid CPUs. `OMP_NUM_THREADS=1` runs serially. On supported
+x86-64 systems SHAInet detects AVX2 at runtime for NVFP4 decode and batched
+projections. Set `SHAINET_CPU_AVX2=0` to compare with the portable kernels.
+
 `last_loop` retains the final pass's keys and values for the next chunk or
 decode step. Each pass still has its own convolution and Gated DeltaProduct
 state. Compared with `per_loop`, outputs can change across chunk boundaries.

@@ -63,48 +63,57 @@ module SHAInet
       beta = @w.beta.gemv(x)
       z = @w.z.gemv(x)
       output = SimpleMatrix.new(x.rows, @w.output.rows)
-      x.rows.times do |t|
+      Profile.measure("dory.gdp_state") do
+        cost = x.rows.to_i64 * @writes * @key_width * @value_width * (@heads // @groups) * 4
+        CPUKernels.parallel(@groups, cost) do |first, last|
+          (first...last).each { |group| update_group!(group, state.memory, conv, alpha, beta, z, output) }
+        end
+      end
+      @w.output.gemv(output)
+    end
+
+    # A group owns all heads sharing its K/Q and output RMSNorm. Process
+    # tokens in order within the group; groups touch disjoint state and rows.
+    private def update_group!(group, state, conv, alpha, beta, z, output)
+      heads = @heads // @groups
+      width = heads * @value_width
+      base = group * width
+      output.rows.times do |t|
         row = conv.data.to_unsafe + t * conv.cols
-        keys = row + @w.v.cols
-        queries = keys + @w.k.cols
-        # K and Q are shared by contiguous groups of value heads.
-        ((@writes + 1) * @groups).times do |j|
-          vec = keys + j * @key_width
+        keys = row + @w.v.cols + group * @key_width
+        query = keys + @w.k.cols
+        (@writes + 1).times do |j|
+          vec = keys + j * @groups * @key_width
           ss = 1e-6_f32
           @key_width.times { |i| ss += vec[i] * vec[i] }
           inv = 1_f32 / Math.sqrt(ss)
           @key_width.times { |i| vec[i] *= inv }
         end
         dst = output.data.to_unsafe + t * output.cols
-        @heads.times do |h|
-          group = h // (@heads // @groups)
+        heads.times do |head|
+          h = group * heads + head
           a = alpha[t, h] + @w.dt[h]
           decay = Math.exp(@w.a[h] * (Math.max(a, 0.0) + Math.log1p(Math.exp(-a.abs)))).to_f32
-          memory = state.memory.data.to_unsafe + h * @key_width * @value_width
+          memory = state.data.to_unsafe + h * @key_width * @value_width
           part = dst + h * @value_width
           @writes.times do |j|
-            key = keys + (j * @groups + group) * @key_width
+            key = keys + j * @groups * @key_width
             value = row + (j * @heads + h) * @value_width
             strength = (1.0 / (1.0 + Math.exp(-beta[t, j * @heads + h]))).to_f32
             write!(memory, key, value, part, j.zero? ? decay : 1_f32, strength)
           end
-          read!(memory, queries + group * @key_width, part)
+          read!(memory, query, part)
           @value_width.times { |i| part[i] *= @scale }
         end
-        output.cols.times do |i|
+        ss = 0.0
+        (base...base + width).each do |i|
           gate = z.data[t * output.cols + i]
           dst[i] *= gate / (1_f32 + Math.exp(-gate))
+          ss += dst[i].to_f64 ** 2
         end
-        width = output.cols // @groups
-        @groups.times do |g|
-          base = g * width
-          ss = 0.0
-          width.times { |i| ss += dst[base + i].to_f64 ** 2 }
-          inv = (1.0 / Math.sqrt(ss / width + @eps)).to_f32
-          width.times { |i| dst[base + i] *= inv * @w.norm[base + i] }
-        end
+        inv = (1.0 / Math.sqrt(ss / width + @eps)).to_f32
+        width.times { |i| dst[base + i] *= inv * @w.norm[base + i] }
       end
-      @w.output.gemv(output)
     end
 
     private def read!(memory, key, dst)
