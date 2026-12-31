@@ -213,7 +213,9 @@ module SHAInet::HFLoader
       end
       emb = @file.tensors["token_embd.weight"]
       vocab = emb.shape[1].to_i32
-      unless vocab > 0 && emb.shape == [@d, vocab] && (emb.type.bf16? || emb.type.f16? || emb.type.f32?)
+      unless vocab > 0 && emb.shape == [@d, vocab] &&
+             (emb.type.bf16? || emb.type.f16? || emb.type.f32? || emb.type.q4_k? || emb.type.q8_0?) &&
+             @d % GGUF::BLOCK_SIZE[emb.type][1] == 0
         raise ArgumentError.new("invalid Dory2 embedding")
       end
       net = Network.new

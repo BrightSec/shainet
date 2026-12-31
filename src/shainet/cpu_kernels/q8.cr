@@ -19,13 +19,19 @@ module SHAInet::CPUKernels
     if k % 256 != 0 || ENV["SHAINET_CPU_Q8"]?.try(&.starts_with?('0'))
       return gemv_any_host(type.value.to_i32, w, x, y, m, n, k)
     end
+    {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:win32) %}
+      if AVX2
+        project_k_avx2(type, x, w, y, m, n, k)
+        return true
+      end
+    {% end %}
 
     blocks = k // 256
     stride = blocks.to_i64 * GGUF::BLOCK_SIZE[type][0]
     batch = (393216 // k).clamp(1, m)
     scales = Pointer(Float32).malloc(batch * blocks)
     quants = Pointer(Int8).malloc(batch * k)
-    sums = Pointer(Int32).malloc(batch * blocks * 16)
+    sums = Pointer(Int16).malloc(batch * blocks * 16)
     start = 0
     while start < m
       rows = Math.min(batch, m - start)
@@ -51,7 +57,7 @@ module SHAInet::CPUKernels
     true
   end
 
-  private def self.quantize(x : Float32*, q : Int8*, sums : Int32*) : Float32
+  private def self.quantize(x : Float32*, q : Int8*, sums : Int16*) : Float32
     max = 0_f32
     256.times { |i| max = Math.max(max, x[i].abs) }
     d = max / 127_f32
@@ -64,14 +70,14 @@ module SHAInet::CPUKernels
         q[i] = v
         sum += v
       end
-      sums[g] = sum
+      sums[g] = sum.to_i16
     end
     d
   end
 
   # Integer sums fit Int32 even for 256 products at the largest scale.
   # Fold the affine min term into two precomputed sums per 32-weight group.
-  private def self.dot_q4(w : UInt8*, scales : Float32*, q : Int8*, sums : Int32*, blocks : Int32) : Float32
+  private def self.dot_q4(w : UInt8*, scales : Float32*, q : Int8*, sums : Int16*, blocks : Int32) : Float32
     result = 0_f32
     blocks.times do |b|
       main = min = 0
@@ -87,7 +93,7 @@ module SHAInet::CPUKernels
         s1, m1 = HFLoader.get_scale_min_k4_host(pair * 2 + 1, w + 4)
         main += low * s0 + high * s1
         g = pair * 4
-        min += (sums[g] + sums[g + 1]) * m0 + (sums[g + 2] + sums[g + 3]) * m1
+        min += (sums[g].to_i + sums[g + 1]) * m0 + (sums[g + 2].to_i + sums[g + 3]) * m1
       end
       result += scales[b] * (half(w) * main - half(w + 2) * min)
       w += 144
@@ -97,7 +103,7 @@ module SHAInet::CPUKernels
     result
   end
 
-  private def self.dot_q6(w : UInt8*, scales : Float32*, q : Int8*, sums : Int32*, blocks : Int32) : Float32
+  private def self.dot_q6(w : UInt8*, scales : Float32*, q : Int8*, sums : Int16*, blocks : Int32) : Float32
     result = 0_f32
     blocks.times do |b|
       main = 0
