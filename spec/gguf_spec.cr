@@ -308,12 +308,17 @@ describe SHAInet::DoryStack do
     end
   end
 
-  # FP32 NumPy reference, all three positions of the published GGUFs.
-  {"BF16"  => {1, [1784, 1010, 1010], [16.264925, 7.279575, 12.648080]},
-   "NVFP4" => {2, [1049, 1046, 1010], [16.426472, 7.359218, 13.468845]}}.each do |format, (loops, ids, maxima)|
+  # Three positions from the FP32 NumPy reference (NVIDIA) or the portable
+  # CPU kernels (robit's Q4_K_M and Q8_0, with default activation quantization).
+  {"BF16"   => {1, [1784, 1010, 1010], [16.264925, 7.279575, 12.648080]},
+   "NVFP4"  => {2, [1049, 1046, 1010], [16.426472, 7.359218, 13.468845]},
+   "Q4_K_M" => {2, [1049, 1046, 1010], [18.243792, 6.771968, 11.896307]},
+   "Q8_0"   => {2, [1784, 1010, 1010], [16.720226, 7.797780, 13.512936]}}.each do |format, (loops, ids, maxima)|
     it "matches real Dory2 #{format} reference logits at #{loops} loop(s)", tags: "perf" do
       path = ENV["DORY_#{format}_GGUF"]?
       pending! "set DORY_#{format}_GGUF" unless path
+      pending! "CPU checkpoint" if format.starts_with?("Q") && ENV["SHAINET_DORY_DEVICE"]? == "1"
+      pending! "requires Q8 activations" if format == "Q4_K_M" && ENV["SHAINET_CPU_Q8"]?.try(&.starts_with?('0'))
       old_loops, old_dtype = ENV["SHAINET_DORY_LOOPS"]?, ENV["SHAINET_DORY_KV_DTYPE"]?
       begin
         ENV["SHAINET_DORY_LOOPS"] = loops.to_s

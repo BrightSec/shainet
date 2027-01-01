@@ -193,6 +193,11 @@ and [BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF)
 GGUF files. Both use native CPU inference and memory-mapped weights by
 default. No separate model runtime or conversion is needed.
 
+On CPU you can also load the [robit Q4_K_M (2.69 GB) and Q8_0 (4.39 GB) GGUFs](https://ollama.com/robit/nemotron-labs-dory2.0-4b/tags).
+Pass the local GGUF model file, not an Ollama tag or manifest. Q4_K_M mixes
+Q4_K and Q6_K tensors. These are **weight** formats, independent of the
+`SHAINET_DORY_KV_DTYPE` cache setting. Use NVIDIA's NVFP4 or BF16 for CUDA.
+
 ```sh
 crystal build --release examples/openai_server.cr -o openai_server
 SHAINET_DORY_LOOPS=2 SHAINET_DORY_KV=last_loop SHAINET_DORY_KV_DTYPE=q8 \
@@ -214,8 +219,9 @@ CPU projections, independent GDP groups and cached attention heads share a pool 
 Set `OMP_NUM_THREADS` before starting the process; the count includes the
 calling thread. Start with one worker per physical core and compare with
 fewer workers on hybrid CPUs. `OMP_NUM_THREADS=1` runs serially. On supported
-x86-64 systems SHAInet detects AVX2 at runtime for NVFP4 decode, batched
-projections and Q8 value sums. Set `SHAINET_CPU_AVX2=0` to compare with the portable kernels.
+x86-64 systems SHAInet detects AVX2 at runtime for NVFP4 and Q8_0 decode,
+batched projections, Q4_K/Q6_K integer products and Q8 value sums.
+Set `SHAINET_CPU_AVX2=0` to compare with the portable kernels.
 
 `last_loop` retains the final pass's keys and values for the next chunk or
 decode step. It reduces memory, not the number of attention passes.
@@ -247,8 +253,9 @@ Device attention uses `SHAINET_KV_DTYPE`; unset the CPU-only
 fails at load time if the required kernels are missing. Self-speculative
 decoding is not implemented.
 
-To run the optional checkpoint tests, set `DORY_BF16_GGUF` and/or
-`DORY_NVFP4_GGUF` to local files and run `crystal spec --release spec/gguf_spec.cr`.
+To run the optional checkpoint tests, point `DORY_BF16_GGUF`, `DORY_NVFP4_GGUF`,
+`DORY_Q4_K_M_GGUF` or `DORY_Q8_0_GGUF` at the corresponding local files and
+run `crystal spec --release spec/gguf_spec.cr`.
 
 ### Qwen4-35B-A3B (GGUF `qwen4exp`)
 

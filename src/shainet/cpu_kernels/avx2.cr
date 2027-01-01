@@ -19,6 +19,48 @@ module SHAInet::CPUKernels
   private FP4_X2      = FP4.map { |v| (v * 2).to_i8 }
   private HALF_SCALES = Pointer(Float32).malloc(256) { |i| NV_SCALES[i] * 0.5_f32 }
 
+  # Apply the FP16 block scale before multiplying by x, as in unpack + dot.
+  @[NoInline]
+  private def self.dot_q8_0_avx2(x : Float32*, src : UInt8*, k : Int32) : Float32
+    sums = uninitialized Float32[8]
+    asm("
+      movq $0, %r8
+      movq $1, %r9
+      vxorps %ymm0, %ymm0, %ymm0
+      2:
+        movzwl (%r9), %eax
+        vbroadcastss ($3,%rax,4), %ymm5
+        vpmovsxbd 2(%r9), %ymm1
+        vpmovsxbd 10(%r9), %ymm2
+        vpmovsxbd 18(%r9), %ymm3
+        vpmovsxbd 26(%r9), %ymm4
+        vcvtdq2ps %ymm1, %ymm1
+        vcvtdq2ps %ymm2, %ymm2
+        vcvtdq2ps %ymm3, %ymm3
+        vcvtdq2ps %ymm4, %ymm4
+        vmulps %ymm5, %ymm1, %ymm1
+        vmulps %ymm5, %ymm2, %ymm2
+        vmulps %ymm5, %ymm3, %ymm3
+        vmulps %ymm5, %ymm4, %ymm4
+        vmulps (%r8), %ymm1, %ymm1
+        vmulps 32(%r8), %ymm2, %ymm2
+        vmulps 64(%r8), %ymm3, %ymm3
+        vmulps 96(%r8), %ymm4, %ymm4
+        vaddps %ymm1, %ymm0, %ymm0
+        vaddps %ymm2, %ymm0, %ymm0
+        vaddps %ymm3, %ymm0, %ymm0
+        vaddps %ymm4, %ymm0, %ymm0
+        addq $$128, %r8
+        addq $$34, %r9
+        cmpq $2, %r8
+        jne 2b
+      vmovups %ymm0, ($4)
+      vzeroupper
+    " :: "r"(x), "r"(src), "r"(x + k), "r"(HALF), "r"(sums.to_unsafe) # ameba:disable Lint/UnusedExpression
+ : "rax", "r8", "r9", "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "cc", "memory" : "volatile")
+    reduce8(sums)
+  end
+
   # Keep 64 output channels in registers across the visible prefix. Each
   # lane accumulates the values in token order, including during decode.
   @[NoInline]

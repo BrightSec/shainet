@@ -4,6 +4,7 @@ require "./native/iq_tables"
 require "./cpu_kernels/dequant"
 require "./cpu_kernels/projection"
 require "./cpu_kernels/avx2"
+require "./cpu_kernels/k_avx2"
 require "./cpu_kernels/iq"
 require "./cpu_kernels/q8"
 
@@ -44,7 +45,7 @@ module SHAInet::CPUKernels
     return true if m <= 0 || n <= 0 || k <= 0
     bytes, values = GGUF::BLOCK_SIZE[type]
     stride = (k.to_i64 + values - 1) // values * bytes
-    if m >= 64 && k.in?(256..12288) && k % 64 == 0 && (type.bf16? || type.nvfp4?)
+    if m >= 64 && k.in?(256..12288) && k % 64 == 0 && (type.bf16? || type.nvfp4? || type.q8_0?)
       prefill_tiles(type, w, x, y, m, n, k, stride)
       return true
     end
@@ -56,6 +57,12 @@ module SHAInet::CPUKernels
       weights = k <= scratch.size ? scratch.to_unsafe : Pointer(Float32).malloc(k)
       (first...last).each do |col|
         src = w + col * stride
+        {% if flag?(:x86_64) && !flag?(:interpreted) && !flag?(:win32) %}
+          if AVX2 && m == 1 && type.q8_0? && k % 32 == 0
+            y[col] = dot_q8_0_avx2(x, src, k)
+            next
+          end
+        {% end %}
         if m == 1 && type.bf16? && k % 8 == 0
           y[col] = dot_bf16(x, src, k)
           next

@@ -90,12 +90,14 @@ describe SHAInet::CPUKernels do
   end
 
   it "keeps long prefill tiles and their partial edges identical to one-row decode" do
-    {Format::BF16, Format::NVFP4}.each do |type|
+    {Format::BF16, Format::NVFP4, Format::Q8_0}.each do |type|
       k, n, m = 1024, 35, 67
       bytes, values = SHAInet::GGUF::BLOCK_SIZE[type]
       data = Bytes.new(k // values * bytes * n) do |i|
         if type.bf16?
           i.odd? ? (60 + i % 5).to_u8 : (i * 17).to_u8!
+        elsif type.q8_0?
+          i % 34 == 1 ? (32 + i % 17).to_u8 : (i * 29 + 3).to_u8!
         else
           i % 36 < 4 ? (i * 11 % 127).to_u8 : (i * 29 + 3).to_u8!
         end
@@ -229,6 +231,31 @@ describe SHAInet::CPUKernels do
       end
     ensure
       ENV["SHAINET_CPU_Q8"] = previous
+    end
+  end
+
+  it "keeps mixed K-block scales exact across tokens, columns and a partial batch" do
+    m, n, k = 131, 7, 768
+    x = SHAInet::SimpleMatrix.new(m, k)
+    # Integral activations with a peak of 127 make Q8 quantization lossless.
+    x.data.map_with_index! { |_, i| ((i * 71 + i // 13) % 7 - 3).to_f32 }
+    m.times { |r| (k // 256).times { |b| x[r, b * 256] = r.even? ? 127_f32 : -127_f32 } }
+    {Format::Q4_K, Format::Q6_K}.each do |type|
+      bytes = SHAInet::GGUF::BLOCK_SIZE[type][0]
+      data = Bytes.new(n * k // 256 * bytes) { |i| (i * 17 + i // 9).to_u8! }
+      (data.size // bytes).times do |b|
+        offset = b * bytes
+        if type.q4_k?
+          data[offset, 4].copy_from(Bytes[0, 32, 0, 40])
+        else
+          data[offset + 208, 2].copy_from(Bytes[0, 32])
+        end
+      end
+      weight = SHAInet::GGUFHostMatrix.new(k, n, type, data.to_unsafe, data.size.to_u64, data)
+      actual = weight.gemv(x)
+      expected = SHAInet::SimpleMatrix.new(m, n)
+      Kernels.gemv_any_host(type.value.to_i32, data.to_unsafe, x.data.to_unsafe, expected.data.to_unsafe, m, n, k)
+      actual.data.should eq(expected.data)
     end
   end
 
