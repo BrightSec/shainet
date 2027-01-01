@@ -16,7 +16,35 @@ module ToolProtocol
   record FunctionDef, name : String, description : String, parameters : JSON::Any?
 
   # A call the model emitted.
-  record Call, id : String, name : String, args : Hash(String, String)
+  record Call, id : String, name : String, args : Hash(String, String), json_args : String? = nil
+
+  # Qwen2.5 may omit the wrapper; Hammer can put its entire array in a
+  # code fence. Never mine prose for JSON or accept part of a broken list.
+  def self.json_calls(text : String, tools : Array(FunctionDef)) : Array(Call)
+    text = without_reasoning(text).strip
+    return [] of Call if truncated?(text)
+    entries = if text.includes?("<tool_call>")
+                text.scan(/<tool_call>(.*?)<\/tool_call>/m).map { |match| JSON.parse(match[1]) }
+              else
+                if fence = text.match(/\A```(?:json)?\s*\n(.*?)\n```\z/im)
+                  text = fence[1]
+                end
+                parsed = JSON.parse(text)
+                parsed.as_a? || [parsed]
+              end
+    entries.map_with_index do |entry, i|
+      if entry.as_h["type"]?.try(&.as_s?) == "function"
+        entry = entry.as_h["function"]? || return [] of Call
+      end
+      name = entry.as_h["name"]?.try(&.as_s?)
+      return [] of Call unless name && tools.any? { |tool| tool.name == name }
+      args = entry.as_h["arguments"]?.try(&.as_h?)
+      return [] of Call unless args
+      Call.new("call_#{i + 1}_#{name}", name, args.transform_values { |v| v.as_s? || v.to_json }, args.to_json)
+    end
+  rescue JSON::ParseException | TypeCastError
+    [] of Call
+  end
 
   # Render the tool list in the format the model was trained on.
   #
@@ -165,6 +193,9 @@ module ToolProtocol
   # type the schema asks for, and left as strings when the schema says nothing or the text does not
   # parse as that type -- a wrong-but-honest string beats a malformed number.
   def self.arguments_json(call : Call, definition : FunctionDef?) : String
+    if json = call.json_args
+      return json
+    end
     types = {} of String => String
     if d = definition
       each_param(d) { |name, type, _desc, _req| types[name] = type }

@@ -161,6 +161,38 @@ private def streamed_response_for(pieces : Array(String), with_tool : Bool = fal
 end
 
 describe "example tool and generation regressions" do
+  it "keeps bare and fenced Qwen2 function arguments typed without streaming the JSON as prose" do
+    entry = %({"name":"weather","arguments":{"city":"Lisbon","days":3,"units":["C"],"hourly":false}})
+    wrapped = %({"type":"function","function":#{entry}})
+    tools = [ToolProtocol::FunctionDef.new("weather", "", nil)]
+    {entry, "```json\n[#{wrapped}]\n```", "[#{entry}]", "<tool_call>#{entry}</tool_call>"}.each do |raw|
+      net = ScriptNetwork.new([1, 2, 21])
+      net.qwen2 = SHAInet::Network::Qwen2Config.new(1024, raw.starts_with?('[') || raw.starts_with?('`'))
+      tok = ScriptTokenizer.new(["", raw[0, 4], raw[4..]])
+      engine = OpenAIServer::Engine.new(net, tok, "fixture", 1024)
+      messages = [OpenAIServer::ChatMessage.new("user", "Weather in Lisbon")]
+      sampling = OpenAIServer::Sampling.new(1.0, 1.0, 1, 0.0, 0.0)
+      mode = engine.thinking_mode(nil, nil).as(QwenThinking::Mode)
+      mode.enabled.should be_false
+      streamed = ""
+      gen = engine.generate(messages, 8, sampling, mode, [] of String, nil, tools) { |s| streamed += s }
+      streamed.should be_empty
+      gen.text.should be_empty
+      gen.finish_reason.should eq("tool_calls")
+      gen.calls.size.should eq(1)
+      JSON.parse(ToolProtocol.arguments_json(gen.calls.first, tools.first)).should eq(JSON.parse(entry)["arguments"])
+    end
+  end
+
+  it "rejects malformed, partial or undeclared Qwen2 calls without extracting JSON from prose" do
+    tools = [ToolProtocol::FunctionDef.new("weather", "", nil)]
+    entry = %({"name":"weather","arguments":{}})
+    {"[#{entry},", "[#{entry},42]", "For example: #{entry}", "[]", %({"name":"other","arguments":{}}),
+     "<tool_call>#{entry}</tool_call><tool_call>", "<think>#{entry}</think>"}.each do |raw|
+      ToolProtocol.json_calls(raw, tools).should be_empty
+    end
+  end
+
   it "returns ordinary Ouro text as content without injecting Qwen reasoning or an empty thought" do
     engine, tok = recurrent_engine(false, [5, 2])
     messages = [OpenAIServer::ChatMessage.new("user", "Hi")]

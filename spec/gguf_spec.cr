@@ -81,6 +81,33 @@ private def write_float_gguf(path, arch, meta, tensors)
   end
 end
 
+private def qwen2_fixture(path, tied, *, yarn = false, omit_bias = false)
+  meta = {
+    "embedding_length" => 4, "block_count" => 1, "feed_forward_length" => 8, "context_length" => 8,
+    "attention.head_count" => 2, "attention.head_count_kv" => 1, "rope.freq_base" => 1_000_000_f32,
+    "rope.scaling.type" => yarn ? "yarn" : "none", "rope.scaling.factor" => 4_f32,
+    "rope.scaling.original_context_length" => 32768,
+  }
+  emb = [1, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0].map(&.to_f32)
+  tensors = {
+    "token_embd.weight"        => {[4, 3], emb},
+    "output_norm.weight"       => {[4], [1_f32] * 4},
+    "blk.0.attn_norm.weight"   => {[4], [1_f32] * 4},
+    "blk.0.ffn_norm.weight"    => {[4], [1_f32] * 4},
+    "blk.0.attn_output.weight" => {[4, 4], Array.new(16) { |i| i % 5 == 0 ? 1_f32 : 0_f32 }},
+    "blk.0.ffn_gate.weight"    => {[4, 8], [0_f32] * 32},
+    "blk.0.ffn_up.weight"      => {[4, 8], [0_f32] * 32},
+    "blk.0.ffn_down.weight"    => {[8, 4], [0_f32] * 32},
+  }
+  tensors["output.weight"] = {[4, 3], emb.map { |v| -v }} unless tied
+  %w[q k v].each do |name|
+    width = name == "q" ? 4 : 2
+    tensors["blk.0.attn_#{name}.weight"] = {[4, width], Array.new(4 * width) { |i| i % 5 == 0 ? 1_f32 : 0_f32 }}
+    tensors["blk.0.attn_#{name}.bias"] = {[width], [0.5_f32] * width} unless omit_bias && name == "k"
+  end
+  write_float_gguf(path, "qwen2", meta, tensors)
+end
+
 private def dory_fixture(path)
   meta = {
     "embedding_length" => 4, "block_count" => 4, "feed_forward_length" => 6, "context_length" => 8,
@@ -340,6 +367,48 @@ describe SHAInet::DoryStack do
 end
 
 describe SHAInet::HFLoader do
+  [true, false].each do |tied|
+    it "uses Qwen2 GQA biases and #{tied ? "tied" : "explicit"} output across prefill and decode" do
+      path = File.tempname("qwen2", ".gguf")
+      begin
+        qwen2_fixture(path, tied, yarn: tied)
+        net = SHAInet::HFLoader.load(path)
+        net.use_kv_cache = net.all_logits = true
+        net.lm_head_q.should be_a(SHAInet::GGUFHostMatrix)
+        full = net.run([0, 1, 2], return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix)
+        # First token: [1,0,0,0] + two copies of V = [3.5,0.5,2.5,0.5].
+        full[0, 0].should be_close((tied ? 3.5 : -3.5) / Math.sqrt(19.0 / 4), 1e-4)
+        old_rows = SHAInet::Network.prefill_rows
+        begin
+          SHAInet::Network.prefill_rows = 2
+          net.clear_cache!
+          chunked = net.run([0, 1, 2], return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix)
+          chunked.data.should eq(full.data)
+        ensure
+          SHAInet::Network.prefill_rows = old_rows
+        end
+        net.clear_cache!
+        net.run([0, 1], return_matrix: true, stealth: true)
+        last = net.run([2], return_matrix: true, stealth: true).as(SHAInet::SimpleMatrix)
+        last.data.should eq(full.data.last(3))
+        expect_raises(ArgumentError, /Qwen2 context/) { net.run([0] * 6, return_matrix: true, stealth: true) }
+        net.cached_positions.should eq(3)
+      ensure
+        File.delete?(path)
+      end
+    end
+  end
+
+  it "rejects incomplete Qwen2 projection biases at load time" do
+    path = File.tempname("qwen2", ".gguf")
+    begin
+      qwen2_fixture(path, true, omit_bias: true)
+      expect_raises(ArgumentError, /attn_k.bias/) { SHAInet::HFLoader.load(path) }
+    ensure
+      File.delete?(path)
+    end
+  end
+
   [true, false].each do |tied|
     it "prefills and decodes a CPU-only hybrid with #{tied ? "tied" : "explicit"} output weights" do
       pending! "CPU only" if SHAInet::CUDA.fully_available?

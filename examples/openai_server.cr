@@ -238,6 +238,7 @@ module OpenAIServer
 
     def thinking_mode(effort : String?, enable_thinking : Bool?) : QwenThinking::Mode | String
       mode = OpenAIServer.thinking_mode(effort, enable_thinking)
+      return QwenThinking.mode("none") if @net.qwen2 && !mode.is_a?(String)
       return mode if mode.is_a?(String) || !@net.recurrent_stack
       return mode if @ouro && @ouro_thinking && (enable_thinking || !effort.to_s.empty?)
       QwenThinking.mode("none")
@@ -248,6 +249,7 @@ module OpenAIServer
     end
 
     private def primer(mode : QwenThinking::Mode) : String
+      return "" if @net.qwen2
       return "" unless @im_start && @im_end
       return mode.enabled ? "<think>\n" : "<think></think>" if @net.dory
       return @ouro_thinking && mode.enabled ? "<think>\n" : "" if @ouro
@@ -286,6 +288,9 @@ module OpenAIServer
                                 tools : Array(ToolProtocol::FunctionDef),
                                 forced_tool : String?,
                                 mode : QwenThinking::Mode) : Array(Tuple(String, String, String))
+      if config = @net.qwen2
+        return qwen2_messages(messages, tools, forced_tool, config.hammer)
+      end
       result = [] of Tuple(String, String, String)
       tool_block = if tools.empty?
                      ""
@@ -343,6 +348,54 @@ module OpenAIServer
           end
         else
           result << {m.role, "", m.content || ""}
+        end
+      end
+      result
+    end
+
+    private def qwen2_messages(messages, tools, forced_tool, hammer)
+      system = messages.select { |m| m.role == "system" }.map(&.content.to_s).join("\n\n")
+      if system.empty?
+        system = hammer ? "You are a helpful assistant." : "You are Qwen, created by Alibaba Cloud. You are a helpful assistant."
+      end
+      result = [{"system", "", system}]
+      unless tools.empty?
+        definitions = tools.map do |t|
+          {type: "function", function: {name: t.name, description: t.description, parameters: t.parameters || JSON.parse("{}")}}
+        end
+        choice = forced_tool ? "\nUse the function #{forced_tool}." : ""
+        if hammer
+          instruction = "[BEGIN OF TASK INSTRUCTION]\nSelect the relevant functions and supply their arguments. " \
+                        "Do not guess missing information.#{choice}\n[END OF TASK INSTRUCTION]\n\n" \
+                        "[BEGIN OF AVAILABLE_TOOLS]\n#{definitions.to_json}\n[END OF AVAILABLE_TOOLS]\n\n" \
+                        "[BEGIN OF TASK INSTRUCTION]\nReturn only a JSON array of calls, each with a name and an arguments object. " \
+                        "Return [] when no call is needed.\n[END OF TASK INSTRUCTION]\n"
+          result << {"user", "", instruction}
+        else
+          system += "\n\n# Tools\n<tools>\n#{definitions.map(&.to_json).join("\n")}\n</tools>\n" \
+                    "Return each function call as <tool_call>\n{\"name\":\"function_name\",\"arguments\":{}}\n</tool_call>.#{choice}"
+          result[0] = {"system", "", system}
+        end
+      end
+      messages.each do |m|
+        next if m.role == "system"
+        body = m.content.to_s
+        if m.role == "assistant" && (calls = m.tool_calls) && !calls.empty?
+          entries = calls.map do |c|
+            arguments = begin
+              JSON.parse(c.function.arguments)
+            rescue JSON::ParseException
+              JSON::Any.new(c.function.arguments)
+            end
+            {name: c.function.name, arguments: arguments}
+          end
+          rendered = hammer ? entries.to_json : entries.map { |e| "<tool_call>\n#{e.to_json}\n</tool_call>" }.join("\n")
+          body = body.empty? ? rendered : "#{body}\n#{rendered}"
+        end
+        if m.role == "tool" && !hammer
+          result << {"user", "", "<tool_response>\n#{body}\n</tool_response>"}
+        else
+          result << {m.role, "", body}
         end
       end
       result
@@ -517,6 +570,8 @@ module OpenAIServer
         generated = [] of Int32
         # The generation prompt already opened the thought, so the text starts inside it.
         text = mode.enabled ? primer(mode) : ""
+        # A bare JSON response has no opening tag for the streaming splitter.
+        hold_json = !tools.empty? && !@net.qwen2.nil?
         emitted = 0
         finish = "length"
 
@@ -540,7 +595,7 @@ module OpenAIServer
           # Honor user-supplied stop sequences: cut at the first occurrence.
           if si = first_stop_index(text, stop_strings)
             piece = text.byte_slice(emitted, Math.max(si - emitted, 0)).scrub
-            block.call(piece) unless piece.empty?
+            block.call(piece) unless piece.empty? || hold_json
             text = text.byte_slice(0, si)
             emitted = text.bytesize
             finish = "stop"
@@ -560,7 +615,7 @@ module OpenAIServer
           end
           piece = text.byte_slice(emitted, Math.max(0, safe_end - emitted))
           if piece.valid_encoding?
-            block.call(piece) unless piece.empty?
+            block.call(piece) unless piece.empty? || hold_json
             emitted = safe_end
           end
           generated.size < limit
@@ -599,7 +654,7 @@ module OpenAIServer
         # A character still incomplete when generation stopped: send what there is, scrubbed.
         if emitted < text.bytesize
           rest = text.byte_slice(emitted).scrub
-          block.call(rest) unless rest.empty?
+          block.call(rest) unless rest.empty? || hold_json
         end
         text = text.scrub
 
@@ -607,9 +662,19 @@ module OpenAIServer
         # on. A client decides whether to run tools by the presence of tool_calls, so a call the parser
         # misses is indistinguishable from a final answer -- which is exactly how a truncated call once
         # got printed as one.
-        calls = tools.empty? ? [] of ToolProtocol::Call : ToolProtocol.parse_calls(text)
+        calls = if tools.empty?
+                  [] of ToolProtocol::Call
+                elsif hold_json
+                  ToolProtocol.json_calls(text, tools)
+                else
+                  ToolProtocol.parse_calls(text)
+                end
         finish = "tool_calls" unless calls.empty?
         reasoning, answer = OpenAIServer.split_reasoning(text)
+        if hold_json
+          answer = "" unless calls.empty? || text.includes?("<tool_call>")
+          block.call(answer) unless answer.empty?
+        end
         dec_secs = (Time.instant - dec).total_seconds
         ms_per_tok = generated.size > 0 ? (dec_secs * 1000 / generated.size).round(0).to_i : 0
         Log.info do
@@ -1296,7 +1361,11 @@ end
     end
 
     net = SHAInet::HFLoader.load(model_dir, quantize: quantize, bits: bits)
-    if dory = net.dory
+    if qwen2 = net.qwen2
+      server_context = Math.min(server_context, qwen2.max_context)
+      STDERR.puts "  Qwen2 CPU context: #{server_context} tokens"
+      spec_k = 0
+    elsif dory = net.dory
       server_context = Math.min(server_context, dory.max_context)
       STDERR.puts "  Dory2 CPU context: #{server_context} tokens at #{dory.steps} passes"
       spec_k = 0

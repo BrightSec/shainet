@@ -157,7 +157,20 @@ separate CPU kernel library is required. Set `OMP_NUM_THREADS` to cap CPU
 workers. The KV cache uses FP32, and MTP and DFlash2 drafting are disabled.
 Use `SHAINET_MAX_CONTEXT` to limit cache memory.
 
-With CUDA, the loader sums the real GGUF tensor sizes, measures free VRAM, and places as many
+Dense **Qwen2 and Qwen2.5** GGUFs use CPU inference, including in CUDA builds.
+Pass a single `.gguf` file. The loader supports tied or separate output
+weights, Q/K/V biases and full-width RoPE with optional YaRN. The OpenAI
+example uses ChatML without a thinking primer and recognizes the Hammer 2.1
+template embedded in the GGUF. It returns structured calls to the client;
+it does not execute them. With tools declared, Qwen2 replies are buffered
+until the server can distinguish plain text from a JSON call.
+
+```sh
+crystal build --release examples/openai_server.cr -o openai_server
+OMP_NUM_THREADS=8 SHAINET_SERVER_CONTEXT=8192 ./openai_server /path/to/qwen2.5-coder-1.5b-instruct-q4_k_m.gguf
+```
+
+With CUDA, the Qwen3.5 loader sums the real GGUF tensor sizes, measures free VRAM, and places as many
 layers on the card as fit, leaving the rest resident in host RAM. On a 16 GB card a
 27B Q4_K/Q6_K model places 52 of 64 layers plus `lm_head`.
 

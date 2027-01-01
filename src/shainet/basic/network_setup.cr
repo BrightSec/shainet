@@ -56,6 +56,8 @@ module SHAInet
     property qwen4 : Qwen4Stack?
     getter recurrent_stack : RecurrentStack?
     getter dory : DoryStack?
+    record Qwen2Config, max_context : Int32, hammer : Bool
+    property qwen2 : Qwen2Config?
 
     def add_dory_stack(stack : DoryStack)
       raise ArgumentError.new("expected a single Dory2 trunk") unless @transformer_layers.empty?
