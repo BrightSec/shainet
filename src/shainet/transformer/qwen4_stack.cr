@@ -1169,9 +1169,14 @@ module SHAInet
                     q.append!(gpu_matmul(mixed, q.k_proj))
                     if q.k_proj.is_a?(GGUFHostMatrix) && q.sparse?(start + t - 1)
                       queries = gpu_matmul(mixed, q.q_proj)
-                      cells = Array.new(t) do |r|
-                        q.select(queries.data[r * queries.cols, queries.cols], start + r) if q.sparse?(start + r)
+                      picked = Array(Array(Int32)?).new(t, nil)
+                      # Each row selects from the pooled keys alone, so rows are independent.
+                      CPUKernels.parallel(t, (q.n_pooled.to_i64 + 1) * q.heads * q.dim) do |first, last|
+                        (first...last).each do |r|
+                          picked[r] = q.select(queries.data[r * queries.cols, queries.cols], start + r) if q.sparse?(start + r)
+                        end
                       end
+                      cells = picked
                     end
                   end
                 end

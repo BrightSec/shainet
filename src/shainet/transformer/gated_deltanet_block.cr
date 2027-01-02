@@ -774,9 +774,11 @@ module SHAInet
       end
 
       Profile.measure("gdn.silu") do
-        seq.times do |t|
-          k_dim.times { |j| q_c[t, j] = silu(q_c[t, j].to_f64); k_c[t, j] = silu(k_c[t, j].to_f64) }
-          v_dim.times { |j| v_c[t, j] = silu(v_c[t, j].to_f64) }
+        CPUKernels.parallel(seq, (2 * k_dim + v_dim).to_i64 * 8) do |first, last|
+          (first...last).each do |t|
+            k_dim.times { |j| q_c[t, j] = silu(q_c[t, j].to_f64); k_c[t, j] = silu(k_c[t, j].to_f64) }
+            v_dim.times { |j| v_c[t, j] = silu(v_c[t, j].to_f64) }
+          end
         end
       end
 
@@ -801,20 +803,24 @@ module SHAInet
       # magnitude affect every other head's output.
       normed_mix = SimpleMatrix.new(seq, v_dim, 0.0)
       Profile.measure("gdn.out_norm") do
-        @num_v_heads.times do |h|
-          slice = SimpleMatrix.new(seq, @head_v, 0.0)
-          seq.times { |t| @head_v.times { |j| slice[t, j] = mixed[t, h * @head_v + j] } }
-          normed_slice = @out_norm.forward(slice)
-          seq.times { |t| @head_v.times { |j| normed_mix[t, h * @head_v + j] = normed_slice[t, j] } }
+        CPUKernels.parallel(@num_v_heads, seq.to_i64 * @head_v * 4) do |first, last|
+          (first...last).each do |h|
+            slice = SimpleMatrix.new(seq, @head_v, 0.0)
+            seq.times { |t| @head_v.times { |j| slice[t, j] = mixed[t, h * @head_v + j] } }
+            normed_slice = @out_norm.forward(slice)
+            seq.times { |t| @head_v.times { |j| normed_mix[t, h * @head_v + j] = normed_slice[t, j] } }
+          end
         end
       end
 
       gate = Profile.measure("gdn.project") { project(normed, @w_gate, v_dim) }
       Profile.measure("gdn.gate_mul") do
-        seq.times do |t|
-          v_dim.times do |j|
-            g = gate[t, j].to_f64
-            normed_mix[t, j] = normed_mix[t, j].to_f64 * (@sigmoid_out_gate ? 1.0 / (1.0 + Math.exp(-g)) : silu(g))
+        CPUKernels.parallel(seq, v_dim.to_i64 * 8) do |first, last|
+          (first...last).each do |t|
+            v_dim.times do |j|
+              g = gate[t, j].to_f64
+              normed_mix[t, j] = normed_mix[t, j].to_f64 * (@sigmoid_out_gate ? 1.0 / (1.0 + Math.exp(-g)) : silu(g))
+            end
           end
         end
       end

@@ -47,22 +47,24 @@ module SHAInet
       raise ArgumentError.new("state must be [#{@channels}, #{@kernel - 1}]") unless s.rows == @channels && s.cols == @kernel - 1
 
       dst = SimpleMatrix.new(seq, @channels, 0.0)
-      seq.times do |t|
-        @channels.times do |c|
-          acc = @bias[0, c].to_f64
-          @kernel.times do |j|
-            # j positions back from t: inside this call when t - j >= 0, otherwise from the
-            # carried state, whose last column is the most recent past position.
-            back = t - j
-            val = if back >= 0
-                    x[back, c].to_f64
-                  else
-                    idx = @kernel - 1 + back # back is negative; -1 -> last state column
-                    idx >= 0 ? s[c, idx].to_f64 : 0.0
-                  end
-            acc += @weight[c, j].to_f64 * val
+      CPUKernels.parallel(seq, @channels.to_i64 * @kernel * 2) do |first, last|
+        (first...last).each do |t|
+          @channels.times do |c|
+            acc = @bias[0, c].to_f64
+            @kernel.times do |j|
+              # j positions back from t: inside this call when t - j >= 0, otherwise from the
+              # carried state, whose last column is the most recent past position.
+              back = t - j
+              val = if back >= 0
+                      x[back, c].to_f64
+                    else
+                      idx = @kernel - 1 + back # back is negative; -1 -> last state column
+                      idx >= 0 ? s[c, idx].to_f64 : 0.0
+                    end
+              acc += @weight[c, j].to_f64 * val
+            end
+            dst[t, c] = acc
           end
-          dst[t, c] = acc
         end
       end
 
