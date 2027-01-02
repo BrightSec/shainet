@@ -1518,14 +1518,26 @@ module SHAInet
           "path would read placeholder rows. Call clear_cache! before switching paths.")
       end
       # Append has finished, so all heads can read the same KV rows.
-      # Each range owns its softmax scratch and disjoint output columns.
-      cost = new_tokens.to_i64 * total_len * @head_dim * 2
-      CPUKernels.parallel(@num_heads, cost) do |first, last|
-        attention_head_range(q_full, output, new_tokens, start_pos, total_len, scale, cells, keys, values, first, last)
+      # Each job is one head over a block of query rows: its own softmax scratch and output cells.
+      # Blocks keep a long prefill's 16 heads from leaving pool threads idle.
+      block = new_tokens >= 64 ? ATTN_ROW_BLOCK : new_tokens
+      blocks = (new_tokens - 1) // block + 1
+      cost = block.to_i64 * total_len * @head_dim * 2
+      CPUKernels.parallel(@num_heads * blocks, cost) do |first, last|
+        (first...last).each do |u|
+          h, b = u.divmod(blocks)
+          i0 = b * block
+          attention_head_range(q_full, output, new_tokens, start_pos, total_len, scale, cells, keys, values,
+            h, h + 1, i0, Math.min(i0 + block, new_tokens))
+        end
       end
     end
 
-    private def attention_head_range(q_full, output, new_tokens, start_pos, total_len, scale, cells, keys, values, first, last)
+    # Query rows per CPU attention job; a multiple of 8 so the batched Q8 scores stay aligned.
+    ATTN_ROW_BLOCK = 32
+
+    private def attention_head_range(q_full, output, new_tokens, start_pos, total_len, scale, cells, keys, values, first, last,
+                                     i0 = 0, i1 = new_tokens)
       head_dim = @head_dim
       heads_per_kv = @num_heads // @num_kv_heads
 
@@ -1559,7 +1571,7 @@ module SHAInet
         kptr = key_rows.is_a?(HostQ8KV::Rows) ? key_rows.data.to_unsafe : key_rows.to_unsafe
         vptr = value_rows.is_a?(HostQ8KV::Rows) ? value_rows.data.to_unsafe : value_rows.to_unsafe
 
-        new_tokens.times do |i|
+        (i0...i1).each do |i|
           pos = start_pos + i
           qrow = i * dm + q_col
 
