@@ -173,7 +173,7 @@ describe "Qwen4 on the CPU" do
       seq = prompt.dup
       4.times do
         row = last_row(logits)
-        id = row.index(row.max).not_nil!
+        id = row.index!(row.max)
         seq << id
         logits = net.run([id], stealth: true, return_matrix: true).as(SHAInet::SimpleMatrix)
         last_row(logits).all?(&.finite?).should be_true
@@ -190,7 +190,7 @@ describe "Qwen4 on the CPU" do
     pending! "host path only" if SHAInet::CUDA.fully_available?
     with_qwen4 do |net|
       prompt = Array.new(80) { |i| (i * 37 + 11) % 63 }
-      pass = ->do
+      pass = -> do
         net.clear_cache!
         a = last_row(net.run(prompt, stealth: true, return_matrix: true).as(SHAInet::SimpleMatrix))
         b = last_row(net.run([5], stealth: true, return_matrix: true).as(SHAInet::SimpleMatrix))
