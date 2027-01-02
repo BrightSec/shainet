@@ -197,11 +197,19 @@ describe "Qwen4 on the CPU" do
         a + b
       end
       pooled = pass.call
+      # Split every loop, however small, as a Qwen4-size prefill does.
+      split = begin
+        SHAInet::CPUKernels.min_cost = 1_i64
+        pass.call
+      ensure
+        SHAInet::CPUKernels.min_cost = 131072_i64
+      end
       # A job on the pool runs every nested parallel call inline, so this is the one-thread reference.
       serial = [] of Float64
       SHAInet::CPUKernels.parallel(2, 1_i64 << 30) { |first, _| serial = pass.call if first == 0 }
       pooled.all?(&.finite?).should be_true
       pooled.should eq(serial)
+      split.should eq(serial)
     end
   end
 end

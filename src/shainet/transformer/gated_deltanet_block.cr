@@ -803,6 +803,10 @@ module SHAInet
       # magnitude affect every other head's output.
       normed_mix = SimpleMatrix.new(seq, v_dim, 0.0)
       Profile.measure("gdn.out_norm") do
+        # Read a device gamma back once here, not from every head job.
+        if (g = @out_norm.gamma).is_a?(CudaMatrix) && g.device_dirty?
+          g.sync_from_device!("rmsnorm_gamma")
+        end
         CPUKernels.parallel(@num_v_heads, seq.to_i64 * @head_v * 4) do |first, last|
           (first...last).each do |h|
             slice = SimpleMatrix.new(seq, @head_v, 0.0)

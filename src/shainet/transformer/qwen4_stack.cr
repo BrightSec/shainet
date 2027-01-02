@@ -1282,8 +1282,8 @@ module SHAInet
     end
 
     private def moe_forward(l : Layer, x : SimpleMatrix) : SimpleMatrix
-      blk = Profile.measure("qwen4.moe_routed") { l.moe.forward(x) }
-      sh = Profile.measure("qwen4.moe_shared") { l.shared.forward(x) }
+      blk = l.moe.forward(x)
+      sh = l.shared.forward(x)
       Profile.measure("qwen4.moe_shared_gate") do
         g = l.shared_gate
         CPUKernels.parallel(x.rows, @d.to_i64 * 2) do |first, last|
