@@ -155,6 +155,12 @@ module SHAInet
           g[r] = run
         end
         g_last = run
+        # decay[i][j] = g[i] / g[j] for j <= i, as a product: g underflows to 0 when alpha is tiny, and 0 / 0 is NaN.
+        decay = Array(Array(Float64)).new(c) { Array(Float64).new(c, 0.0) }
+        c.times do |i|
+          decay[i][i] = 1.0
+          (i - 1).downto(0) { |j| decay[i][j] = decay[i][j + 1] * alpha[base + j + 1] }
+        end
 
         kk = Array(Array(Float64)).new(c) { Array(Float64).new(c, 0.0) }
         c.times do |i|
@@ -191,7 +197,7 @@ module SHAInet
           i.times do |j|
             gram = b * kk[i][j]
             next if gram == 0.0
-            decayed = gram * (g[i] / g[j])
+            decayed = gram * decay[i][j]
             d_v.times { |d| u[i][d] -= decayed * u[j][d] }
             d_k.times { |d| w[i][d] -= gram * w[j][d] }
           end
@@ -218,7 +224,7 @@ module SHAInet
           (r + 1).times do |i|
             qk = 0.0
             d_k.times { |d| qk += q[base + r, d] * k[base + i, d] }
-            coef = qk * (g[r] / g[i])
+            coef = qk * decay[r][i]
             next if coef == 0.0
             d_v.times { |dv| dst[base + r, dv] += coef * z[i][dv] }
           end
@@ -228,7 +234,7 @@ module SHAInet
         d_v.times do |dv|
           d_k.times do |dk|
             acc = g_last * s[dv, dk]
-            c.times { |i| acc += z[i][dv] * (g_last / g[i]) * k[base + i, dk] }
+            c.times { |i| acc += z[i][dv] * decay[c - 1][i] * k[base + i, dk] }
             s[dv, dk] = acc
           end
         end
