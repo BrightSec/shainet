@@ -139,6 +139,9 @@ module SHAInet::CPUKernels
     private WORKERS = (ENV["OMP_NUM_THREADS"]?.try(&.to_i?) || Fiber::ExecutionContext.default_workers_count).clamp(1, System.cpu_count)
     private LOCK    = Mutex.new
     @@pool = [] of Channel(Proc(Nil))
+    # Set while the calling thread runs its own share of a parallel job, so a nested call stays on that thread.
+    @[ThreadLocal]
+    @@nested = false
 
     private def self.pool(size)
       LOCK.synchronize do
@@ -169,7 +172,7 @@ module SHAInet::CPUKernels
         workers = Math.min(workers, cost * count // 131072).to_i32
       end
       # A worker must not dispatch another job to its own mailbox.
-      if workers <= 1 || Fiber::ExecutionContext.current?.is_a?(Fiber::ExecutionContext::Isolated)
+      if workers <= 1 || @@nested || Fiber::ExecutionContext.current?.is_a?(Fiber::ExecutionContext::Isolated)
         job.call(0, count)
         return
       end
@@ -194,8 +197,13 @@ module SHAInet::CPUKernels
       end
       pool = self.pool(workers - 1)
       (workers - 1).times { |i| pool[i].send(work) }
-      work.call
-      done.wait
+      @@nested = true
+      begin
+        work.call
+      ensure
+        @@nested = false
+      end
+      Profile.measure("cpu.pool_wait") { done.wait }
       if ex = failure.get
         raise ex
       end

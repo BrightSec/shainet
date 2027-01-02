@@ -121,7 +121,7 @@ module SHAInet
         return result
       end
       logits = Profile.measure("ffn.router") { router_logits(x) }
-      if x.rows > 1 && x.cols == @d_model && @router.is_a?(SimpleMatrix) && host_experts?
+      if x.cols == @d_model && @router.is_a?(SimpleMatrix) && host_experts?
         return forward_host_prefill(x, logits)
       end
       out = SimpleMatrix.zeros(x.rows, @d_model)
@@ -150,11 +150,12 @@ module SHAInet
     private def forward_host_prefill(x : SimpleMatrix, logits : SimpleMatrix) : SimpleMatrix
       out = SimpleMatrix.zeros(x.rows, @d_model)
       tile = (8 * 1024 * 1024 // sizeof(Float32) // @d_model // @top_k).clamp(1, Math.min(x.rows, 256))
-      batch = SimpleMatrix.new(tile, @d_model)
+      active = [] of Int32
       gating = Array(Tuple(Int32, Float64)).new(tile * @top_k)
       buckets = Array.new(@num_experts) { [] of Int32 }
       outputs = Array(SimpleMatrix?).new(@num_experts, nil)
       cursors = Array.new(@num_experts, 0)
+      slots = [] of Int32
       (0...x.rows).step(tile) do |start|
         gating.clear
         buckets.each(&.clear)
@@ -164,23 +165,43 @@ module SHAInet
           Math.min(tile, x.rows - start).times { |i| top_k_gating(logits, start + i, gating) }
           gating.each_with_index { |(e, _), i| buckets[e] << (start + i // @top_k) }
         end
-        buckets.each_with_index do |tokens, e|
-          next if tokens.empty?
-          batch.rows = tokens.size
-          tokens.each_with_index do |t, i|
-            (batch.data.to_unsafe + i * @d_model).copy_from(x.data.to_unsafe + t * @d_model, @d_model)
+        Profile.measure("ffn.experts") do
+          active.clear
+          buckets.each_with_index { |tokens, e| active << e unless tokens.empty? }
+          # One expert per job: its projections then run on that worker alone.
+          ff = @experts.first.gate_proj.cols
+          cost = (tile * @top_k // Math.max(active.size, 1)).to_i64 * @d_model * ff * 3
+          CPUKernels.parallel(active.size, cost) do |first, last|
+            (first...last).each do |i|
+              e = active[i]
+              tokens = buckets[e]
+              rows = SimpleMatrix.new(tokens.size, @d_model)
+              tokens.each_with_index do |t, r|
+                (rows.data.to_unsafe + r * @d_model).copy_from(x.data.to_unsafe + t * @d_model, @d_model)
+              end
+              outputs[e] = @experts[e].forward(rows)
+            end
           end
-          outputs[e] = @experts[e].forward(batch)
         end
         # Replay the router's order, not expert order: the serial path rounds
         # back to Float32 after every weighted addition.
         Profile.measure("ffn.combine") do
-          gating.each_with_index do |(e, w), i|
-            t = start + i // @top_k
-            ey = outputs[e].not_nil!
-            r = cursors[e]
-            @d_model.times { |c| out[t, c] = out[t, c] + w * ey[r, c] }
+          slots.clear
+          gating.each do |(e, _)|
+            slots << cursors[e]
             cursors[e] += 1
+          end
+          # Each token owns its output row and adds its own routes in order.
+          CPUKernels.parallel(gating.size // @top_k, @d_model.to_i64 * @top_k * 2) do |first, last|
+            (first...last).each do |j|
+              t = start + j
+              (j * @top_k...(j + 1) * @top_k).each do |i|
+                e, w = gating[i]
+                ey = outputs[e].not_nil!
+                r = slots[i]
+                @d_model.times { |c| out[t, c] = out[t, c] + w * ey[r, c] }
+              end
+            end
           end
         end
       end
