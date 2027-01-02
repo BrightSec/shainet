@@ -290,6 +290,12 @@ module SHAInet
     end
 
     def run(input : SimpleMatrix, stealth : Bool = false) : SimpleMatrix
+      if config = @qwen2
+        start = use_kv_cache? ? cached_positions : 0
+        unless input.rows > 0 && input.rows <= config.max_context - start
+          raise ArgumentError.new("invalid Qwen2 context: #{start} + #{input.rows}, maximum #{config.max_context}")
+        end
+      end
       @recurrent_stack.try(&.check_context!(input.rows, use_kv_cache?))
       @dory.try(&.check_context!(input.rows, use_kv_cache?))
       limit = Network.prefill_rows
@@ -322,9 +328,9 @@ module SHAInet
             # Contiguous row-major copy: row `offset + i` of the input is row `i` of the slice.
             slice.data.to_unsafe.copy_from(input.data.to_unsafe + offset.to_i64 * cols, n.to_i64 * cols)
             result = run_unchunked(slice, stealth)
-            if (@recurrent_stack || @dory) && @all_logits
+            if (@recurrent_stack || @dory || @qwen2) && @all_logits
               dest = all_rows ||= SimpleMatrix.new(input.rows, result.cols)
-              raise NeuralNetRunError.new("unexpected recurrent output shape") unless result.rows == n && dest.cols == result.cols
+              raise NeuralNetRunError.new("unexpected chunk output shape") unless result.rows == n && dest.cols == result.cols
               (dest.data.to_unsafe + offset.to_i64 * dest.cols).copy_from(result.data.to_unsafe, result.data.size)
             end
             offset += n

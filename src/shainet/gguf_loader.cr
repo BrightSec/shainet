@@ -64,7 +64,7 @@ module SHAInet
       return if @@mtp_declined || !CUDA.fully_available?
       gf = GGUF::File.open(path)
       arch = gf.meta_string("general.architecture") || raise "GGUF missing general.architecture"
-      if arch == "dory2"
+      if arch == "dory2" || arch == "qwen2"
         gf.close
         return
       end
@@ -118,13 +118,14 @@ module SHAInet
     # needed. Weights stay in their native k-quant format on the device -- no
     # transcoding to our Q4 format.
     #
-    # Supported architectures: qwen35 (Qwen3.5 / Qwen3.8 hybrid stack) and dory2.
+    # Dense Qwen2/2.5, Qwen3.5/3.8 hybrid and Dory2.
     def self.load_gguf(path : String) : Network
       gf = GGUF::File.open(path)
       begin
         arch = gf.meta_string("general.architecture") || raise "GGUF missing general.architecture"
         return DoryLoader.new(gf).load if arch == "dory2"
-        raise "unsupported GGUF architecture: #{arch} (expected qwen35 or dory2)" unless arch == "qwen35"
+        return load_gguf_qwen2(gf) if arch == "qwen2"
+        raise "unsupported GGUF architecture: #{arch} (expected qwen2, qwen35 or dory2)" unless arch == "qwen35"
 
         d = (gf.meta_u32("#{arch}.embedding_length") || raise "missing embedding_length").to_i32
         n_layers = (gf.meta_u32("#{arch}.block_count") || raise "missing block_count").to_i32

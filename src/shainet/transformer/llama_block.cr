@@ -30,6 +30,9 @@ module SHAInet
     # these override the default theta^(-2i/d) computation (used for LLaMA 3
     # rope_scaling). nil means use the default.
     property rope_freqs : Array(Float32)?
+    # YaRN scales both rotated Q and K. For full-width RoPE the two
+    # multipliers can be applied together to the attention score.
+    property rope_score_scale : Float64 = 1.0
     property images : Qwen4Images?
 
     # How many leading dimensions of each head RoPE rotates. nil means all of head_dim, which is
@@ -190,6 +193,7 @@ module SHAInet
       @d_model, @num_heads, @num_kv_heads = source.d_model, source.num_heads, source.num_kv_heads
       @head_dim, @q_dim = source.head_dim, source.q_dim
       @rope_theta, @rope_freqs, @rotary_dim = source.rope_theta, source.rope_freqs, source.rotary_dim
+      @rope_score_scale = source.rope_score_scale
       @qk_norm_eps = source.@qk_norm_eps
       @q_norm, @k_norm = source.q_norm, source.k_norm
       @norm1, @norm2, @ffn = source.norm1, source.norm2, source.ffn
@@ -926,7 +930,7 @@ module SHAInet
     def attention_full_cpu(x : SimpleMatrix) : SimpleMatrix
       seq_len = x.rows
       head_dim = @head_dim
-      scale = (1.0 / Math.sqrt(head_dim.to_f64)).to_f32
+      scale = (@rope_score_scale / Math.sqrt(head_dim.to_f64)).to_f32
 
       q_full = gpu_matmul(x, @w_q) # [seq, d_model]
       k_full = gpu_matmul(x, @w_k) # [seq, kv_dim]
@@ -971,7 +975,7 @@ module SHAInet
 
       new_tokens = x.rows
       head_dim = @head_dim
-      scale = (1.0 / Math.sqrt(head_dim.to_f64)).to_f32
+      scale = (@rope_score_scale / Math.sqrt(head_dim.to_f64)).to_f32
       start_pos = @cache_len
 
       # Project Q/K/V — use GPU GEMM if weights are on device
