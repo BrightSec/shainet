@@ -513,6 +513,11 @@ module OpenAIServer
           "prefill #{filled} tok#{reused > 0 ? " (reused #{reused} cached)" : ""} in #{pf_secs.round(2)}s " \
           "(#{(filled / (pf_secs > 0 ? pf_secs : 1.0)).round(0).to_i} tok/s)"
         end
+        # SHAINET_PROFILE=1: phase times of this prefill, then of its decode.
+        if SHAInet::Profile.enabled?
+          SHAInet::Profile.report(STDERR, filled)
+          SHAInet::Profile.reset
+        end
         dec = Time.instant
         generated = [] of Int32
         # The generation prompt already opened the thought, so the text starts inside it.
@@ -617,6 +622,10 @@ module OpenAIServer
           "finish=#{finish} content=#{answer.size}ch" \
           "#{calls.empty? ? "" : " calls=#{calls.map(&.name).join(",")}"}" \
           "#{reasoning.empty? ? "" : " reasoning=#{reasoning.size}ch"}"
+        end
+        if SHAInet::Profile.enabled?
+          SHAInet::Profile.report(STDERR, Math.max(generated.size, 1))
+          SHAInet::Profile.reset
         end
         # The failure this turn CANNOT be seen from the numbers above alone, and it is a real one: the
         # model spent its whole token budget inside <think> and was cut off before writing either an

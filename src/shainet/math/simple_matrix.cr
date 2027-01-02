@@ -79,18 +79,20 @@ module SHAInet
       a = @data.to_unsafe
       b = other.data.to_unsafe
       c = dest.data.to_unsafe
-      acc = Slice(Float64).new(n, 0.0)
-      accp = acc.to_unsafe
-      @rows.times do |i|
-        n.times { |j| accp[j] = 0.0 }
-        arow = a + i * kk
-        kk.times do |k|
-          aik = arow[k].to_f64
-          brow = b + k * n
-          n.times { |j| accp[j] += aik * brow[j].to_f64 }
+      # Rows are independent, so the pool may split them.
+      CPUKernels.parallel(@rows, n.to_i64 * kk) do |first, last|
+        accp = Pointer(Float64).malloc(n)
+        (first...last).each do |i|
+          n.times { |j| accp[j] = 0.0 }
+          arow = a + i * kk
+          kk.times do |k|
+            aik = arow[k].to_f64
+            brow = b + k * n
+            n.times { |j| accp[j] += aik * brow[j].to_f64 }
+          end
+          crow = c + i * n
+          n.times { |j| crow[j] = accp[j].to_f32 }
         end
-        crow = c + i * n
-        n.times { |j| crow[j] = accp[j].to_f32 }
       end
       dest
     end

@@ -1165,11 +1165,18 @@ module SHAInet
               else
                 cells = nil
                 if q = l.qsa
-                  q.append!(gpu_matmul(mixed, q.k_proj))
-                  if q.k_proj.is_a?(GGUFHostMatrix) && q.sparse?(start + t - 1)
-                    queries = gpu_matmul(mixed, q.q_proj)
-                    cells = Array.new(t) do |r|
-                      q.select(queries.data[r * queries.cols, queries.cols], start + r) if q.sparse?(start + r)
+                  Profile.measure("qwen4.qsa") do
+                    q.append!(gpu_matmul(mixed, q.k_proj))
+                    if q.k_proj.is_a?(GGUFHostMatrix) && q.sparse?(start + t - 1)
+                      queries = gpu_matmul(mixed, q.q_proj)
+                      picked = Array(Array(Int32)?).new(t, nil)
+                      # Each row selects from the pooled keys alone, so rows are independent.
+                      CPUKernels.parallel(t, (q.n_pooled.to_i64 + 1) * q.heads * q.dim) do |first, last|
+                        (first...last).each do |r|
+                          picked[r] = q.select(queries.data[r * queries.cols, queries.cols], start + r) if q.sparse?(start + r)
+                        end
+                      end
+                      cells = picked
                     end
                   end
                 end
@@ -1190,7 +1197,7 @@ module SHAInet
         wide.data.to_unsafe.copy_from(res.to_unsafe, t * w)
         @last_wide = wide
       end
-      mixed, _ = hc_mix(@head, res, t)
+      mixed, _ = Profile.measure("qwen4.hc_mix") { hc_mix(@head, res, t) }
       tap("result_norm", mixed.data)
       mixed
     end
@@ -1202,14 +1209,16 @@ module SHAInet
       src = res.to_unsafe
       dst = xn.data.to_unsafe
       g = gamma.to_unsafe
-      (t * @hc).times do |rs|
-        base = rs * @d
-        s = rs % @hc
-        ss = 0.0_f64
-        @d.times { |i| v = src[base + i]; ss += v.to_f64 * v }
-        inv = (1.0 / Math.sqrt(ss / @d + @eps)).to_f32
-        gb = s * @d
-        @d.times { |i| dst[base + i] = src[base + i] * inv * g[gb + i] }
+      CPUKernels.parallel(t * @hc, @d.to_i64 * 2) do |first, last|
+        (first...last).each do |rs|
+          base = rs * @d
+          s = rs % @hc
+          ss = 0.0_f64
+          @d.times { |i| v = src[base + i]; ss += v.to_f64 * v }
+          inv = (1.0 / Math.sqrt(ss / @d + @eps)).to_f32
+          gb = s * @d
+          @d.times { |i| dst[base + i] = src[base + i] * inv * g[gb + i] }
+        end
       end
       xn
     end
@@ -1241,14 +1250,16 @@ module SHAInet
       xd = xn.data.to_unsafe
       gd = gate.data.to_unsafe
       md = mixed.data.to_unsafe
-      t.times do |r|
-        @d.times do |i|
-          acc = 0.0_f32
-          @hc.times do |s|
-            k = r * w + s * @d + i
-            acc += xd[k] * sigmoid(gd[k])
+      CPUKernels.parallel(t, w.to_i64 * 8) do |first, last|
+        (first...last).each do |r|
+          @d.times do |i|
+            acc = 0.0_f32
+            @hc.times do |s|
+              k = r * w + s * @d + i
+              acc += xd[k] * sigmoid(gd[k])
+            end
+            md[r * @d + i] = acc * scale
           end
-          md[r * @d + i] = acc * scale
         end
       end
       {mixed, inject}
@@ -1259,11 +1270,13 @@ module SHAInet
       w = @hc * @d
       rp = res.to_unsafe
       op = blk.data.to_unsafe
-      t.times do |r|
-        @hc.times do |s|
-          wt = 2.0_f32 * sigmoid(inject[r * @hc + s])
-          base = r * w + s * @d
-          @d.times { |i| rp[base + i] += op[r * @d + i] * wt }
+      CPUKernels.parallel(t, w.to_i64) do |first, last|
+        (first...last).each do |r|
+          @hc.times do |s|
+            wt = 2.0_f32 * sigmoid(inject[r * @hc + s])
+            base = r * w + s * @d
+            @d.times { |i| rp[base + i] += op[r * @d + i] * wt }
+          end
         end
       end
     end
@@ -1271,12 +1284,16 @@ module SHAInet
     private def moe_forward(l : Layer, x : SimpleMatrix) : SimpleMatrix
       blk = l.moe.forward(x)
       sh = l.shared.forward(x)
-      g = l.shared_gate
-      x.rows.times do |r|
-        dot = 0.0_f64
-        @d.times { |i| dot += x.data[r * @d + i].to_f64 * g[i] }
-        gate = (1.0 / (1.0 + Math.exp(-dot))).to_f32
-        @d.times { |i| blk.data[r * @d + i] += sh.data[r * @d + i] * gate }
+      Profile.measure("qwen4.moe_shared_gate") do
+        g = l.shared_gate
+        CPUKernels.parallel(x.rows, @d.to_i64 * 2) do |first, last|
+          (first...last).each do |r|
+            dot = 0.0_f64
+            @d.times { |i| dot += x.data[r * @d + i].to_f64 * g[i] }
+            gate = (1.0 / (1.0 + Math.exp(-dot))).to_f32
+            @d.times { |i| blk.data[r * @d + i] += sh.data[r * @d + i] * gate }
+          end
+        end
       end
       blk
     end

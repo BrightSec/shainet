@@ -297,6 +297,17 @@ describe SHAInet::GatedDeltaNet do
       seq.times { |t| d_v.times { |j| got[t, j].should be_close(want[t, j], CHUNK_TOL) } }
     end
 
+    it "stays finite when the cumulative decay underflows" do
+      # Qwen4 gates reach alpha ~ 1e-78, so g underflows to 0 within a few tokens.
+      q, k, v, _, beta = random_head(8, 5, 4, 29)
+      alpha = Array(Float64).new(8) { |t| t.even? ? 1e-160 : 0.9 }
+      want, want_state = SHAInet::GatedDeltaNet.recurrent(q, k, v, alpha, beta)
+      got, got_state = SHAInet::GatedDeltaNet.chunked(q, k, v, alpha, beta, chunk: 8)
+
+      8.times { |t| 4.times { |j| got[t, j].should be_close(want[t, j], CHUNK_TOL) } }
+      4.times { |i| 5.times { |j| got_state[i, j].should be_close(want_state[i, j], CHUNK_TOL) } }
+    end
+
     it "preserves the delta-rule replacement property" do
       # The same distinguishing behaviour as the sequential form: a second write replaces.
       k = one_hot(3, 4, [0, 0, 0])

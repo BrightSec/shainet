@@ -139,6 +139,13 @@ module SHAInet::CPUKernels
     private WORKERS = (ENV["OMP_NUM_THREADS"]?.try(&.to_i?) || Fiber::ExecutionContext.default_workers_count).clamp(1, System.cpu_count)
     private LOCK    = Mutex.new
     @@pool = [] of Channel(Proc(Nil))
+    # The fiber running its own share of a parallel job, so a nested call from it stays inline.
+    # Keyed by fiber: a stale value left on a thread after a fiber moves never matches.
+    @[ThreadLocal]
+    @@nested : Fiber? = nil
+
+    # Work (cost * count) below this runs on fewer threads. A spec lowers it to split every loop.
+    class_property min_cost : Int64 = 131072_i64
 
     private def self.pool(size)
       LOCK.synchronize do
@@ -165,17 +172,18 @@ module SHAInet::CPUKernels
     def self.parallel(count : Int32, cost : Int64, &job : Int32, Int32 ->) : Nil
       # Waking a thread is not worthwhile for very small projections.
       workers = Math.min(WORKERS, count)
-      if cost < 131072
-        workers = Math.min(workers, cost * count // 131072).to_i32
+      min = @@min_cost
+      if cost < min
+        workers = Math.min(workers, cost * count // min).to_i32
       end
       # A worker must not dispatch another job to its own mailbox.
-      if workers <= 1 || Fiber::ExecutionContext.current?.is_a?(Fiber::ExecutionContext::Isolated)
+      if workers <= 1 || @@nested == Fiber.current || Fiber::ExecutionContext.current?.is_a?(Fiber::ExecutionContext::Isolated)
         job.call(0, count)
         return
       end
       # Spread long projections across fast and slow cores without waiting
       # for the slowest fixed partition. Keep tiles large enough for locality.
-      tile = Math.max((count - 1) // (workers * 8) + 1, (131072 // cost).to_i32.clamp(1, count))
+      tile = Math.max((count - 1) // (workers * 8) + 1, (min // cost).to_i32.clamp(1, count))
       next_tile = Atomic(Int64).new(0)
       done = WaitGroup.new(workers)
       failure = Atomic(Exception?).new(nil)
@@ -194,8 +202,14 @@ module SHAInet::CPUKernels
       end
       pool = self.pool(workers - 1)
       (workers - 1).times { |i| pool[i].send(work) }
-      work.call
-      done.wait
+      outer = @@nested
+      @@nested = Fiber.current
+      begin
+        work.call
+      ensure
+        @@nested = outer
+      end
+      Profile.measure("cpu.pool_wait") { done.wait }
       if ex = failure.get
         raise ex
       end
